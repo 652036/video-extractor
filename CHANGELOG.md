@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) where tagged.
 
+## [1.2.2]
+
+### Fixed
+
+- **Release APK WebView bridge (R8 full-mode)**: kept `@JavascriptInterface` annotations and public `SnifferJsBridge` class in `proguard-rules.pro` so release builds never strip `VEBridge.onEvent`.
+- **WebView thread-safety & Douyin WAF redirect**: captured `User-Agent` on the Main thread (fixing background-thread `WebView.getSettings()` crashes on `targetSdk 35`); started Douyin background sniffing at `https://www.douyin.com/video/{id}` so Douyin completes its JS WAF check and redirects to `m.douyin.com/share/video/{id}` with `play_addr` in `window._ROUTER_DATA`; blocked non-HTTP(S) deep-link schemes (`snssdk1128://`, `aweme://`, `intent://`); added `onRenderProcessGone`, JS dialog handlers, and `NonCancellable` WebView cleanup.
+- **URL extraction & short-link expansion**: stopped `URL_RE` at non-ASCII characters so adjacent Chinese share text is never glued onto URLs; switched host/query parsing to OkHttp `HttpUrl`; made short-link expansion hop-by-hop stopping before login/captcha walls; added `sameSite()`, Vimeo privacy hash, Douyin `/share/note/` & `/share/slides/`, and Xiaohongshu `/user/profile/{uid}/{noteId}` support.
+- **Downloader & Foreground Service hardening**: inverted `RandomAccessFile` / `coroutineScope` lifetime to prevent `FileChannel` close races; restricted Range probing to HTTP 206 with `Content-Range` offset validation and cross-host cookie isolation; added `StatFs` free-space check, EMA speed smoothing, and `MediaScannerConnection` for API < 29; eliminated FGS 5-second ANR paths, added Android 15 `onTimeout`, guarded `file://` URIs against `FileUriExposedException`, and added monotonic job generation tracking to prevent multi-download cancellation races.
+- **Extractors & UI reliability**: fixed `\u0026`/`\u003D` unescaping and highest-bitrate H.264 selection in Douyin, `mtsVid`-only items and punish HTML detection in Xianyu, image-only `NoVideo` detection across Douyin/Xiaohongshu/TikTok/Reddit/X, Bilibili `?p=N` multi-part support, YouTube progressive-before-HLS fallback, clipboard empty-item crash guard, API 24–28 `WRITE_EXTERNAL_STORAGE` runtime permission, `MainActivity` share-intent rotation guard, and ExoPlayer lifecycle pause + error overlay.
+
 ## [1.2.1]
 
 ### Fixed

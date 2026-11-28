@@ -11,9 +11,10 @@ import org.json.JSONObject
 
 object XiaohongshuExtractor {
     private val INITIAL_STATE_RE = Regex(
-        """window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*</script>""",
+        """window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*;?\s*</script>""",
         RegexOption.DOT_MATCHES_ALL,
     )
+    private val UNDEFINED_RE = Regex("""(?<=[:,\[])\s*undefined\b""")
     private val ORIGIN_VIDEO_KEY_RE = Regex(""""originVideoKey"\s*:\s*"([^"]+)"""")
     private val MASTER_URL_RE = Regex(""""masterUrl"\s*:\s*"(https?:[^"]+)"""")
     private val OG_VIDEO_RE = Regex("""<meta[^>]+property=["']og:video["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
@@ -24,17 +25,18 @@ object XiaohongshuExtractor {
         var title = OG_TITLE_RE.find(html)?.groupValues?.getOrNull(1)?.trim()?.ifBlank { null } ?: "小红书视频"
         var cover = DouyinExtractor.normalizeUrl(OG_IMAGE_RE.find(html)?.groupValues?.getOrNull(1))
         var direct: String? = null
+        var isImageOnlyNote = false
 
         val stateMatch = INITIAL_STATE_RE.find(html)
         if (stateMatch != null) {
             try {
-                // Xiaohongshu emits JS `undefined` values inside __INITIAL_STATE__
-                val sanitized = stateMatch.groupValues[1].replace(":undefined", ":null")
+                val sanitized = UNDEFINED_RE.replace(stateMatch.groupValues[1], "null")
                 val root = JSONObject(sanitized)
                 val extracted = walkXhsState(root)
                 if (extracted.title != null) title = extracted.title
                 if (extracted.cover != null) cover = extracted.cover
                 if (extracted.videoUrl != null) direct = extracted.videoUrl
+                isImageOnlyNote = extracted.hasImageList && extracted.videoUrl == null
             } catch (_: Exception) {
                 // fallback to regex extraction below
             }
@@ -55,7 +57,9 @@ object XiaohongshuExtractor {
                 ?: DouyinExtractor.normalizeUrl(OG_VIDEO_RE.find(html)?.groupValues?.getOrNull(1))
         }
 
-        if (direct == null) return null
+        if (direct == null) {
+            return if (isImageOnlyNote) ExtractResult.NoVideo("该小红书笔记为图文内容（无视频）") else null
+        }
         return ExtractResult.Success(
             ExtractedVideo(
                 title = title.lines().first().take(120),
@@ -72,12 +76,13 @@ object XiaohongshuExtractor {
         )
     }
 
-    private data class XhsFound(val title: String?, val cover: String?, val videoUrl: String?)
+    private data class XhsFound(val title: String?, val cover: String?, val videoUrl: String?, val hasImageList: Boolean)
 
     private fun walkXhsState(root: JSONObject): XhsFound {
         var title: String? = null
         var cover: String? = null
         var videoUrl: String? = null
+        var hasImageList = false
 
         fun walk(node: Any?, depth: Int) {
             if (node == null || depth > 12) return
@@ -86,6 +91,10 @@ object XiaohongshuExtractor {
                     if (title == null) {
                         val t = node.optString("title").ifBlank { node.optString("desc") }.trim()
                         if (t.length >= 2) title = t
+                    }
+                    if (!hasImageList) {
+                        val imgs = node.optJSONArray("imageList")
+                        if (imgs != null && imgs.length() > 0) hasImageList = true
                     }
                     if (videoUrl == null) {
                         val key = node.optString("originVideoKey").trim().trimStart('/')
@@ -117,7 +126,7 @@ object XiaohongshuExtractor {
             }
         }
         walk(root, 0)
-        return XhsFound(title, cover, videoUrl)
+        return XhsFound(title, cover, videoUrl, hasImageList)
     }
 
     fun extract(url: String, client: OkHttpClient = HttpClients.default): ExtractResult? {
@@ -127,7 +136,9 @@ object XiaohongshuExtractor {
             .header("User-Agent", HttpClients.DESKTOP_UA)
             .header("Accept", "text/html,application/xhtml+xml")
             .header("Referer", "https://www.xiaohongshu.com/")
-        HttpClients.webViewCookiesFor(url)?.let { reqBuilder.header("Cookie", it) }
+        val cookies = HttpClients.webViewCookiesFor(url)
+            ?: HttpClients.webViewCookiesFor("https://www.xiaohongshu.com/")
+        cookies?.let { reqBuilder.header("Cookie", it) }
 
         return try {
             client.newCall(reqBuilder.build()).execute().use { resp ->

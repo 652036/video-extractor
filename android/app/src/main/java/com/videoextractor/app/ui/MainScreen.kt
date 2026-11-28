@@ -59,7 +59,9 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -72,7 +74,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
@@ -98,7 +105,27 @@ fun MainScreen(viewModel: ExtractorViewModel) {
         viewModel.downloadCurrent()
     }
 
-    fun requestDownloadWithNotifPermission() {
+    val storagePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            viewModel.downloadCurrent()
+        } else {
+            viewModel.showToast("需要存储权限才能保存视频到相册")
+        }
+    }
+
+    fun requestDownloadWithPermissions() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val storageGranted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!storageGranted) {
+                storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                return
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 context,
@@ -243,8 +270,15 @@ fun MainScreen(viewModel: ExtractorViewModel) {
                     ) {
                         OutlinedButton(
                             onClick = {
-                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
+                                val clip = runCatching {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    val primary = cm.primaryClip
+                                    if (primary != null && primary.itemCount > 0) {
+                                        primary.getItemAt(0)?.coerceToText(context)?.toString()
+                                    } else {
+                                        null
+                                    }
+                                }.getOrNull()
                                 if (!clip.isNullOrBlank()) {
                                     viewModel.onInputChanged(clip)
                                 } else {
@@ -316,21 +350,26 @@ fun MainScreen(viewModel: ExtractorViewModel) {
                         previewEnabled = state.previewEnabled,
                         downloadState = state.downloadState,
                         onEnablePreview = { viewModel.enablePreview() },
-                        onDownload = { requestDownloadWithNotifPermission() },
+                        onDownload = { requestDownloadWithPermissions() },
                         onCancelDownload = { viewModel.cancelDownload() },
                         onCopyDirect = {
                             copyToClipboard(context, res.video.directUrl)
                             viewModel.showToast("已复制视频直链")
                         },
                         onOpenSaved = { uriStr ->
-                            runCatching {
-                                val intent = Intent(Intent.ACTION_VIEW).apply {
-                                    setDataAndType(Uri.parse(uriStr), "video/*")
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                context.startActivity(intent)
-                            }.onFailure {
+                            val parsed = runCatching { Uri.parse(uriStr) }.getOrNull()
+                            if (parsed == null || parsed.scheme.equals("file", ignoreCase = true)) {
                                 viewModel.showToast("已保存至相册 Movies/VideoExtractor")
+                            } else {
+                                runCatching {
+                                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                                        setDataAndType(parsed, "video/*")
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(intent)
+                                }.onFailure {
+                                    viewModel.showToast("已保存至相册 Movies/VideoExtractor")
+                                }
                             }
                         },
                     )
@@ -615,23 +654,42 @@ private fun VideoPreviewPlayer(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var playbackError by remember(video.directUrl) { mutableStateOf<String?>(null) }
+
     val player = remember(video.directUrl) {
         val headers = video.headers.toMutableMap()
-        HttpClients.webViewCookiesFor(video.directUrl)?.let { headers["Cookie"] = it }
+        val existingCookie = headers["Cookie"]?.trim().orEmpty()
+        val webCookie = HttpClients.webViewCookiesFor(video.directUrl)?.trim().orEmpty()
+        if (webCookie.isNotEmpty()) {
+            headers["Cookie"] = if (existingCookie.isNotEmpty()) "$existingCookie; $webCookie" else webCookie
+        }
         val dataSourceFactory = OkHttpDataSource.Factory(HttpClients.download)
             .setDefaultRequestProperties(headers)
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
             .apply {
+                addListener(object : Player.Listener {
+                    override fun onPlayerError(error: PlaybackException) {
+                        playbackError = "预览加载失败 (${error.errorCodeName})，仍可直接点击下方下载"
+                    }
+                })
                 setMediaItem(MediaItem.fromUri(video.directUrl))
                 prepare()
                 playWhenReady = true
             }
     }
 
-    DisposableEffect(player) {
+    DisposableEffect(lifecycleOwner, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                player.pause()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             player.release()
         }
     }
@@ -648,7 +706,25 @@ private fun VideoPreviewPlayer(
             update = { view ->
                 view.player = player
             },
+            onRelease = { view ->
+                view.player = null
+            },
         )
+        playbackError?.let { errMsg ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.78f))
+                    .padding(16.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = errMsg,
+                    color = WarningAmber,
+                    fontSize = 12.sp,
+                )
+            }
+        }
     }
 }
 

@@ -57,14 +57,12 @@ object RedditExtractor {
             val hlsUrl = DouyinExtractor.normalizeUrl(redditVideo.optString("hls_url"))
             val hasAudio = redditVideo.optBoolean("has_audio", false)
 
-            // Prefer direct MP4 when no separate audio track is needed (for direct MediaStore download),
-            // otherwise fallback MP4 is still directly downloadable (or HLS if fallback missing).
             val chosen = fallbackMp4 ?: hlsUrl ?: continue
             val ext = if (chosen.lowercase().contains(".m3u8")) "m3u8" else "mp4"
 
             return ExtractResult.Success(
                 ExtractedVideo(
-                    title = if (hasAudio && ext == "mp4") title else title,
+                    title = if (hasAudio && ext == "mp4") "$title (仅视频轨)" else title,
                     directUrl = chosen,
                     pageUrl = pageUrl,
                     platform = "Reddit",
@@ -75,7 +73,7 @@ object RedditExtractor {
                 )
             )
         }
-        return null
+        return ExtractResult.NoVideo("该 Reddit 帖子没有包含视频")
     }
 
     fun extract(url: String, client: OkHttpClient = HttpClients.default): ExtractResult? {

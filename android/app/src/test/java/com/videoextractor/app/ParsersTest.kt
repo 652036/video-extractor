@@ -274,4 +274,52 @@ class ParsersTest {
             com.videoextractor.app.download.MediaDownloader.parseTotalFromContentRange("bytes 0-1/28083412"),
         )
     }
+
+    @Test
+    fun auditRegressionParsersAndSniffHelper() {
+        // \u0026 and \u003D unescaping in Douyin normalizeUrl
+        assertEquals(
+            "https://v9.douyinvod.com/v?a=1&b=2",
+            DouyinExtractor.normalizeUrl("""https:\/\/v9.douyinvod.com\/v?a\u003D1\u0026b\u003D2"""),
+        )
+
+        // Douyin image-only slides -> NoVideo
+        val douyinImagesHtml = """
+            <html><script>window._ROUTER_DATA = {
+              "loaderData": {
+                "note_(id)/page": {
+                  "videoInfoRes": {
+                    "item_list": [{
+                      "aweme_id": "7321000000000000002",
+                      "desc": "图文笔记",
+                      "images": [{"url_list": ["https://p3.douyinpic.com/img1.jpeg"]}]
+                    }]
+                  }
+                }
+              }
+            };</script></html>
+        """.trimIndent()
+        assertTrue(DouyinExtractor.parseShareHtml(douyinImagesHtml, "https://www.douyin.com/note/7321000000000000002") is ExtractResult.NoVideo)
+
+        // Xiaohongshu image-only -> NoVideo & string containing "undefined" preserved
+        val xhsImgHtml = """
+            <html><script>window.__INITIAL_STATE__ = {"note":{"title":"undefined不是错误","type":"normal","extra":undefined,"imageList":[{"urlDefault":"https://ci.xiaohongshu.com/a.jpg"}]}};</script></html>
+        """.trimIndent()
+        assertTrue(XiaohongshuExtractor.parseHtml(xhsImgHtml, "https://www.xiaohongshu.com/explore/66a1b2c3000000001e01abcd") is ExtractResult.NoVideo)
+
+        // Bilibili multi-part ?p=2 selects page 2 cid
+        val biliView = JSONObject(
+            """{"code":0,"data":{"bvid":"BV1xx411c7mD","cid":111,"title":"合集","pages":[{"page":1,"cid":111,"part":"P1"},{"page":2,"cid":222,"part":"第二集"}]}}"""
+        )
+        val biliP2 = BilibiliExtractor.parseViewPayload(biliView, pageIndex = 2)
+        assertEquals(222L, biliP2?.cid)
+        assertTrue(biliP2?.title?.contains("第二集") == true)
+
+        // SniffHelper accepts download_video.mp4 (not false-rejected by "ad_"), rejects DASH segments & audio-only
+        assertTrue(SniffHelper.looksLikeMediaUrl("https://cdn.example.com/download_video.mp4"))
+        assertFalse(SniffHelper.looksLikeMediaUrl("https://cdn.example.com/seg_01.m4s"))
+        assertFalse(SniffHelper.looksLikeMediaUrl("https://rr1.googlevideo.com/videoplayback?mime=audio/mp4&itag=140"))
+        assertFalse(SniffHelper.looksLikeMediaUrl("https://cdn.example.com/chunk.mp4?bytestart=0&byteend=999"))
+        assertTrue(SniffHelper.looksLikeMediaUrl("https://rr1.googlevideo.com/videoplayback?itag=22&mime=video/mp4"))
+    }
 }

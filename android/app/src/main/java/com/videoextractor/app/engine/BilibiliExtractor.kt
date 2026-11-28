@@ -15,12 +15,24 @@ import org.json.JSONObject
 object BilibiliExtractor {
     data class VideoInfo(val bvid: String, val cid: Long, val title: String, val cover: String?)
 
-    fun parseViewPayload(payload: JSONObject): VideoInfo? {
+    fun parseViewPayload(payload: JSONObject, pageIndex: Int? = null): VideoInfo? {
         if (payload.optInt("code", -1) != 0) return null
         val data = payload.optJSONObject("data") ?: return null
         val bvid = data.optString("bvid").ifBlank { return null }
-        val cid = data.optLong("cid", 0L).takeIf { it > 0L } ?: return null
-        val title = data.optString("title").ifBlank { "B站视频 $bvid" }.trim()
+        var cid = data.optLong("cid", 0L)
+        var partTitle = ""
+        if (pageIndex != null && pageIndex >= 1) {
+            val pages = data.optJSONArray("pages")
+            val pageObj = pages?.optJSONObject(pageIndex - 1)
+            val pageCid = pageObj?.optLong("cid", 0L) ?: 0L
+            if (pageCid > 0L) {
+                cid = pageCid
+                partTitle = pageObj?.optString("part").orEmpty().trim()
+            }
+        }
+        if (cid <= 0L) return null
+        val baseTitle = data.optString("title").ifBlank { "B站视频 $bvid" }.trim()
+        val title = if (partTitle.isNotEmpty() && partTitle != baseTitle) "$baseTitle - P$pageIndex $partTitle" else baseTitle
         val cover = DouyinExtractor.normalizeUrl(data.optString("pic"))
         return VideoInfo(bvid = bvid, cid = cid, title = title, cover = cover)
     }
@@ -45,6 +57,7 @@ object BilibiliExtractor {
             aid != null -> "aid=$aid"
             else -> return null
         }
+        val pageIndex = UrlUtils.queryParam(url, "p")?.toIntOrNull()
 
         val cookies = HttpClients.webViewCookiesFor("https://www.bilibili.com/")
         val viewReq = Request.Builder()
@@ -57,7 +70,7 @@ object BilibiliExtractor {
         val info = try {
             client.newCall(viewReq).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                parseViewPayload(JSONObject(resp.body?.string().orEmpty()))
+                parseViewPayload(JSONObject(resp.body?.string().orEmpty()), pageIndex)
             }
         } catch (_: Exception) {
             null

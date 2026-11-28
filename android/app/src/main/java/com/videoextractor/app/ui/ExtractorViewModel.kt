@@ -46,7 +46,11 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             DownloadBus.state.collect { dlState ->
                 _state.update { cur ->
-                    val restoredResult = if (cur.result == null && dlState !is DownloadState.Idle) {
+                    val shouldRestore = !cur.isParsing &&
+                        cur.result == null &&
+                        cur.inputText.isBlank() &&
+                        dlState !is DownloadState.Idle
+                    val restoredResult = if (shouldRestore) {
                         DownloadBus.activeVideo.value?.let { ExtractResult.Success(it) }
                     } else {
                         cur.result
@@ -138,6 +142,11 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun downloadCurrent() {
+        if (_state.value.downloadState is DownloadState.Downloading ||
+            DownloadBus.state.value is DownloadState.Downloading
+        ) {
+            return
+        }
         val video = (_state.value.result as? ExtractResult.Success)?.video ?: return
         // Release ExoPlayer preview before downloading so it doesn't compete for bandwidth or CDN slots.
         _state.update { it.copy(previewEnabled = false) }

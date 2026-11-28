@@ -1,4 +1,9 @@
-# Keep JavaScriptInterface methods used by WebViewSniffer and InteractiveWebViewDialog
+# Preserve @JavascriptInterface annotations and bridge classes in R8 full mode (AGP 8.6+)
+-keepattributes *Annotation*
+-keepattributes JavascriptInterface
+-keep public class * {
+    @android.webkit.JavascriptInterface public <methods>;
+}
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }

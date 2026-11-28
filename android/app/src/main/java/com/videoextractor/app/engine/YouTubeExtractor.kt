@@ -53,7 +53,7 @@ object YouTubeExtractor {
     fun parsePlayerResponse(payload: JSONObject, pageUrl: String, userAgent: String = HttpClients.MOBILE_UA): ExtractResult? {
         val playability = payload.optJSONObject("playabilityStatus")
         val status = playability?.optString("status").orEmpty().uppercase()
-        if (status == "LOGIN_REQUIRED") {
+        if (status == "LOGIN_REQUIRED" || status == "AGE_CHECK_REQUIRED") {
             val reason = playability?.optString("reason").orEmpty().ifBlank { "YouTube 需要登录或人机验证" }
             return ExtractResult.NeedsAuth(
                 platform = "YouTube",
@@ -143,8 +143,8 @@ object YouTubeExtractor {
     fun extract(url: String, client: OkHttpClient = HttpClients.default): ExtractResult? {
         val videoId = UrlUtils.youtubeVideoIdOf(url) ?: return null
         val pageUrl = "https://www.youtube.com/watch?v=$videoId"
-        val cookies = HttpClients.webViewCookiesFor("https://www.youtube.com/")
         var lastAuth: ExtractResult.NeedsAuth? = null
+        var fallbackHls: ExtractResult.Success? = null
 
         for (profile in PROFILES) {
             val clientObj = JSONObject()
@@ -161,18 +161,16 @@ object YouTubeExtractor {
                 .put("contentCheckOk", true)
                 .put("racyCheckOk", true)
 
-            val reqBuilder = Request.Builder()
+            val req = Request.Builder()
                 .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                 .header("User-Agent", profile.userAgent)
                 .header("X-YouTube-Client-Name", profile.clientIdHeader)
                 .header("X-YouTube-Client-Version", profile.clientVersion)
-                .header("Origin", "https://www.youtube.com")
-                .header("Referer", pageUrl)
                 .post(bodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
-            if (cookies != null) reqBuilder.header("Cookie", cookies)
+                .build()
 
             val payload = try {
-                client.newCall(reqBuilder.build()).execute().use { resp ->
+                client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) null else JSONObject(resp.body?.string().orEmpty())
                 }
             } catch (_: Exception) {
@@ -180,11 +178,14 @@ object YouTubeExtractor {
             } ?: continue
 
             when (val res = parsePlayerResponse(payload, pageUrl, profile.userAgent)) {
-                is ExtractResult.Success -> return res
+                is ExtractResult.Success -> {
+                    if (!res.video.isHls) return res
+                    if (fallbackHls == null) fallbackHls = res
+                }
                 is ExtractResult.NeedsAuth -> lastAuth = res
                 else -> continue
             }
         }
-        return lastAuth
+        return fallbackHls ?: lastAuth
     }
 }
