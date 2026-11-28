@@ -16,7 +16,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        handleShareIntent(intent)
+        if (savedInstanceState == null) {
+            handleShareIntent(intent)
+        }
         setContent {
             VideoExtractorTheme {
                 MainScreen(viewModel = viewModel)
@@ -31,8 +33,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleShareIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+        if (intent?.action == Intent.ACTION_SEND &&
+            intent.type?.startsWith("text/plain", ignoreCase = true) == true
+        ) {
             val shared = intent.getStringExtra(Intent.EXTRA_TEXT)
+                ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+            intent.action = null
             if (!shared.isNullOrBlank()) {
                 viewModel.onSharedTextReceived(shared)
             }

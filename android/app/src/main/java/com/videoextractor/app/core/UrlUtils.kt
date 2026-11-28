@@ -1,38 +1,41 @@
 package com.videoextractor.app.core
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URI
-import java.net.URLDecoder
-import java.nio.charset.StandardCharsets
 
 /**
- * Share-text extraction, host validation, VIP/DRM blocklist, and short-link expansion.
- * Mirrors the Python backend rules:
- * - Preserves percent-encoded paths and signed query parameters.
- * - Matches platform hosts strictly on domain-label boundaries.
- * - Normalizes trailing DNS root dots.
+ * Share-text extraction, host validation, VIP/DRM blocklist, and hop-by-hop short-link expansion.
+ * - Stops URL matching before non-ASCII/CJK characters so adjacent Chinese share text is never glued on.
+ * - Uses OkHttp HttpUrl parsing so unescaped `[` `]` `{` `}` in query strings don't fail.
+ * - Expands short links hop-by-hop without falling into cookieless login/captcha redirects.
  */
 object UrlUtils {
-    private val URL_RE = Regex("https?://[^\\s<>\"'\\u3000-\\u303F\\uFF00-\\uFFEF]+", RegexOption.IGNORE_CASE)
+    private val URL_RE = Regex("""https?://[^\s<>"'\u0080-\uFFFF]+""", RegexOption.IGNORE_CASE)
     private const val TRAILING_PUNCT = ".,;:!?)]}'\">」』】）》，。！？；："
 
-    private val DOUYIN_ID_RE = Regex("/(?:video|note|slides|share/video)/(\\d{10,25})")
+    private val DOUYIN_ID_RE = Regex("/(?:video|note|slides|share/video|share/note|share/slides)/(\\d{10,25})")
     private val KUAISHOU_ID_RE = Regex("/(?:short-video|photo|fw/photo)/([A-Za-z0-9_-]{6,32})")
     private val XIANYU_ID_RE = Regex("(?:[?&]id=|/item/)(\\d{6,20})")
-    private val XHS_ID_RE = Regex("/(?:explore|discovery/item|item)/([A-Za-z0-9]{16,32})")
+    private val XHS_ID_RE = Regex("/(?:explore|discovery/item|item|user/profile/[A-Za-z0-9]+)/([A-Za-z0-9]{16,32})")
     private val BV_ID_RE = Regex("\\b(BV[0-9A-Za-z]{10})\\b")
     private val AV_ID_RE = Regex("\\bav(\\d{3,15})\\b", RegexOption.IGNORE_CASE)
     private val YT_ID_RE = Regex("(?:youtu\\.be/|youtube\\.com/(?:shorts/|embed/|live/|v/))([A-Za-z0-9_-]{11})")
     private val TWEET_ID_RE = Regex("/status(?:es)?/(\\d{5,25})")
     private val IG_CODE_RE = Regex("/(?:p|reel|reels|tv)/([A-Za-z0-9_-]{5,24})")
     private val VIMEO_ID_RE = Regex("vimeo\\.com/(?:video/|channels/[^/]+/|groups/[^/]+/videos/|manage/videos/)?(\\d{5,15})")
-    private val TB_JS_URL_RE = Regex("""var\s+url\s*=\s*['"](https?://[^'"]+)['"]""", RegexOption.IGNORE_CASE)
+    private val VIMEO_HASH_RE = Regex("vimeo\\.com/\\d{5,15}/([A-Za-z0-9]{6,20})")
+    private val TB_JS_URL_RE = Regex(
+        """(?:var\s+url|location\.href|targetUrl)\s*=\s*['"](https?://[^'"]+)['"]|location\.replace\(\s*['"](https?://[^'"]+)['"]\s*\)""",
+        RegexOption.IGNORE_CASE,
+    )
 
     val SHORT_LINK_HOSTS = setOf(
         "v.douyin.com",
         "v.kuaishou.com",
-        "v.chenzhongtech.com",
+        "c.kuaishou.com",
+        "chenzhongtech.com",
         "b23.tv",
         "xhslink.com",
         "t.cn",
@@ -40,12 +43,16 @@ object UrlUtils {
         "m.tb.cn",
         "vm.tiktok.com",
         "vt.tiktok.com",
-        "youtu.be",
         "t.co",
         "fb.watch",
         "redd.it",
-        "v.redd.it",
         "instagr.am",
+        "v.ixigua.com",
+    )
+
+    private val LOGIN_REDIRECT_HINTS = listOf(
+        "/login", "/accounts/login", "/website-login", "/passport", "/punish",
+        "/captcha", "consent.youtube.com", "/404", "mini_login",
     )
 
     private val BLOCKED_HOSTS = linkedMapOf(
@@ -120,9 +127,9 @@ object UrlUtils {
 
     fun hostnameOf(url: String?): String {
         if (url.isNullOrBlank()) return ""
+        url.toHttpUrlOrNull()?.host?.let { return it.lowercase().trimEnd('.') }
         return try {
-            val host = URI(url).host.orEmpty().lowercase()
-            host.trimEnd('.')
+            URI(url).host.orEmpty().lowercase().trimEnd('.')
         } catch (_: Exception) {
             ""
         }
@@ -133,6 +140,17 @@ object UrlUtils {
         val cleanDomain = domain.lowercase().trimEnd('.')
         if (cleanHost.isEmpty() || cleanDomain.isEmpty()) return false
         return cleanHost == cleanDomain || cleanHost.endsWith(".$cleanDomain")
+    }
+
+    fun sameSite(urlA: String, urlB: String): Boolean {
+        val a = hostnameOf(urlA)
+        val b = hostnameOf(urlB)
+        if (a.isEmpty() || b.isEmpty()) return false
+        if (a == b) return true
+        val partsA = a.split('.')
+        val partsB = b.split('.')
+        if (partsA.size < 2 || partsB.size < 2) return false
+        return partsA.takeLast(2) == partsB.takeLast(2)
     }
 
     fun checkBlocked(url: String): String? {
@@ -172,6 +190,7 @@ object UrlUtils {
         val host = hostnameOf(url)
         return hostMatches(host, "goofish.com") ||
             hostMatches(host, "2.taobao.com") ||
+            hostMatches(host, "m.tb.cn") ||
             (hostMatches(host, "market.m.taobao.com") && url.contains("idleFish", ignoreCase = true))
     }
 
@@ -278,10 +297,18 @@ object UrlUtils {
         return VIMEO_ID_RE.find(url)?.groupValues?.getOrNull(1)
     }
 
+    fun vimeoHashOf(url: String): String? {
+        if (!isVimeo(url)) return null
+        queryParam(url, "h")?.takeIf { it.isNotBlank() }?.let { return it }
+        return VIMEO_HASH_RE.find(url)?.groupValues?.getOrNull(1)
+    }
+
     fun extractTbJsRedirect(html: String): String? {
         val m = TB_JS_URL_RE.find(html) ?: return null
-        val target = m.groupValues[1].trim()
-        return if (target.startsWith("http://") || target.startsWith("https://")) target else null
+        val raw = (m.groupValues[1].ifBlank { m.groupValues[2] }).trim()
+            .replace("\\/", "/")
+            .replace("&amp;", "&")
+        return if (raw.startsWith("http://") || raw.startsWith("https://")) raw else null
     }
 
     fun normalizeCanonicalUrl(url: String): String {
@@ -290,33 +317,62 @@ object UrlUtils {
         return url
     }
 
+    private fun isShortLinkUrl(url: String): Boolean {
+        val host = hostnameOf(url)
+        if (SHORT_LINK_HOSTS.any { hostMatches(host, it) }) return true
+        // TikTok /t/ short links & Reddit /r/sub/s/<token> share links
+        if (hostMatches(host, "tiktok.com") && url.contains("/t/")) return true
+        if (hostMatches(host, "reddit.com") && url.contains("/s/")) return true
+        return false
+    }
+
     fun expandShareUrl(url: String, client: OkHttpClient = HttpClients.default): String {
         var current = url
-        val host = hostnameOf(current)
-        if (hostMatches(host, "m.tb.cn")) {
-            followTbShort(current, client)?.let { current = it }
-        } else if (SHORT_LINK_HOSTS.any { hostMatches(host, it) }) {
-            followRedirect(current, client)?.let { current = it }
+        val noRedirectClient = client.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+
+        for (hop in 0 until 5) {
+            val host = hostnameOf(current)
+            if (hostMatches(host, "m.tb.cn")) {
+                val next = followTbShort(current, noRedirectClient) ?: break
+                if (next == current) break
+                current = next
+                continue
+            }
+            if (!isShortLinkUrl(current)) break
+            val next = followSingleHop(current, noRedirectClient) ?: break
+            if (next == current) break
+            // Stop before cookieless login/captcha walls so we preserve noteId/xsec_token/shortcode
+            val lowNext = next.lowercase()
+            if (LOGIN_REDIRECT_HINTS.any { lowNext.contains(it) }) break
+            current = next
         }
         return normalizeCanonicalUrl(current)
     }
 
-    private fun followRedirect(url: String, client: OkHttpClient): String? {
+    private fun followSingleHop(url: String, noRedirectClient: OkHttpClient): String? {
         return try {
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", HttpClients.MOBILE_UA)
                 .get()
                 .build()
-            client.newCall(req).execute().use { resp ->
-                resp.request.url.toString()
+            noRedirectClient.newCall(req).execute().use { resp ->
+                if (resp.code in 300..399) {
+                    val loc = resp.header("Location") ?: return null
+                    resp.request.url.resolve(loc)?.toString()
+                } else {
+                    null
+                }
             }
         } catch (_: Exception) {
             null
         }
     }
 
-    private fun followTbShort(url: String, client: OkHttpClient): String? {
+    private fun followTbShort(url: String, noRedirectClient: OkHttpClient): String? {
         return try {
             val req = Request.Builder()
                 .url(url)
@@ -324,13 +380,15 @@ object UrlUtils {
                 .header("Accept", "text/html,application/xhtml+xml")
                 .get()
                 .build()
-            client.newCall(req).execute().use { resp ->
-                val finalUrl = resp.request.url.toString()
-                if (!hostMatches(hostnameOf(finalUrl), "m.tb.cn")) {
-                    return finalUrl
+            noRedirectClient.newCall(req).execute().use { resp ->
+                if (resp.code in 300..399) {
+                    val loc = resp.header("Location")
+                    if (!loc.isNullOrBlank()) {
+                        return resp.request.url.resolve(loc)?.toString()
+                    }
                 }
                 val body = resp.body?.string()?.take(32_768).orEmpty()
-                extractTbJsRedirect(body) ?: finalUrl
+                extractTbJsRedirect(body)
             }
         } catch (_: Exception) {
             null
@@ -338,14 +396,14 @@ object UrlUtils {
     }
 
     fun queryParam(url: String, key: String): String? {
+        url.toHttpUrlOrNull()?.queryParameter(key)?.let { return it }
         return try {
             val rawQuery = URI(url).rawQuery ?: return null
             for (pair in rawQuery.split('&')) {
                 val idx = pair.indexOf('=')
                 if (idx <= 0) continue
-                val k = URLDecoder.decode(pair.substring(0, idx), StandardCharsets.UTF_8.name())
-                if (k == key) {
-                    return URLDecoder.decode(pair.substring(idx + 1), StandardCharsets.UTF_8.name())
+                if (pair.substring(0, idx) == key) {
+                    return pair.substring(idx + 1)
                 }
             }
             null

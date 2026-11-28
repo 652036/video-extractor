@@ -55,29 +55,47 @@ object TikTokExtractor {
         return null
     }
 
-    private fun parseItemStruct(item: JSONObject, pageUrl: String): ExtractResult? {
-        val video = item.optJSONObject("video") ?: return null
-        val direct = DouyinExtractor.normalizeUrl(video.optString("playAddr"))
-            ?: DouyinExtractor.normalizeUrl(video.optString("downloadAddr"))
-            ?: run {
-                val br = video.optJSONArray("bitrateInfo")
-                var found: String? = null
-                if (br != null) {
-                    for (i in 0 until br.length()) {
-                        val urls = br.optJSONObject(i)?.optJSONObject("PlayAddr")?.optJSONArray("UrlList")
-                        if (urls != null && urls.length() > 0) {
-                            found = DouyinExtractor.normalizeUrl(urls.optString(0))
-                            if (found != null) break
+    private fun parseItemStruct(item: JSONObject, pageUrl: String, responseCookies: String? = null): ExtractResult? {
+        val video = item.optJSONObject("video")
+        if (video == null) {
+            return if (item.has("imagePost")) ExtractResult.NoVideo("该 TikTok 帖子为图文内容（无视频）") else null
+        }
+        val bitrateBest = run {
+            val br = video.optJSONArray("bitrateInfo")
+            var bestUrl: String? = null
+            var bestScore = -1L
+            if (br != null) {
+                for (i in 0 until br.length()) {
+                    val entry = br.optJSONObject(i) ?: continue
+                    val urls = entry.optJSONObject("PlayAddr")?.optJSONArray("UrlList")
+                    if (urls != null && urls.length() > 0) {
+                        val u = DouyinExtractor.normalizeUrl(urls.optString(0)) ?: continue
+                        val score = entry.optLong("Bitrate", 0L)
+                        if (score > bestScore) {
+                            bestScore = score
+                            bestUrl = u
                         }
                     }
                 }
-                found
             }
-            ?: return null
+            bestUrl
+        }
+        val direct = DouyinExtractor.normalizeUrl(video.optString("playAddr"))
+            ?: bitrateBest
+            ?: DouyinExtractor.normalizeUrl(video.optString("downloadAddr"))
+            ?: return if (item.has("imagePost")) ExtractResult.NoVideo("该 TikTok 帖子为图文内容（无视频）") else null
 
         val title = item.optString("desc").trim().ifBlank { "TikTok 视频" }.lines().first().take(120)
         val cover = DouyinExtractor.normalizeUrl(video.optString("cover"))
             ?: DouyinExtractor.normalizeUrl(video.optString("originCover"))
+
+        val headers = linkedMapOf(
+            "User-Agent" to HttpClients.DESKTOP_UA,
+            "Referer" to "https://www.tiktok.com/",
+        )
+        if (!responseCookies.isNullOrBlank()) {
+            headers["Cookie"] = responseCookies
+        }
 
         return ExtractResult.Success(
             ExtractedVideo(
@@ -87,28 +105,38 @@ object TikTokExtractor {
                 platform = "TikTok",
                 engine = "tiktok-html",
                 thumbnailUrl = cover,
-                headers = mapOf(
-                    "User-Agent" to HttpClients.DESKTOP_UA,
-                    "Referer" to "https://www.tiktok.com/",
-                ),
+                headers = headers,
             )
         )
     }
 
     fun extract(url: String, client: OkHttpClient = HttpClients.default): ExtractResult? {
         if (!UrlUtils.isTikTok(url)) return null
+        val webCookies = HttpClients.webViewCookiesFor("https://www.tiktok.com/")
         val reqBuilder = Request.Builder()
             .url(url)
             .header("User-Agent", HttpClients.DESKTOP_UA)
             .header("Accept", "text/html,application/xhtml+xml")
             .header("Accept-Language", "en-US,en;q=0.9")
             .header("Referer", "https://www.tiktok.com/")
-        HttpClients.webViewCookiesFor("https://www.tiktok.com/")?.let { reqBuilder.header("Cookie", it) }
+        webCookies?.let { reqBuilder.header("Cookie", it) }
 
         return try {
             client.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                parseHtml(resp.body?.string().orEmpty(), resp.request.url.toString())
+                val setCookies = resp.headers("Set-Cookie")
+                    .mapNotNull { it.substringBefore(';').trim().takeIf { p -> p.contains('=') } }
+                val mergedCookies = listOfNotNull(webCookies, setCookies.joinToString("; ").ifBlank { null })
+                    .joinToString("; ")
+                    .ifBlank { null }
+                val res = parseHtml(resp.body?.string().orEmpty(), resp.request.url.toString())
+                if (res is ExtractResult.Success && !mergedCookies.isNullOrBlank()) {
+                    val h = res.video.headers.toMutableMap()
+                    h["Cookie"] = mergedCookies
+                    ExtractResult.Success(res.video.copy(headers = h))
+                } else {
+                    res
+                }
             }
         } catch (_: Exception) {
             null

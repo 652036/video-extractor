@@ -63,8 +63,29 @@ class UrlUtilsTest {
         assertEquals("1850000000000000001", UrlUtils.tweetIdOf("https://x.com/user/status/1850000000000000001?s=20"))
         assertEquals("C9AbCdEf123", UrlUtils.instagramShortcodeOf("https://www.instagram.com/reel/C9AbCdEf123/"))
         assertEquals("76979871", UrlUtils.vimeoIdOf("https://vimeo.com/76979871"))
+        assertEquals("abcd1234ef", UrlUtils.vimeoHashOf("https://vimeo.com/76979871/abcd1234ef"))
+        assertEquals("abcd1234ef", UrlUtils.vimeoHashOf("https://vimeo.com/76979871?h=abcd1234ef"))
         assertTrue(UrlUtils.isTikTok("https://www.tiktok.com/@test/video/7321000000000000001"))
         assertTrue(UrlUtils.isFacebook("https://fb.watch/abc123/"))
         assertTrue(UrlUtils.isReddit("https://www.reddit.com/r/videos/comments/abc123/demo/"))
+    }
+
+    @Test
+    fun cjkAdjacentUrlAndSameSiteAndProfileIds() {
+        assertEquals(
+            "https://v.douyin.com/9BV6Ph2Xbgc/",
+            UrlUtils.extractUrl("复制此链接https://v.douyin.com/9BV6Ph2Xbgc/直接打开"),
+        )
+        assertEquals(
+            "7703101104885053669",
+            UrlUtils.awemeIdOf("https://www.iesdouyin.com/share/slides/7703101104885053669/"),
+        )
+        assertEquals(
+            "66a1b2c3000000001e01abcd",
+            UrlUtils.xhsNoteIdOf("https://www.xiaohongshu.com/user/profile/5a1b2c3d/66a1b2c3000000001e01abcd?xsec_token=abc"),
+        )
+        assertTrue(UrlUtils.sameSite("https://www.douyin.com/video/1", "https://m.douyin.com/share/video/1"))
+        assertFalse(UrlUtils.sameSite("https://www.douyin.com/video/1", "https://v5-dy.zjcdn.com/video.mp4"))
+        assertTrue(UrlUtils.isXianyu("https://m.tb.cn/h.jKTfz9p?tk=D3k36h8HJSG"))
     }
 }

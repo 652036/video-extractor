@@ -33,7 +33,18 @@ object FacebookExtractor {
             ?: SD_PATTERNS.firstNotNullOfOrNull { it.find(html)?.groupValues?.getOrNull(1) }
             ?: OG_VIDEO_RE.find(html)?.groupValues?.getOrNull(1)
 
-        val direct = DouyinExtractor.normalizeUrl(rawDirect) ?: return null
+        val direct = DouyinExtractor.normalizeUrl(rawDirect)
+        if (direct == null) {
+            val low = html.lowercase()
+            if (low.contains("login_form") || low.contains("/login/?next=")) {
+                return ExtractResult.NeedsAuth(
+                    platform = "Facebook",
+                    pageUrl = pageUrl,
+                    message = "Facebook 需要登录后查看，可点击「内置浏览器打开」在本机登录后嗅探",
+                )
+            }
+            return null
+        }
         val title = OG_TITLE_RE.find(html)?.groupValues?.getOrNull(1)?.trim()?.ifBlank { null } ?: "Facebook 视频"
         val cover = DouyinExtractor.normalizeUrl(OG_IMAGE_RE.find(html)?.groupValues?.getOrNull(1))
 

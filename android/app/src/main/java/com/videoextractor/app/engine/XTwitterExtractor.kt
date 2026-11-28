@@ -46,7 +46,13 @@ object XTwitterExtractor {
                 }
             }
         }
-        if (bestUrl == null) return null
+        if (bestUrl == null) {
+            return if (payload.has("text") || payload.has("id_str")) {
+                ExtractResult.NoVideo("该推文没有包含视频（可能为纯文本或图片推文）")
+            } else {
+                null
+            }
+        }
 
         return ExtractResult.Success(
             ExtractedVideo(
@@ -67,8 +73,10 @@ object XTwitterExtractor {
     fun parseFxTwitterPayload(payload: JSONObject, pageUrl: String): ExtractResult? {
         val tweet = payload.optJSONObject("tweet") ?: return null
         val text = tweet.optString("text").trim().ifBlank { "X 视频" }.lines().first().take(120)
-        val videos = tweet.optJSONObject("media")?.optJSONArray("videos") ?: return null
-        if (videos.length() == 0) return null
+        val videos = tweet.optJSONObject("media")?.optJSONArray("videos")
+        if (videos == null || videos.length() == 0) {
+            return ExtractResult.NoVideo("该推文没有包含视频（可能为纯文本或图片推文）")
+        }
         val first = videos.optJSONObject(0) ?: return null
         val direct = DouyinExtractor.normalizeUrl(first.optString("url")) ?: return null
         val cover = DouyinExtractor.normalizeUrl(first.optString("thumbnail_url"))

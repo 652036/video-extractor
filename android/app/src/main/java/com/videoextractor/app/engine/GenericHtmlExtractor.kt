@@ -31,7 +31,7 @@ object GenericHtmlExtractor {
             ?: return null
 
         val low = videoUrl.lowercase()
-        if (!low.contains(".mp4") && !low.contains(".m3u8") && !low.contains("video")) {
+        if (!low.contains(".mp4") && !low.contains(".m3u8") && !low.contains(".webm") && !low.contains(".mov")) {
             return null
         }
 

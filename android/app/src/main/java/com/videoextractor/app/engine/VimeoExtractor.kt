@@ -73,10 +73,16 @@ object VimeoExtractor {
 
     fun extract(url: String, client: OkHttpClient = HttpClients.default): ExtractResult? {
         val vimeoId = UrlUtils.vimeoIdOf(url) ?: return null
-        val pageUrl = "https://vimeo.com/$vimeoId"
+        val hash = UrlUtils.vimeoHashOf(url)
+        val pageUrl = if (hash != null) "https://vimeo.com/$vimeoId/$hash" else "https://vimeo.com/$vimeoId"
+        val configUrl = if (hash != null) {
+            "https://player.vimeo.com/video/$vimeoId/config?h=$hash"
+        } else {
+            "https://player.vimeo.com/video/$vimeoId/config"
+        }
         val cookies = HttpClients.webViewCookiesFor("https://vimeo.com/")
         val req = Request.Builder()
-            .url("https://player.vimeo.com/video/$vimeoId/config")
+            .url(configUrl)
             .header("User-Agent", HttpClients.DESKTOP_UA)
             .header("Referer", "https://vimeo.com/")
             .header("Accept", "application/json")

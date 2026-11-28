@@ -2,9 +2,11 @@ package com.videoextractor.app.download
 
 import android.content.ContentValues
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.StatFs
 import android.provider.MediaStore
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.UrlUtils
@@ -16,16 +18,17 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
-import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -36,23 +39,27 @@ import kotlin.coroutines.coroutineContext
 /**
  * High-speed cancellable video downloader:
  * - Probes `Range: bytes=0-1` once to resolve 302 redirects (e.g. Douyin `/aweme/v1/play/` -> CDN)
- *   and detect total size + Range support.
- * - Uses 4–8 parallel HTTP/1.1 workers (independent TCP sockets, avoiding HTTP/2 single-socket
- *   CDN bandwidth pacing) pulling adaptive 512KB–2MB segments dynamically to eliminate slow-tail stalls.
- * - Hooks every OkHttp Call into coroutine cancellation so canceling immediately aborts
- *   all blocking sockets and deletes partial temp / MediaStore files cleanly.
+ *   and detect total size + true HTTP 206 Range support.
+ * - Uses 4–8 parallel HTTP/1.1 workers (independent TCP sockets, bypassing per-socket CDN pacing)
+ *   pulling adaptive 512KB–2MB segments dynamically to eliminate slow-tail stalls.
+ * - Verifies Content-Type, Content-Range start offsets, and exact downloaded byte counts.
+ * - Binds every OkHttp Call to coroutine cancellation and guarantees temp/MediaStore cleanup.
  */
 object MediaDownloader {
     private const val IO_BUF_SIZE = 128 * 1024
     private const val COPY_BUF_SIZE = 256 * 1024
     private const val MIN_PARALLEL_BYTES = 512_000L
     private const val TMP_PREFIX = "ve_dl_"
-    private val CONTENT_RANGE_RE = Regex("""bytes\s+\d+-\d+/(\d+)""", RegexOption.IGNORE_CASE)
+    private val CONTENT_RANGE_RE = Regex("""bytes\s+(\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
+    private val NON_RETRYABLE_HTTP = setOf(401, 403, 404, 410, 416)
+
+    private class HttpStatusException(val code: Int, message: String) : IOException(message)
 
     data class ProbeInfo(
         val resolvedUrl: String,
         val totalBytes: Long,
         val supportsRange: Boolean,
+        val invalidContentType: String? = null,
     )
 
     fun chooseThreadCount(totalBytes: Long): Int = when {
@@ -81,16 +88,23 @@ object MediaDownloader {
         return out
     }
 
-    fun parseTotalFromContentRange(header: String?): Long? {
+    fun parseContentRange(header: String?): Triple<Long, Long, Long>? {
         if (header.isNullOrBlank()) return null
-        return CONTENT_RANGE_RE.find(header)?.groupValues?.getOrNull(1)?.toLongOrNull()
+        val m = CONTENT_RANGE_RE.find(header) ?: return null
+        val start = m.groupValues[1].toLongOrNull() ?: return null
+        val end = m.groupValues[2].toLongOrNull() ?: return null
+        val total = m.groupValues[3].toLongOrNull() ?: return null
+        return Triple(start, end, total)
     }
 
-    /** Removes any orphaned temp files left in cacheDir from interrupted/crashed downloads. */
-    fun cleanupStaleTempFiles(context: Context) {
+    fun parseTotalFromContentRange(header: String?): Long? = parseContentRange(header)?.third
+
+    /** Removes orphaned temp files in cacheDir older than [minAgeMs] (or all when 0). */
+    fun cleanupStaleTempFiles(context: Context, minAgeMs: Long = 0L) {
         try {
+            val cutoff = System.currentTimeMillis() - minAgeMs
             context.cacheDir.listFiles()?.forEach { f ->
-                if (f.isFile && f.name.startsWith(TMP_PREFIX)) {
+                if (f.isFile && f.name.startsWith(TMP_PREFIX) && (minAgeMs <= 0L || f.lastModified() < cutoff)) {
                     f.delete()
                 }
             }
@@ -99,19 +113,38 @@ object MediaDownloader {
         }
     }
 
+    private fun isBadMediaContentType(ct: String?): Boolean {
+        val low = ct.orEmpty().lowercase()
+        return low.startsWith("text/") || low.startsWith("application/json") || low.startsWith("application/xml")
+    }
+
+    private fun mergeCookies(existing: String?, extra: String?): String? {
+        if (existing.isNullOrBlank()) return extra?.takeIf { it.isNotBlank() }
+        if (extra.isNullOrBlank()) return existing
+        val map = HttpClients.parseCookieHeader(extra)
+        map.putAll(HttpClients.parseCookieHeader(existing))
+        return map.entries.joinToString("; ") { "${it.key}=${it.value}" }.ifBlank { null }
+    }
+
     private fun baseRequestBuilder(url: String, headers: Map<String, String>, cookieHeader: String?): Request.Builder {
         val builder = Request.Builder().url(url)
         var hasUa = false
+        var existingCookie: String? = null
         for ((k, v) in headers) {
-            if (k.equals("User-Agent", ignoreCase = true)) hasUa = true
-            builder.header(k, v)
+            when {
+                k.equals("User-Agent", ignoreCase = true) -> {
+                    hasUa = true
+                    builder.header(k, v)
+                }
+                k.equals("Cookie", ignoreCase = true) -> existingCookie = v
+                else -> builder.header(k, v)
+            }
         }
         if (!hasUa) {
             builder.header("User-Agent", HttpClients.MOBILE_UA)
         }
-        if (!cookieHeader.isNullOrBlank()) {
-            builder.header("Cookie", cookieHeader)
-        }
+        mergeCookies(existingCookie, cookieHeader)?.let { builder.header("Cookie", it) }
+        builder.header("Accept-Encoding", "identity")
         return builder
     }
 
@@ -146,6 +179,15 @@ object MediaDownloader {
                 .build()
             executeCancellable(HttpClients.downloadH1, req) { resp ->
                 val finalUrl = resp.request.url.toString()
+                val ct = resp.header("Content-Type")
+                if (resp.isSuccessful && isBadMediaContentType(ct)) {
+                    return@executeCancellable ProbeInfo(
+                        resolvedUrl = finalUrl,
+                        totalBytes = -1L,
+                        supportsRange = false,
+                        invalidContentType = ct,
+                    )
+                }
                 when (resp.code) {
                     206 -> {
                         val total = parseTotalFromContentRange(resp.header("Content-Range")) ?: -1L
@@ -153,8 +195,8 @@ object MediaDownloader {
                     }
                     200 -> {
                         val total = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                        val acceptRange = resp.header("Accept-Ranges").orEmpty().contains("bytes", ignoreCase = true)
-                        ProbeInfo(resolvedUrl = finalUrl, totalBytes = total, supportsRange = acceptRange && total > 0L)
+                        // Server ignored Range: bytes=0-1 and returned 200 -> do NOT attempt parallel Range.
+                        ProbeInfo(resolvedUrl = finalUrl, totalBytes = total, supportsRange = false)
                     }
                     else -> ProbeInfo(resolvedUrl = finalUrl, totalBytes = -1L, supportsRange = false)
                 }
@@ -163,6 +205,15 @@ object MediaDownloader {
             throw ce
         } catch (_: Exception) {
             ProbeInfo(resolvedUrl = video.directUrl, totalBytes = -1L, supportsRange = false)
+        }
+    }
+
+    private fun availableBytesAt(dir: File): Long {
+        return try {
+            val stat = StatFs(dir.absolutePath)
+            stat.availableBytes
+        } catch (_: Throwable) {
+            Long.MAX_VALUE
         }
     }
 
@@ -175,24 +226,44 @@ object MediaDownloader {
             return@withContext DownloadState.Failed("当前直链为 HLS (.m3u8) 流媒体，暂不支持直接保存单文件，请点击「复制直链」使用播放器打开")
         }
 
-        cleanupStaleTempFiles(context)
-
         val ext = video.ext.lowercase().ifBlank { "mp4" }
         val baseName = UrlUtils.sanitizeFilename(video.title)
         val displayName = "${baseName}_${System.currentTimeMillis() % 10000}.$ext"
         val mimeType = if (ext == "webm") "video/webm" else "video/mp4"
-        val cookieHeader = HttpClients.webViewCookiesFor(video.directUrl)
+        val originCookie = HttpClients.webViewCookiesFor(video.directUrl)
 
         onProgress(DownloadState.Downloading(-1f, 0L, -1L, 0L, 1, "正在连接并探测多线程加速…"))
 
-        val probeInfo = probe(video, cookieHeader)
+        val probeInfo = probe(video, originCookie)
         coroutineContext.ensureActive()
+
+        if (probeInfo.invalidContentType != null) {
+            return@withContext DownloadState.Failed("视频直链已失效或返回非视频内容（${probeInfo.invalidContentType}），请重新解析")
+        }
+
         val effectiveUrl = probeInfo.resolvedUrl
-        val effectiveCookies = HttpClients.webViewCookiesFor(effectiveUrl) ?: cookieHeader
-        val threads = if (probeInfo.supportsRange) chooseThreadCount(probeInfo.totalBytes) else 1
+        // Only send origin cookies to the redirected CDN if it shares the same site; otherwise only host-specific cookies.
+        val effectiveCookies = HttpClients.webViewCookiesFor(effectiveUrl)
+            ?: if (UrlUtils.sameSite(effectiveUrl, video.directUrl)) originCookie else null
+
+        val availCache = availableBytesAt(context.cacheDir)
+        if (probeInfo.totalBytes > 0L && availCache < probeInfo.totalBytes + 10L * 1024 * 1024) {
+            return@withContext DownloadState.Failed("设备可用存储空间不足，无法保存该视频")
+        }
+
+        val canUseParallelDisk = probeInfo.totalBytes <= 0L ||
+            availCache >= probeInfo.totalBytes * 2L + 20L * 1024 * 1024
+        val threads = if (probeInfo.supportsRange && canUseParallelDisk) {
+            chooseThreadCount(probeInfo.totalBytes)
+        } else {
+            1
+        }
+
+        var fallbackUrl = effectiveUrl
+        var fallbackCookies = effectiveCookies
 
         if (threads > 1 && probeInfo.totalBytes >= MIN_PARALLEL_BYTES) {
-            val tmpFile = File(context.cacheDir, "${TMP_PREFIX}${System.currentTimeMillis()}.$ext.tmp")
+            val tmpFile = File(context.cacheDir, "${TMP_PREFIX}${System.currentTimeMillis()}_${Thread.currentThread().id}.$ext.tmp")
             try {
                 downloadParallelToFile(
                     targetUrl = effectiveUrl,
@@ -217,9 +288,22 @@ object MediaDownloader {
                 return@withContext saveTempFileToGallery(context, tmpFile, displayName, mimeType)
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (e: HttpStatusException) {
+                coroutineContext.ensureActive()
+                if (e.code == 403 || e.code == 410) {
+                    // Signed 302 CDN URL may have expired; fall back to original URL.
+                    fallbackUrl = video.directUrl
+                    fallbackCookies = originCookie
+                }
+            } catch (e: IOException) {
+                coroutineContext.ensureActive()
+                val msg = e.message.orEmpty()
+                if (msg.contains("ENOSPC", true) || msg.contains("No space", true)) {
+                    return@withContext DownloadState.Failed("设备存储空间不足")
+                }
+                // Otherwise fall back to single-stream download
             } catch (_: Exception) {
                 coroutineContext.ensureActive()
-                // Fall back to single-stream download if parallel range fails on a strict CDN
             } finally {
                 tmpFile.delete()
             }
@@ -227,9 +311,9 @@ object MediaDownloader {
 
         downloadSingleStreamToGallery(
             context = context,
-            targetUrl = effectiveUrl,
+            targetUrl = fallbackUrl,
             headers = video.headers,
-            cookieHeader = effectiveCookies,
+            cookieHeader = fallbackCookies,
             displayName = displayName,
             mimeType = mimeType,
             onProgress = onProgress,
@@ -244,97 +328,114 @@ object MediaDownloader {
         threads: Int,
         destFile: File,
         onProgress: (DownloadState.Downloading) -> Unit,
-    ) = coroutineScope {
+    ) {
         val segments = computeSegments(totalBytes, threads)
         val nextIndex = AtomicInteger(0)
         val downloaded = AtomicLong(0L)
         val lastReportTime = AtomicLong(System.currentTimeMillis())
         val lastReportBytes = AtomicLong(0L)
+        var emaSpeed = 0.0
         val reportLock = Any()
 
+        // Keep coroutineScope INSIDE RandomAccessFile.use so all child workers terminate before raf.close().
         RandomAccessFile(destFile, "rw").use { raf ->
             raf.setLength(totalBytes)
             val channel = raf.channel
 
-            val workerCount = minOf(threads, segments.size)
-            val workers = (0 until workerCount).map {
-                async(Dispatchers.IO) {
-                    val buf = ByteArray(IO_BUF_SIZE)
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val idx = nextIndex.getAndIncrement()
-                        if (idx >= segments.size) break
-                        val range = segments[idx]
-                        var offset = range.first
-                        val end = range.last
-                        var attempt = 0
-                        while (offset <= end) {
+            coroutineScope {
+                val workerCount = minOf(threads, segments.size)
+                val workers = (0 until workerCount).map {
+                    async(Dispatchers.IO) {
+                        val buf = ByteArray(IO_BUF_SIZE)
+                        while (true) {
                             coroutineContext.ensureActive()
-                            try {
-                                val req = baseRequestBuilder(targetUrl, headers, cookieHeader)
-                                    .header("Range", "bytes=$offset-$end")
-                                    .get()
-                                    .build()
-                                executeCancellable(HttpClients.downloadH1, req) { resp ->
-                                    if (resp.code != 206 && !(offset == 0L && resp.code == 200)) {
-                                        throw IllegalStateException("HTTP ${resp.code} on range $offset-$end")
-                                    }
-                                    val body = resp.body ?: throw IllegalStateException("Empty chunk body")
-                                    body.byteStream().use { input ->
-                                        while (offset <= end) {
-                                            coroutineContext.ensureActive()
-                                            val remaining = (end - offset + 1).coerceAtMost(buf.size.toLong()).toInt()
-                                            val n = input.read(buf, 0, remaining)
-                                            if (n <= 0) break
-                                            val bb = ByteBuffer.wrap(buf, 0, n)
-                                            var pos = offset
-                                            while (bb.hasRemaining()) {
-                                                val written = channel.write(bb, pos)
-                                                pos += written
-                                            }
-                                            offset += n
-                                            val totalRead = downloaded.addAndGet(n.toLong())
-                                            val now = System.currentTimeMillis()
-                                            if (now - lastReportTime.get() >= 250L || totalRead >= totalBytes) {
-                                                synchronized(reportLock) {
-                                                    val prevTime = lastReportTime.get()
-                                                    val dt = now - prevTime
-                                                    if (dt >= 250L || totalRead >= totalBytes) {
-                                                        val prevBytes = lastReportBytes.get()
-                                                        val speed = if (dt > 0) ((totalRead - prevBytes) * 1000L) / dt else 0L
-                                                        lastReportTime.set(now)
-                                                        lastReportBytes.set(totalRead)
-                                                        onProgress(
-                                                            DownloadState.Downloading(
-                                                                progress = (totalRead.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f),
-                                                                bytesRead = totalRead,
-                                                                totalBytes = totalBytes,
-                                                                speedBytesPerSec = speed.coerceAtLeast(0L),
-                                                                threads = workerCount,
-                                                                stage = "${workerCount}线程并发下载中",
+                            val idx = nextIndex.getAndIncrement()
+                            if (idx >= segments.size) break
+                            val range = segments[idx]
+                            var offset = range.first
+                            val end = range.last
+                            var attempt = 0
+                            while (offset <= end) {
+                                coroutineContext.ensureActive()
+                                try {
+                                    val req = baseRequestBuilder(targetUrl, headers, cookieHeader)
+                                        .header("Range", "bytes=$offset-$end")
+                                        .get()
+                                        .build()
+                                    executeCancellable(HttpClients.downloadH1, req) { resp ->
+                                        if (resp.code != 206) {
+                                            throw HttpStatusException(resp.code, "HTTP ${resp.code} on range $offset-$end")
+                                        }
+                                        val cr = parseContentRange(resp.header("Content-Range"))
+                                        if (cr != null && cr.first != offset) {
+                                            throw IOException("Range mismatch: expected $offset got ${cr.first}")
+                                        }
+                                        val body = resp.body ?: throw IOException("Empty chunk body")
+                                        body.byteStream().use { input ->
+                                            while (offset <= end) {
+                                                coroutineContext.ensureActive()
+                                                val remaining = (end - offset + 1).coerceAtMost(buf.size.toLong()).toInt()
+                                                val n = input.read(buf, 0, remaining)
+                                                if (n <= 0) break
+                                                val bb = ByteBuffer.wrap(buf, 0, n)
+                                                var pos = offset
+                                                while (bb.hasRemaining()) {
+                                                    val written = channel.write(bb, pos)
+                                                    pos += written
+                                                }
+                                                offset += n
+                                                val totalRead = downloaded.addAndGet(n.toLong())
+                                                val now = System.currentTimeMillis()
+                                                if (now - lastReportTime.get() >= 250L || totalRead >= totalBytes) {
+                                                    synchronized(reportLock) {
+                                                        val prevTime = lastReportTime.get()
+                                                        val dt = now - prevTime
+                                                        if (dt >= 250L || totalRead >= totalBytes) {
+                                                            val prevBytes = lastReportBytes.get()
+                                                            if (dt >= 250L) {
+                                                                val instant = ((totalRead - prevBytes) * 1000.0) / dt
+                                                                emaSpeed = if (emaSpeed <= 0.0) instant else (0.3 * instant + 0.7 * emaSpeed)
+                                                                lastReportTime.set(now)
+                                                                lastReportBytes.set(totalRead)
+                                                            }
+                                                            onProgress(
+                                                                DownloadState.Downloading(
+                                                                    progress = (totalRead.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f),
+                                                                    bytesRead = totalRead,
+                                                                    totalBytes = totalBytes,
+                                                                    speedBytesPerSec = emaSpeed.toLong().coerceAtLeast(0L),
+                                                                    threads = workerCount,
+                                                                    stage = "${workerCount}线程并发下载中",
+                                                                )
                                                             )
-                                                        )
+                                                        }
                                                     }
                                                 }
                                             }
                                         }
                                     }
+                                    if (offset <= end) {
+                                        throw IOException("Premature EOF at $offset/$end")
+                                    }
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (e: HttpStatusException) {
+                                    if (e.code in NON_RETRYABLE_HTTP) throw e
+                                    attempt++
+                                    if (attempt > 2) throw e
+                                    delay(300L * attempt)
+                                } catch (e: Exception) {
+                                    coroutineContext.ensureActive()
+                                    attempt++
+                                    if (attempt > 2) throw e
+                                    delay(300L * attempt)
                                 }
-                                if (offset <= end) {
-                                    throw IllegalStateException("Premature EOF at $offset/$end")
-                                }
-                            } catch (ce: CancellationException) {
-                                throw ce
-                            } catch (e: Exception) {
-                                coroutineContext.ensureActive()
-                                attempt++
-                                if (attempt > 2) throw e
                             }
                         }
                     }
                 }
+                workers.awaitAll()
             }
-            workers.awaitAll()
         }
     }
 
@@ -347,26 +448,31 @@ object MediaDownloader {
         mimeType: String,
         onProgress: (DownloadState.Downloading) -> Unit,
     ): DownloadState = withContext(Dispatchers.IO) {
-        val req = baseRequestBuilder(targetUrl, headers, cookieHeader).get().build()
         var target: OutputTarget? = null
         var completed = false
         try {
+            val req = baseRequestBuilder(targetUrl, headers, cookieHeader).get().build()
             executeCancellable(HttpClients.downloadH1, req) { resp ->
                 if (!resp.isSuccessful) {
                     return@executeCancellable DownloadState.Failed("下载失败（HTTP ${resp.code}）")
                 }
+                val ct = resp.header("Content-Type")
+                if (isBadMediaContentType(ct)) {
+                    return@executeCancellable DownloadState.Failed("视频直链已失效（返回 $ct），请重新解析")
+                }
                 val body = resp.body ?: return@executeCancellable DownloadState.Failed("响应体为空")
                 val total = body.contentLength()
                 val outTarget = openOutputStream(context, displayName, mimeType)
-                    ?: return@executeCancellable DownloadState.Failed("无法创建系统相册视频文件")
+                    ?: return@executeCancellable DownloadState.Failed("无法创建系统相册视频文件（请检查存储权限）")
                 target = outTarget
 
-                BufferedOutputStream(outTarget.stream, COPY_BUF_SIZE).use { os ->
+                outTarget.stream.use { os ->
                     body.byteStream().use { input ->
                         val buf = ByteArray(IO_BUF_SIZE)
                         var readTotal = 0L
                         var lastTime = System.currentTimeMillis()
                         var lastBytes = 0L
+                        var emaSpeed = 0.0
                         while (true) {
                             coroutineContext.ensureActive()
                             val n = input.read(buf)
@@ -376,16 +482,19 @@ object MediaDownloader {
                             val now = System.currentTimeMillis()
                             val dt = now - lastTime
                             if (dt >= 250L || (total > 0 && readTotal >= total)) {
-                                val speed = if (dt > 0) ((readTotal - lastBytes) * 1000L) / dt else 0L
-                                lastTime = now
-                                lastBytes = readTotal
+                                if (dt >= 250L) {
+                                    val instant = ((readTotal - lastBytes) * 1000.0) / dt
+                                    emaSpeed = if (emaSpeed <= 0.0) instant else (0.3 * instant + 0.7 * emaSpeed)
+                                    lastTime = now
+                                    lastBytes = readTotal
+                                }
                                 val progress = if (total > 0) (readTotal.toFloat() / total.toFloat()).coerceIn(0f, 1f) else -1f
                                 onProgress(
                                     DownloadState.Downloading(
                                         progress = progress,
                                         bytesRead = readTotal,
                                         totalBytes = total,
-                                        speedBytesPerSec = speed.coerceAtLeast(0L),
+                                        speedBytesPerSec = emaSpeed.toLong().coerceAtLeast(0L),
                                         threads = 1,
                                         stage = "单线程下载中",
                                     )
@@ -393,10 +502,13 @@ object MediaDownloader {
                             }
                         }
                         os.flush()
+                        if (readTotal <= 0L || (total > 0L && readTotal < total)) {
+                            return@executeCancellable DownloadState.Failed("下载中断（已收 $readTotal / $total 字节），已自动清理残余文件")
+                        }
                     }
                 }
                 coroutineContext.ensureActive()
-                markMediaStoreComplete(context, outTarget.uri)
+                markMediaStoreComplete(context, outTarget, mimeType)
                 completed = true
                 DownloadState.Saved(displayName = displayName, uriString = outTarget.uri.toString())
             }
@@ -417,11 +529,13 @@ object MediaDownloader {
         displayName: String,
         mimeType: String,
     ): DownloadState {
-        val target = openOutputStream(context, displayName, mimeType)
-            ?: return DownloadState.Failed("无法创建系统相册视频文件")
+        var target: OutputTarget? = null
         var completed = false
         return try {
-            BufferedOutputStream(target.stream, COPY_BUF_SIZE).use { os ->
+            val outTarget = openOutputStream(context, displayName, mimeType)
+                ?: return DownloadState.Failed("无法创建系统相册视频文件（请检查存储权限）")
+            target = outTarget
+            outTarget.stream.use { os ->
                 FileInputStream(srcFile).use { input ->
                     val buf = ByteArray(COPY_BUF_SIZE)
                     while (true) {
@@ -433,66 +547,75 @@ object MediaDownloader {
                     os.flush()
                 }
             }
-            markMediaStoreComplete(context, target.uri)
+            markMediaStoreComplete(context, outTarget, mimeType)
             completed = true
-            DownloadState.Saved(displayName = displayName, uriString = target.uri.toString())
+            DownloadState.Saved(displayName = displayName, uriString = outTarget.uri.toString())
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
             DownloadState.Failed("写入相册失败：${e.message ?: "未知错误"}")
         } finally {
             if (!completed) {
-                target.cleanup()
+                target?.cleanup()
             }
         }
     }
 
-    private fun markMediaStoreComplete(context: Context, uri: Uri) {
+    private fun markMediaStoreComplete(context: Context, target: OutputTarget, mimeType: String) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val doneValues = ContentValues().apply {
                 put(MediaStore.Video.Media.IS_PENDING, 0)
             }
-            context.contentResolver.update(uri, doneValues, null, null)
+            context.contentResolver.update(target.uri, doneValues, null, null)
+        } else {
+            target.legacyFile?.let { file ->
+                MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf(mimeType), null)
+            }
         }
     }
 
     private data class OutputTarget(
         val stream: OutputStream,
         val uri: Uri,
+        val legacyFile: File? = null,
         val cleanup: () -> Unit,
     )
 
     private fun openOutputStream(context: Context, displayName: String, mimeType: String): OutputTarget? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
-                put(MediaStore.Video.Media.MIME_TYPE, mimeType)
-                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/VideoExtractor")
-                put(MediaStore.Video.Media.IS_PENDING, 1)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+                    put(MediaStore.Video.Media.MIME_TYPE, mimeType)
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/VideoExtractor")
+                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                }
+                val resolver = context.contentResolver
+                val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
+                val stream = resolver.openOutputStream(uri) ?: run {
+                    resolver.delete(uri, null, null)
+                    return null
+                }
+                OutputTarget(stream, uri) {
+                    runCatching { stream.close() }
+                    runCatching { resolver.delete(uri, null, null) }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val dir = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                    "VideoExtractor",
+                )
+                if (!dir.exists()) dir.mkdirs()
+                val file = File(dir, displayName)
+                val stream = FileOutputStream(file)
+                OutputTarget(stream, Uri.fromFile(file), legacyFile = file) {
+                    runCatching { stream.close() }
+                    runCatching { file.delete() }
+                }
             }
-            val resolver = context.contentResolver
-            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
-            val stream = resolver.openOutputStream(uri) ?: run {
-                resolver.delete(uri, null, null)
-                return null
-            }
-            OutputTarget(stream, uri) {
-                runCatching { stream.close() }
-                runCatching { resolver.delete(uri, null, null) }
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            val dir = File(
-                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
-                "VideoExtractor",
-            )
-            if (!dir.exists()) dir.mkdirs()
-            val file = File(dir, displayName)
-            val stream = FileOutputStream(file)
-            OutputTarget(stream, Uri.fromFile(file)) {
-                runCatching { stream.close() }
-                runCatching { file.delete() }
-            }
+        } catch (_: Exception) {
+            null
         }
     }
 }

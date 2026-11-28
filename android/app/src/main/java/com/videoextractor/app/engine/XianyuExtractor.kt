@@ -48,6 +48,8 @@ object XianyuExtractor {
     data class ParsedDetail(
         val result: ExtractResult?,
         val mtsVid: String? = null,
+        val title: String = "闲鱼视频",
+        val thumbnailUrl: String? = null,
     )
 
     fun mtopSign(token: String, ts: String, appKey: String, dataStr: String): String {
@@ -210,7 +212,7 @@ object XianyuExtractor {
         }
 
         if (direct == null) {
-            return ParsedDetail(null, mtsVid = mtsVid)
+            return ParsedDetail(null, mtsVid = mtsVid, title = title, thumbnailUrl = thumb)
         }
 
         return ParsedDetail(
@@ -229,6 +231,8 @@ object XianyuExtractor {
                 )
             ),
             mtsVid = mtsVid,
+            title = title,
+            thumbnailUrl = thumb,
         )
     }
 
@@ -287,7 +291,18 @@ object XianyuExtractor {
                         }
                     }
                     val body = resp.body?.string().orEmpty()
-                    if (body.isBlank()) null else JSONObject(body)
+                    if (body.isBlank()) {
+                        null
+                    } else if (!body.trimStart().startsWith("{")) {
+                        val low = body.lowercase()
+                        if (low.contains("punish") || low.contains("baxia") || low.contains("rgv587")) {
+                            JSONObject().put("ret", JSONArray().put("RGV587_ERROR::HTML_PUNISH"))
+                        } else {
+                            null
+                        }
+                    } else {
+                        JSONObject(body)
+                    }
                 }
             } catch (_: Exception) {
                 null
@@ -344,9 +359,8 @@ object XianyuExtractor {
                     lastAuth = res
                     continue
                 }
-                is ExtractResult.Success -> {
-                    var video = res.video
-                    if (!parsed.mtsVid.isNullOrBlank()) {
+                is ExtractResult.Success, null -> {
+                    val hdUrl = if (!parsed.mtsVid.isNullOrBlank()) {
                         val vqPayload = callMtop(
                             client = client,
                             api = MTOP_VIDEO_QUERY,
@@ -362,12 +376,30 @@ object XianyuExtractor {
                             ua = HttpClients.DESKTOP_UA,
                             cookieJar = jar,
                         )
-                        val hdUrl = vqPayload?.let { parseVideoQuery(it) }
-                        if (!hdUrl.isNullOrBlank()) {
-                            video = video.copy(directUrl = hdUrl)
-                        }
+                        vqPayload?.let { parseVideoQuery(it) }
+                    } else {
+                        null
                     }
-                    return ExtractResult.Success(video)
+
+                    if (res is ExtractResult.Success) {
+                        val video = if (!hdUrl.isNullOrBlank()) res.video.copy(directUrl = hdUrl) else res.video
+                        return ExtractResult.Success(video)
+                    } else if (!hdUrl.isNullOrBlank()) {
+                        return ExtractResult.Success(
+                            ExtractedVideo(
+                                title = parsed.title,
+                                directUrl = hdUrl,
+                                pageUrl = pageUrl,
+                                platform = "闲鱼",
+                                engine = "xianyu-mtop",
+                                thumbnailUrl = parsed.thumbnailUrl,
+                                headers = mapOf(
+                                    "User-Agent" to HttpClients.MOBILE_UA,
+                                    "Referer" to "https://www.goofish.com/",
+                                ),
+                            )
+                        )
+                    }
                 }
                 else -> continue
             }
