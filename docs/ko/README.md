@@ -3,8 +3,8 @@
 **공개** 동영상 공유 문구 또는 URL을 붙여넣으면, 서버가 여러 추출 엔진을 병렬로 경합시켜 가능하면 워터마크 없는/원본 직링크를 반환하고 다운로드합니다.
 
 <p align="center">
-  <a href="../../README.md">EN</a> ·
-  <a href="../zh-CN/README.md">zh-CN</a> ·
+  <a href="../../README.md">简体中文</a> ·
+  <a href="../en/README.md">EN</a> ·
   <a href="../ja/README.md">ja</a> ·
   <a href="../ko/README.md">ko</a> ·
   <a href="../es/README.md">es</a> ·

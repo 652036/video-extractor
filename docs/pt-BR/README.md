@@ -3,8 +3,8 @@
 Cole um texto de compartilhamento ou URL de vídeo **público**. O servidor faz vários extratores competirem em paralelo e devolve um link direto (de preferência sem marca d’água) para baixar o arquivo original.
 
 <p align="center">
-  <a href="../../README.md">EN</a> ·
-  <a href="../zh-CN/README.md">zh-CN</a> ·
+  <a href="../../README.md">简体中文</a> ·
+  <a href="../en/README.md">EN</a> ·
   <a href="../ja/README.md">ja</a> ·
   <a href="../ko/README.md">ko</a> ·
   <a href="../es/README.md">es</a> ·

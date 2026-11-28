@@ -3,8 +3,8 @@
 **公開**動画の共有文または URL を貼り付けると、サーバーが複数の抽出エンジンを並列で競わせ、なるべく透かしなし／原画の直リンクを返してダウンロードできます。
 
 <p align="center">
-  <a href="../../README.md">EN</a> ·
-  <a href="../zh-CN/README.md">zh-CN</a> ·
+  <a href="../../README.md">简体中文</a> ·
+  <a href="../en/README.md">EN</a> ·
   <a href="../ja/README.md">ja</a> ·
   <a href="../ko/README.md">ko</a> ·
   <a href="../es/README.md">es</a> ·

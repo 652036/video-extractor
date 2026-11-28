@@ -1,10 +1,10 @@
 # video-extractor
 
-Paste a public video share text or URL. The server races several extractors in parallel and returns a direct link (preferably without platform watermark) so you can download the original file.
+粘贴公开视频的分享口令或链接，自动提取原片或无水印直链并下载。提供**独立安卓 App** 和**电脑端 Web / API 服务**两种用法。
 
 <p align="center">
-  <a href="README.md">EN</a> ·
-  <a href="docs/zh-CN/README.md">zh-CN</a> ·
+  <a href="README.md">简体中文</a> ·
+  <a href="docs/en/README.md">EN</a> ·
   <a href="docs/ja/README.md">ja</a> ·
   <a href="docs/ko/README.md">ko</a> ·
   <a href="docs/es/README.md">es</a> ·
@@ -19,21 +19,24 @@ Paste a public video share text or URL. The server races several extractors in p
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688.svg)](https://fastapi.tiangolo.com/)
 
-**Public UGC only.** Membership / DRM platforms (Tencent Video, iQIYI, Youku, Mango TV, Netflix, Disney+, HBO, Prime Video, Spotify, Hulu, and similar) are refused before any extractor runs. This project does not steal logins, phish cookies, or MITM WeChat Channels.
+**仅支持公开 UGC 视频。** 腾讯视频、爱奇艺、优酷、芒果TV、Netflix、Disney+、HBO、Prime Video、Spotify、Hulu 等会员 / DRM 平台以及微信视频号会在解析前直接拦截，不做会员破解、Cookie 窃取或抓包绕过。
 
-## Features
+## 安卓端（手机本地直接跑）
 
-- Web UI at `http://127.0.0.1:8787` — paste share text or a URL, preview, download
-- Multi-engine race: first successful extractor wins; others are cancelled
-- Engines: `share-page`, `douyin-browser` (headless Chrome), `xianyu`, `yt-dlp`, `videofetch`, `you-get`, `webparser`, `lux`
-- Extracts the first `http(s)` URL from clipboard-style share slogans
-- Supports local Netscape cookie files or `--cookies-from-browser` for authentication
-- Explicit block list for VIP / DRM hosts; WeChat Channels login/MITM capture refused
-- JSON API: parse, download, health, engines, OpenAPI at `/api/docs`
+独立的 Kotlin / Jetpack Compose 客户端位于 [android/](android/)，直接在手机本地解析和下载，不需要自己搭服务端。APK 直接在 [Releases](https://github.com/652036/video-extractor/releases) 下载，构建方法见 [android/README.md](android/README.md)。
 
-## Quick Start
+- 支持抖音、快手、闲鱼、小红书、B 站、YouTube、TikTok、X (Twitter)、Instagram、Facebook、Reddit、Vimeo 及常见网页视频
+- 支持从其他 App 直接「分享」到本应用，自动识别口令里的链接
+- 支持多线程分段下载、前台服务后台 / 锁屏下载、按需在线预览、直接保存到相册 `Movies/VideoExtractor`
+- 碰到登录或风控限制时，可切到内置浏览器打开，Cookie 仅存在本机，随时一键清除
 
-### macOS / Linux
+## 电脑端 Web / API
+
+服务端并行调用多个解析引擎（`share-page`、`douyin-browser`、`xianyu`、`yt-dlp`、`videofetch`、`you-get`、`webparser`、`lux`），谁先拿到结果就用谁，其余自动取消。
+
+### 快速启动
+
+**macOS / Linux**
 
 ```bash
 cd video-extractor
@@ -41,32 +44,30 @@ chmod +x start.sh
 ./start.sh
 ```
 
-### Windows
+**Windows**
 
 ```powershell
 cd video-extractor
 .\start.ps1
-# or: start.bat
+# 或直接运行 start.bat
 ```
 
-Open **http://127.0.0.1:8787**.
+启动后浏览器打开 **http://127.0.0.1:8787**。
 
-### Android APK (standalone on-device)
+`start.sh` / `start.ps1` 会自动创建虚拟环境、尝试安装可选引擎（`videofetch`、`you-get`、Playwright），并在缺失时自动下载对应平台的 `lux` v0.24.1 到 `bin/`。
 
-A standalone Kotlin / Jetpack Compose Android app lives in [android/](android/) (no server required — runs directly on your phone with OkHttp + built-in WebView sniffer + ExoPlayer preview + MediaStore gallery download + system Share menu support). See [android/README.md](android/README.md) or download the latest APK from [Releases](https://github.com/652036/video-extractor/releases).
-
-Manual install (any OS):
+**手动启动**
 
 ```bash
 python3 -m venv .venv
 # Windows: py -3 -m venv .venv && .venv\Scripts\activate
 source .venv/bin/activate
 pip install -r requirements.txt
-# optional: pip install videofetch you-get
+# 可选：pip install videofetch you-get
 python -m uvicorn app.main:app --host 0.0.0.0 --port 8787
 ```
 
-`ffmpeg` should be on `PATH` (yt-dlp uses it to merge audio/video):
+电脑端使用 `yt-dlp` 合并音视频需要 `ffmpeg`：
 
 ```bash
 # macOS
@@ -75,56 +76,51 @@ brew install ffmpeg
 # Debian / Ubuntu
 sudo apt-get install ffmpeg
 
-# Windows (pick one; may need admin)
+# Windows
 winget install --id Gyan.FFmpeg -e
-# choco install ffmpeg
+# 或 choco install ffmpeg
 ```
-
-`start.sh` / `start.ps1` also try to install optional engines (`videofetch`, `you-get`, Playwright) and auto-download the matching `lux` v0.24.1 release (Linux / macOS / Windows, x86_64 or arm64) into `bin/` when missing.
 
 ## API
 
-| Method | Path | Description |
+| 方法 | 路径 | 说明 |
 |---|---|---|
-| `POST` | `/api/parse` | Body `{"url":"..."}` or multipart (`url`, optional `cookies_file`, `cookies_from_browser`) |
-| `GET` | `/api/download?job=...` | Attachment download for a parse job |
-| `GET` | `/api/preview?job=...` | Stream preview for a job |
-| `GET` | `/api/health` | Engine + ffmpeg status; cookie flags only say *configured*, never contents |
-| `GET` | `/api/engines` | Engine list |
-| `GET` | `/api/docs` | OpenAPI UI |
+| `POST` | `/api/parse` | JSON `{"url":"..."}` 或 multipart 表单（`url`，可选 `cookies_file`、`cookies_from_browser`） |
+| `GET` | `/api/download?job=...` | 下载解析结果文件 |
+| `GET` | `/api/preview?job=...` | 在线预览视频流 |
+| `GET` | `/api/health` | 查看引擎与 ffmpeg 状态（不返回 Cookie 内容） |
+| `GET` | `/api/engines` | 查看已启用引擎列表 |
+| `GET` | `/api/docs` | OpenAPI 接口文档 |
 
-Success payload includes `ok`, `title`, `ext`, `filesize`, `thumbnail`, `extractor`, `platform`, `download_url`, `direct_url`, `preview_url`, `job`. Guest blocks may return `{ok:false, needs_cookie:true, hint:"..."}`.
+解析成功返回 `ok`、`title`、`ext`、`filesize`、`thumbnail`、`extractor`、`platform`、`download_url`、`direct_url`、`preview_url`、`job`。需要登录时可能返回 `{ok:false, needs_cookie:true, hint:"..."}`。
 
-Timeouts: ~25s per engine, ~30s overall; Douyin/Kuaishou first race share-page + webparser + lux + `douyin-browser` (~25s), overall up to ~95s.
+超时设置：单引擎约 25 秒，普通链接整体约 30 秒；抖音 / 快手会优先并发 `share-page`、`webparser`、`lux`、`douyin-browser`，整体最长约 95 秒。
 
-## Supported platforms & limits
+## 支持平台与已知限制
 
-| Engine | Typical sites | Notes |
+| 引擎 | 常见站点 | 说明 |
 |---|---|---|
-| **share-page** | Douyin, Kuaishou | Guest share-page HTML (`_ROUTER_DATA` / `__APOLLO_STATE__`); no login cookie |
-| **douyin-browser** | Douyin | Headless Chrome; captures CDN `video_mp4` from `iesdouyin.com/share/video/{id}/` |
-| **xianyu** | Xianyu (`goofish.com` / `2.taobao.com` / `m.tb.cn`) | Direct MTOP API (H5 guest first; PC + UD/HD query when cookies supplied) + headless Chrome passive capture |
-| **yt-dlp** | YouTube, Bilibili, TikTok, Instagram, X, Facebook, Reddit, Weibo, Vimeo, … | Follow [yt-dlp supported sites](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md) |
-| **videofetch** | Douyin, Kuaishou, Xiaohongshu, Bilibili, … | Public-UGC clients only; VIP movie clients disabled |
-| **you-get** | Some CN / social sites | Extra fallback parser |
-| **webparser** | Douyin, Kuaishou | Keyless public JSON helpers (e.g. 17change, douyin.wtf hybrid) |
-| **lux** | Douyin, Kuaishou | Local `bin/lux` binary; fallback only |
+| **share-page** | 抖音、快手 | 直接解析游客分享页 HTML，无需 Cookie |
+| **douyin-browser** | 抖音 | 无头 Chrome 打开分享页抓取视频地址 |
+| **xianyu** | 闲鱼（`goofish.com` / `2.taobao.com` / `m.tb.cn`） | 展开短链后优先调 H5 免登录接口，有本地 Cookie 时升级 PC 高清接口，必要时回退无头浏览器 |
+| **yt-dlp** | YouTube、B 站、TikTok、Instagram、X、Facebook、Reddit、微博、Vimeo 等 | 见 [yt-dlp 支持列表](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md) |
+| **videofetch** | 抖音、快手、小红书、B 站等 | 仅启用公开 UGC 客户端 |
+| **you-get** | 部分国内 / 社交网站 | 备用解析器 |
+| **webparser** | 抖音、快手 | 公开免密钥接口 |
+| **lux** | 抖音、快手 | 本地 `bin/lux` 备用 |
 
-Platform APIs change often; parse failures are normal. Login-walled content may return `needs_cookie`.
+平台接口随时会变，偶发解析失败属正常现象：
 
-**Known limitations:**
+- **抖音**：机房 IP 访问分享页经常拿不到 `play_addr`，家用网络或走手机端成功率高得多。
+- **快手**：`yt-dlp` 不支持快手，`v.kuaishou.com` 短链较容易过期。
+- **闲鱼**：无 Cookie 时在家庭宽带下可尝试免登录接口；机房 IP 容易撞阿里风控，要稳拿高清画质需配置本机 Cookie。
+- **Vimeo / YouTube**：部分 IP 会要求登录验证，配置本机 Cookie 即可。
 
-- **Douyin**: datacenter IPs often lack `play_addr` on share pages; yt-dlp may report `needs cookie`. Public hybrid parsers or `douyin-browser` may still succeed.
-- **Kuaishou**: yt-dlp has no Kuaishou extractor. Existing `www.kuaishou.com/short-video/{id}` pages may parse via webparser; `v.kuaishou.com` shorts often expire; TLS EOF from some hosts is common.
-- **Xianyu**: without cookies, the `xianyu` engine prioritizes the mobile H5 share API (`mtop.taobao.idle.awesome.detail`) and H5 page, which work anonymously on residential IPs. Datacenter/cloud IPs often hit Alibaba risk control (`cloud_ip_bl` / `RGV587_ERROR`), and PC UD/HD quality (`mtop.idle.cloud.video.query`) requires local `--cookies-from-browser` or Netscape `cookies.txt`.
-- **Vimeo**: anonymous macOS OAuth currently returns 401; use local `--cookies-from-browser` if you are logged in.
-- **YouTube**: some IPs hit a bot wall (`Sign in to confirm you’re not a bot`); same optional local cookies apply.
+## 本地 Cookie（可选）
 
-## Optional Cookies
+遇到需要登录的页面，可以通过 Netscape 格式的 `cookies.txt` 或 `--cookies-from-browser` 传入本机浏览器的登录态（仅用于当前任务）。
 
-Some sites restrict anonymous access. Users can provide a local Netscape-format cookie file or use `--cookies-from-browser` to read cookies from a browser installed on the same machine.
-
-1. **CLI**
+**命令行启动**
 
 ```bash
 # macOS / Linux
@@ -136,9 +132,7 @@ Some sites restrict anonymous access. Users can provide a local Netscape-format 
 .\start.ps1 -CookiesFromBrowser chrome
 ```
 
-`cookies_from_browser` only reads browsers installed on that machine. It is not available on a remote server without the user’s browser profile.
-
-2. **Environment**
+**环境变量**
 
 ```bash
 export VIDEO_EXTRACTOR_COOKIES=/path/to/cookies.txt
@@ -146,24 +140,19 @@ export VIDEO_EXTRACTOR_COOKIES_FROM_BROWSER=chrome
 ./start.sh
 ```
 
-3. **Web / API**
+**网页端**
 
-Expand “Local Cookies” on the page, upload a Netscape `cookies.txt` file (e.g. via [Get cookies.txt LOCALLY](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc)), or set `cookies_from_browser`. JSON cookie exports are not supported.
+展开页面里的「本机 Cookies」，上传 Netscape 格式的 `cookies.txt`（可用 [Get cookies.txt LOCALLY](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc) 导出）或填写浏览器名称。不支持 JSON 格式。
 
-Cookie files are used only for the current parse/download task.
+## 其他文档
 
-## Architecture
+- 架构说明：[docs/zh-CN/architecture.md](docs/zh-CN/architecture.md)（[English](docs/architecture.md)）
+- 多语言文档索引：[docs/README.md](docs/README.md)
+- 更新记录：[CHANGELOG.md](CHANGELOG.md)
+- 参与贡献：[CONTRIBUTING.md](CONTRIBUTING.md) · 安全反馈：[SECURITY.md](SECURITY.md)
 
-FastAPI serves `static/` and JSON routes. `app/extract.py` expands short links, rejects blocked hosts, then runs staged engine races. The first successful result creates a short-lived job; `/api/download` materializes the file (with ffmpeg merge when needed). Details: [docs/architecture.md](docs/architecture.md). Docs index: [docs/README.md](docs/README.md).
+## 许可证与声明
 
-## Contributing
+本项目基于 [Apache License 2.0](LICENSE) 开源（Copyright 2026 652036），第三方引擎遵循各自许可证，详见 [NOTICE](NOTICE)。
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Security reports: [SECURITY.md](SECURITY.md). Changes: [CHANGELOG.md](CHANGELOG.md).
-
-## License
-
-[Apache License 2.0](LICENSE) — Copyright 2026 652036. Third-party engines remain under their own licenses; see [NOTICE](NOTICE).
-
-## Disclaimer
-
-Download only public content you have the right to save. Respect each platform’s terms and local law. This project does not provide membership cracking, DRM decryption, or unauthorized access.
+请仅下载你有权保存的公开内容，遵守各平台条款和当地法律。

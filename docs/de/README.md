@@ -3,8 +3,8 @@
 Fügen Sie einen **öffentlichen** Video-Share-Text oder eine URL ein. Der Server lässt mehrere Extraktoren parallel gegeneinander laufen und liefert einen Direktlink (möglichst ohne Wasserzeichen) zum Download der Originaldatei.
 
 <p align="center">
-  <a href="../../README.md">EN</a> ·
-  <a href="../zh-CN/README.md">zh-CN</a> ·
+  <a href="../../README.md">简体中文</a> ·
+  <a href="../en/README.md">EN</a> ·
   <a href="../ja/README.md">ja</a> ·
   <a href="../ko/README.md">ko</a> ·
   <a href="../es/README.md">es</a> ·

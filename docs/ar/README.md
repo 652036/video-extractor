@@ -5,8 +5,8 @@
 الصق نص مشاركة أو رابط فيديو **عام**. يشغّل الخادم عدة محركات استخراج بالتوازي ويعيد رابطًا مباشرًا (يفضَّل بلا علامة مائية) لتنزيل الملف الأصلي.
 
 <p align="center">
-  <a href="../../README.md">EN</a> ·
-  <a href="../zh-CN/README.md">zh-CN</a> ·
+  <a href="../../README.md">简体中文</a> ·
+  <a href="../en/README.md">EN</a> ·
   <a href="../ja/README.md">ja</a> ·
   <a href="../ko/README.md">ko</a> ·
   <a href="../es/README.md">es</a> ·

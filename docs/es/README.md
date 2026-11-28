@@ -3,8 +3,8 @@
 Pega un texto o URL de vídeo **público**. El servidor hace competir varios extractores en paralelo y devuelve un enlace directo (preferiblemente sin marca de agua) para descargar el archivo original.
 
 <p align="center">
-  <a href="../../README.md">EN</a> ·
-  <a href="../zh-CN/README.md">zh-CN</a> ·
+  <a href="../../README.md">简体中文</a> ·
+  <a href="../en/README.md">EN</a> ·
   <a href="../ja/README.md">ja</a> ·
   <a href="../ko/README.md">ko</a> ·
   <a href="../es/README.md">es</a> ·

@@ -3,8 +3,8 @@
 Вставьте **публичный** текст шаринга или URL видео. Сервер параллельно запускает несколько экстракторов и возвращает прямую ссылку (по возможности без водяного знака) для скачивания исходного файла.
 
 <p align="center">
-  <a href="../../README.md">EN</a> ·
-  <a href="../zh-CN/README.md">zh-CN</a> ·
+  <a href="../../README.md">简体中文</a> ·
+  <a href="../en/README.md">EN</a> ·
   <a href="../ja/README.md">ja</a> ·
   <a href="../ko/README.md">ko</a> ·
   <a href="../es/README.md">es</a> ·
