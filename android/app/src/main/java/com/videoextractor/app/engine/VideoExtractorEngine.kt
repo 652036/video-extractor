@@ -23,11 +23,18 @@ class VideoExtractorEngine(private val appContext: Context) {
         val rawUrl = UrlUtils.extractUrl(rawInput)
             ?: return ExtractResult.Failure("未在输入内容中识别到 http(s) 链接，请粘贴完整分享口令或视频链接")
 
+        if (!UrlUtils.isHttpsUrl(rawUrl)) {
+            return ExtractResult.Failure("仅支持 HTTPS 链接，请使用平台提供的安全分享链接")
+        }
+
         UrlUtils.checkBlocked(rawUrl)?.let { return ExtractResult.Blocked(it) }
 
         onStageUpdate("正在展开短链并识别平台…")
         val resolvedUrl = withContext(Dispatchers.IO) {
             UrlUtils.expandShareUrl(rawUrl)
+        }
+        if (!UrlUtils.isHttpsUrl(resolvedUrl)) {
+            return ExtractResult.Failure("链接跳转到了不安全的 HTTP 地址，已停止解析")
         }
         UrlUtils.checkBlocked(resolvedUrl)?.let { return ExtractResult.Blocked(it) }
 
@@ -52,10 +59,13 @@ class VideoExtractorEngine(private val appContext: Context) {
             }
         }
 
-        when (fastResult) {
-            is ExtractResult.Success,
+        val checkedFastResult = fastResult?.let(ExtractionUrlPolicy::enforce)
+        when (checkedFastResult) {
+            is ExtractResult.Success -> {
+                if (UrlUtils.isHttpsUrl(checkedFastResult.video.directUrl)) return checkedFastResult
+            }
             is ExtractResult.NoVideo,
-            is ExtractResult.Blocked -> return fastResult
+            is ExtractResult.Blocked -> return checkedFastResult
             else -> Unit
         }
 
@@ -63,11 +73,11 @@ class VideoExtractorEngine(private val appContext: Context) {
         onStageUpdate("直连未命中，正在启动内置 WebView 嗅探…")
         val sniffResult = webViewSniffer.sniff(resolvedUrl)
         if (sniffResult != null) {
-            return sniffResult
+            return ExtractionUrlPolicy.enforce(sniffResult)
         }
 
-        if (fastResult is ExtractResult.NeedsAuth) {
-            return fastResult
+        if (checkedFastResult is ExtractResult.NeedsAuth) {
+            return checkedFastResult
         }
 
         return ExtractResult.Failure(

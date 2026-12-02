@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .config import BLOCKED_HOSTS, PLATFORM_HINTS, WECHAT_CHANNELS_HINTS
 
@@ -62,11 +62,70 @@ def is_blocked(url: str) -> str | None:
         if host == suffix or host.endswith("." + suffix):
             return name
     # amazon prime video paths
-    if host.endswith("amazon.com") and any(
+    if (host == "amazon.com" or host.endswith(".amazon.com")) and any(
         p in lowered for p in ("/prime", "/gp/video", "/amazonvideo")
     ):
         return "Prime Video"
     return None
+
+
+def is_public_platform_url(url: str) -> bool:
+    """Whether an opaque extractor may receive this recognized public-media page URL."""
+    host = hostname_of(url)
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    path = parsed.path.lower()
+    query = parse_qs(parsed.query)
+
+    def on(domain: str) -> bool:
+        return host == domain or host.endswith("." + domain)
+
+    if on("douyin.com") or on("iesdouyin.com"):
+        return bool(re.fullmatch(r"/(?:share/)?(?:video|note|slides)/\d+/?", path))
+    if any(on(domain) for domain in ("kuaishou.com", "kuaishouapp.com", "chenzhongtech.com", "kwai.com", "gifshow.com")):
+        return bool(re.fullmatch(r"/(?:short-video|photo|fw/photo)/[a-z0-9_-]+/?", path))
+    if on("tiktok.com"):
+        return bool(re.fullmatch(r"/@[^/]+/video/\d+/?", path))
+    if on("bilibili.com"):
+        return bool(re.fullmatch(r"/video/(?:bv[a-z0-9]+|av\d+)/?", path))
+    if on("xiaohongshu.com"):
+        return bool(re.fullmatch(r"/(?:explore|discovery/item)/[a-z0-9]+/?", path))
+    if on("goofish.com") or host == "2.taobao.com":
+        return "/item" in path and bool(query.get("id") or query.get("itemId"))
+    if on("weibo.com") or on("weibo.cn"):
+        return bool(re.fullmatch(r"/(?:status|detail|tv/show)/[a-z0-9]+/?", path))
+    if on("youtube.com"):
+        return (
+            (path == "/watch" and bool(query.get("v")))
+            or bool(re.fullmatch(r"/(?:shorts|embed|live|v)/[a-z0-9_-]{6,}/?", path))
+        )
+    if host == "youtu.be":
+        return bool(re.fullmatch(r"/[a-z0-9_-]{6,}/?", path))
+    if on("instagram.com"):
+        return bool(re.fullmatch(r"/(?:p|reel|reels|tv)/[a-z0-9_-]+/?", path))
+    if on("twitter.com") or host == "x.com":
+        return bool(re.fullmatch(r"/[^/]+/status(?:es)?/\d+/?", path))
+    if on("facebook.com"):
+        return (
+            (path.rstrip("/") == "/watch" and bool(query.get("v")))
+            or bool(re.fullmatch(r"/(?:reel|[^/]+/videos)/[a-z0-9_-]+/?", path))
+        )
+    if host == "fb.watch":
+        return path.strip("/") != ""
+    if on("reddit.com"):
+        return bool(re.fullmatch(r"/r/[^/]+/comments/[a-z0-9]+(?:/[^/]*)?/?", path))
+    if host == "redd.it":
+        return path.strip("/") != ""
+    if on("vimeo.com"):
+        return bool(
+            re.fullmatch(
+                r"/(?:video/|channels/[^/]+/|groups/[^/]+/videos/|manage/videos/)?\d+(?:/[a-z0-9]+)?/?",
+                path,
+            )
+        )
+    return False
 
 
 def platform_of(url: str, extractor_key: str | None = None) -> str:

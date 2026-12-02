@@ -4,6 +4,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
 # Optional: ./start.sh --cookies /path/to/cookies.txt --cookies-from-browser chrome
+SERVICE_BIND_ADDRESS="${VIDEO_EXTRACTOR_HOST:-127.0.0.1}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --cookies)
@@ -12,6 +13,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --cookies-from-browser)
       export VIDEO_EXTRACTOR_COOKIES_FROM_BROWSER="${2:-}"
+      shift 2
+      ;;
+    --host)
+      SERVICE_BIND_ADDRESS="${2:-127.0.0.1}"
       shift 2
       ;;
     *)
@@ -66,10 +71,10 @@ if [[ -n "${VIDEO_EXTRACTOR_COOKIES_FROM_BROWSER:-}" ]]; then
   echo "[start] cookies_from_browser: ${VIDEO_EXTRACTOR_COOKIES_FROM_BROWSER}"
 fi
 
-# One source of truth: app.engines.lux picks the matching release asset.
-echo "[start] ensuring lux for $(uname -s)/$(uname -m)..."
-python -c "from app.engines.lux import ensure_lux, resolve_lux_asset, lux_bin_path; n,u=resolve_lux_asset(); print('[start] lux asset:', n); print('[start] lux bin:', lux_bin_path()); print('[start] lux ok' if ensure_lux() else '[start] lux missing (engine will skip)')" \
-  || echo "[start] skip lux bootstrap"
+# Lux is an optional, administrator-provisioned executable. Startup never downloads it.
+python -c "from app.engines.lux import ensure_lux, lux_bin_path; print('[start] lux bin:', lux_bin_path()); print('[start] lux ready' if ensure_lux() else '[start] lux missing or unverified (install manually and set VIDEO_EXTRACTOR_LUX_SHA256; engine will skip)')" \
+  || echo "[start] skip lux check"
 
 export PYTHONUNBUFFERED=1
-exec python -m uvicorn app.main:app --host 0.0.0.0 --port 8787
+echo "[start] http://${SERVICE_BIND_ADDRESS}:8787"
+exec python -m uvicorn app.main:app --host "$SERVICE_BIND_ADDRESS" --port 8787

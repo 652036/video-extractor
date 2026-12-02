@@ -42,13 +42,17 @@ import kotlin.coroutines.coroutineContext
  *   and detect total size + true HTTP 206 Range support.
  * - Uses 4–8 parallel HTTP/1.1 workers (independent TCP sockets, bypassing per-socket CDN pacing)
  *   pulling adaptive 512KB–2MB segments dynamically to eliminate slow-tail stalls.
- * - Verifies Content-Type, Content-Range start offsets, and exact downloaded byte counts.
+ * - Verifies Content-Type, exact Content-Range bounds and totals, and downloaded byte counts.
  * - Binds every OkHttp Call to coroutine cancellation and guarantees temp/MediaStore cleanup.
  */
 object MediaDownloader {
     private const val IO_BUF_SIZE = 128 * 1024
     private const val COPY_BUF_SIZE = 256 * 1024
     private const val MIN_PARALLEL_BYTES = 512_000L
+    // Keep aligned with the product limit used by app/config.py and app/download.py.
+    internal const val MAX_DOWNLOAD_BYTES = 800L * 1024L * 1024L
+    private const val CACHE_RESERVE_BYTES = 10L * 1024L * 1024L
+    private const val PARALLEL_CACHE_RESERVE_BYTES = 20L * 1024L * 1024L
     private const val TMP_PREFIX = "ve_dl_"
     private val CONTENT_RANGE_RE = Regex("""bytes\s+(\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
     private val NON_RETRYABLE_HTTP = setOf(401, 403, 404, 410, 416)
@@ -69,35 +73,57 @@ object MediaDownloader {
         else -> 1
     }
 
+    private class SegmentList(
+        private val totalBytes: Long,
+        private val segmentSize: Long,
+    ) : AbstractList<LongRange>() {
+        override val size: Int = (((totalBytes - 1L) / segmentSize) + 1L).toInt()
+
+        override fun get(index: Int): LongRange {
+            if (index < 0 || index >= size) throw IndexOutOfBoundsException("Segment index: $index")
+            val start = index.toLong() * segmentSize
+            val end = minOf(start + segmentSize - 1L, totalBytes - 1L)
+            return start..end
+        }
+    }
+
     /**
      * Splits [totalBytes] into adaptive work-stealing segments (512 KB – 2 MB) so fast
      * TCP connections automatically pick up remaining segments if one CDN connection slows down.
      */
     fun computeSegments(totalBytes: Long, threads: Int): List<LongRange> {
         if (totalBytes <= 0L) return emptyList()
+        require(totalBytes <= MAX_DOWNLOAD_BYTES) { "Media exceeds download limit" }
         val n = threads.coerceIn(1, 8)
-        if (n == 1) return listOf(0L until totalBytes)
-        val targetSegmentSize = (totalBytes / (n * 3L)).coerceIn(512L * 1024L, 2L * 1024L * 1024L)
-        val out = mutableListOf<LongRange>()
-        var start = 0L
-        while (start < totalBytes) {
-            val end = minOf(start + targetSegmentSize - 1, totalBytes - 1)
-            out.add(start..end)
-            start = end + 1
+        val targetSegmentSize = if (n == 1) {
+            totalBytes
+        } else {
+            (totalBytes / (n * 3L)).coerceIn(512L * 1024L, 2L * 1024L * 1024L)
         }
-        return out
+        return SegmentList(totalBytes, targetSegmentSize)
     }
 
     fun parseContentRange(header: String?): Triple<Long, Long, Long>? {
         if (header.isNullOrBlank()) return null
-        val m = CONTENT_RANGE_RE.find(header) ?: return null
+        val m = CONTENT_RANGE_RE.matchEntire(header.trim()) ?: return null
         val start = m.groupValues[1].toLongOrNull() ?: return null
         val end = m.groupValues[2].toLongOrNull() ?: return null
         val total = m.groupValues[3].toLongOrNull() ?: return null
+        if (start > end || total <= end || total > MAX_DOWNLOAD_BYTES) return null
         return Triple(start, end, total)
     }
 
     fun parseTotalFromContentRange(header: String?): Long? = parseContentRange(header)?.third
+
+    internal fun contentRangeMatches(
+        header: String?,
+        expectedStart: Long,
+        expectedEnd: Long,
+        expectedTotal: Long,
+    ): Boolean {
+        val actual = parseContentRange(header) ?: return false
+        return actual.first == expectedStart && actual.second == expectedEnd && actual.third == expectedTotal
+    }
 
     /** Removes orphaned temp files in cacheDir older than [minAgeMs] (or all when 0). */
     fun cleanupStaleTempFiles(context: Context, minAgeMs: Long = 0L) {
@@ -190,7 +216,9 @@ object MediaDownloader {
                 }
                 when (resp.code) {
                     206 -> {
-                        val total = parseTotalFromContentRange(resp.header("Content-Range")) ?: -1L
+                        val range = parseContentRange(resp.header("Content-Range"))
+                            ?.takeIf { it.first == 0L && it.second == 1L }
+                        val total = range?.third ?: -1L
                         ProbeInfo(resolvedUrl = finalUrl, totalBytes = total, supportsRange = total > 0L)
                     }
                     200 -> {
@@ -215,6 +243,17 @@ object MediaDownloader {
         } catch (_: Throwable) {
             Long.MAX_VALUE
         }
+    }
+
+    internal fun hasStorageCapacity(
+        availableBytes: Long,
+        totalBytes: Long,
+        copies: Int,
+        reserveBytes: Long,
+    ): Boolean {
+        if (availableBytes < 0L || totalBytes <= 0L || copies <= 0 || reserveBytes < 0L) return false
+        if (availableBytes < reserveBytes) return false
+        return totalBytes <= (availableBytes - reserveBytes) / copies.toLong()
     }
 
     suspend fun downloadToGallery(
@@ -246,13 +285,27 @@ object MediaDownloader {
         val effectiveCookies = HttpClients.webViewCookiesFor(effectiveUrl)
             ?: if (UrlUtils.sameSite(effectiveUrl, video.directUrl)) originCookie else null
 
+        if (probeInfo.totalBytes > MAX_DOWNLOAD_BYTES) {
+            return@withContext DownloadState.Failed("视频超过 800 MB 下载上限")
+        }
+
         val availCache = availableBytesAt(context.cacheDir)
-        if (probeInfo.totalBytes > 0L && availCache < probeInfo.totalBytes + 10L * 1024 * 1024) {
+        if (probeInfo.totalBytes > 0L && !hasStorageCapacity(
+                availableBytes = availCache,
+                totalBytes = probeInfo.totalBytes,
+                copies = 1,
+                reserveBytes = CACHE_RESERVE_BYTES,
+            )
+        ) {
             return@withContext DownloadState.Failed("设备可用存储空间不足，无法保存该视频")
         }
 
-        val canUseParallelDisk = probeInfo.totalBytes <= 0L ||
-            availCache >= probeInfo.totalBytes * 2L + 20L * 1024 * 1024
+        val canUseParallelDisk = hasStorageCapacity(
+            availableBytes = availCache,
+            totalBytes = probeInfo.totalBytes,
+            copies = 2,
+            reserveBytes = PARALLEL_CACHE_RESERVE_BYTES,
+        )
         val threads = if (probeInfo.supportsRange && canUseParallelDisk) {
             chooseThreadCount(probeInfo.totalBytes)
         } else {
@@ -329,6 +382,7 @@ object MediaDownloader {
         destFile: File,
         onProgress: (DownloadState.Downloading) -> Unit,
     ) {
+        if (totalBytes !in 1L..MAX_DOWNLOAD_BYTES) throw IOException("Media exceeds download limit")
         val segments = computeSegments(totalBytes, threads)
         val nextIndex = AtomicInteger(0)
         val downloaded = AtomicLong(0L)
@@ -366,9 +420,8 @@ object MediaDownloader {
                                         if (resp.code != 206) {
                                             throw HttpStatusException(resp.code, "HTTP ${resp.code} on range $offset-$end")
                                         }
-                                        val cr = parseContentRange(resp.header("Content-Range"))
-                                        if (cr != null && cr.first != offset) {
-                                            throw IOException("Range mismatch: expected $offset got ${cr.first}")
+                                        if (!contentRangeMatches(resp.header("Content-Range"), offset, end, totalBytes)) {
+                                            throw IOException("Range mismatch: expected bytes $offset-$end/$totalBytes")
                                         }
                                         val body = resp.body ?: throw IOException("Empty chunk body")
                                         body.byteStream().use { input ->
@@ -462,6 +515,9 @@ object MediaDownloader {
                 }
                 val body = resp.body ?: return@executeCancellable DownloadState.Failed("响应体为空")
                 val total = body.contentLength()
+                if (total > MAX_DOWNLOAD_BYTES) {
+                    return@executeCancellable DownloadState.Failed("视频超过 800 MB 下载上限")
+                }
                 val outTarget = openOutputStream(context, displayName, mimeType)
                     ?: return@executeCancellable DownloadState.Failed("无法创建系统相册视频文件（请检查存储权限）")
                 target = outTarget
@@ -477,6 +533,9 @@ object MediaDownloader {
                             coroutineContext.ensureActive()
                             val n = input.read(buf)
                             if (n <= 0) break
+                            if (readTotal > MAX_DOWNLOAD_BYTES - n.toLong()) {
+                                return@executeCancellable DownloadState.Failed("视频超过 800 MB 下载上限，已自动清理残余文件")
+                            }
                             os.write(buf, 0, n)
                             readTotal += n
                             val now = System.currentTimeMillis()

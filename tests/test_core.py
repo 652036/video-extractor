@@ -4,25 +4,32 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
+from yt_dlp.utils import DownloadError
 
 from app.config import COOKIE_UPLOAD_DIR
-from app.cookies import save_uploaded_cookies
+from app.cookies import MAX_COOKIE_FILE_BYTES, resolve_local_path, save_uploaded_cookies
 from app.engines.sharepage import _media_urls, _parse_kuaishou_html
-from app.engines.ytdlp import _pick_preview_format
+from app.engines.ytdlp import _DownloadBudget, _pick_preview_format
 from app.extract import extract_media
 from app.jobs import JobStore
-from app.main import app
+from app.main import MAX_PARSE_BODY_BYTES, _download_range, app
+from app.network import BlockedUrlError, blocked_result_url, policy_client
+from app.preview import _bounded_range, _local_range
+from app.resources import CapacityLimiter, ProcessWork, SlidingWindowRateLimiter
 from app.urls import aweme_id_of, is_douyin, is_kuaishou, photo_id_of, ytdlp_url
 from app.util import (
     extract_url,
     hostname_of,
     is_blocked,
     is_hls,
+    is_public_platform_url,
     looks_like_login_error,
     sanitize_filename,
 )
@@ -51,11 +58,18 @@ def test_helpers_and_blocklist():
     assert is_blocked("https://www.netflix.com/title/1") == "Netflix"
     assert is_blocked("https://v.qq.com/x/cover/abc.html") == "腾讯视频"
     assert is_blocked("https://channels.weixin.qq.com/web/pages/feed") is not None
+    assert is_blocked("https://www.amazon.com/gp/video/detail/123") == "Prime Video"
+    assert is_blocked("https://notamazon.com/gp/video/detail/123") is None
+    assert is_blocked("https://tv.apple.com/show/123") == "Apple TV+"
     assert is_blocked("https://www.douyin.com/video/1") is None
     assert sanitize_filename("a:b/c") == "a_b_c"
     assert is_hls("https://cdn.example/a.m3u8")
     assert is_douyin("https://www.iesdouyin.com/share/video/1")
     assert is_kuaishou("https://www.kuaishou.com/short-video/abc")
+    assert is_public_platform_url("https://vimeo.com/1084537")
+    assert is_public_platform_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert not is_public_platform_url("https://www.youtube.com/redirect?q=https://netflix.com")
+    assert not is_public_platform_url("https://redirector.example/next")
     assert aweme_id_of("https://www.douyin.com/video/987654") == "987654"
     assert photo_id_of("https://www.kuaishou.com/short-video/photoXYZ") == "photoXYZ"
     assert ytdlp_url("https://www.iesdouyin.com/share/video/987654") == "https://www.douyin.com/video/987654"
@@ -64,6 +78,45 @@ def test_helpers_and_blocklist():
         ytdlp_url("https://www.kuaishou.com/short-video/3xkn2z3x3wnbhdw", "https://www.kuaishou.com/login")
         == "https://www.kuaishou.com/short-video/3xkn2z3x3wnbhdw"
     )
+
+
+def test_policy_client_stops_before_blocked_redirect_hop():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(302, headers={"Location": "https://www.netflix.com/title/1"})
+
+    with policy_client(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+        with pytest.raises(BlockedUrlError):
+            client.get("https://example.invalid/redirect")
+
+    assert seen == ["https://example.invalid/redirect"]
+
+
+def test_policy_client_preserves_allowed_redirects():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if len(seen) == 1:
+            return httpx.Response(302, headers={"Location": "https://cdn.example.invalid/video.mp4"})
+        return httpx.Response(200, content=b"video")
+
+    with policy_client(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+        response = client.get("https://example.invalid/redirect")
+
+    assert response.status_code == 200
+    assert seen == ["https://example.invalid/redirect", "https://cdn.example.invalid/video.mp4"]
+
+
+def test_extractor_result_urls_share_blocklist():
+    result = {
+        "page_url": "https://example.invalid/watch/1",
+        "direct_url": "https://channels.weixin.qq.com/video.mp4",
+    }
+    assert blocked_result_url(result) == ("direct_url", "微信视频号（不支持登录抓取 / MITM）")
+    assert blocked_result_url({"direct_url": "https://cdn.example.invalid/video.mp4"}) is None
 
 
 def test_looks_like_login_error():
@@ -123,6 +176,56 @@ def test_pick_preview_format_prefers_progressive_mp4():
     assert hdrs == {"Referer": "https://example.com/"}
 
 
+def test_resource_admission_rejects_instead_of_queueing():
+    limiter = CapacityLimiter(1)
+    lease = limiter.try_acquire()
+    assert lease is not None
+    assert limiter.try_acquire() is None
+    lease.release()
+    replacement = limiter.try_acquire()
+    assert replacement is not None
+    replacement.release()
+
+    rate = SlidingWindowRateLimiter(2, window=60.0)
+    assert rate.allow("client", now=100.0)
+    assert rate.allow("client", now=101.0)
+    assert not rate.allow("client", now=102.0)
+    assert rate.allow("client", now=161.0)
+
+
+def _slow_process_helper():
+    time.sleep(10.0)
+
+
+def test_process_timeout_terminates_worker_and_releases_slot():
+    worker = ProcessWork(1)
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(worker.run(_slow_process_helper, timeout=0.05))
+    assert worker._limiter.active == 0
+
+
+def test_download_budget_counts_all_selected_formats():
+    budget = _DownloadBudget(max_bytes=100, max_seconds=60.0)
+    budget.check({"status": "downloading", "filename": "video.part", "downloaded_bytes": 60})
+    with pytest.raises(DownloadError, match="文件过大"):
+        budget.check({"status": "downloading", "filename": "audio.part", "downloaded_bytes": 41})
+
+
+def test_preview_ranges_are_bounded():
+    from app.config import MAX_PREVIEW_BYTES
+
+    assert _bounded_range(None) == f"bytes=0-{MAX_PREVIEW_BYTES - 1}"
+    assert _bounded_range("bytes=100-") == f"bytes=100-{100 + MAX_PREVIEW_BYTES - 1}"
+    assert _bounded_range(f"bytes=0-{MAX_PREVIEW_BYTES * 2}") == f"bytes=0-{MAX_PREVIEW_BYTES - 1}"
+    assert _bounded_range(f"bytes=-{MAX_PREVIEW_BYTES * 2}") == f"bytes=-{MAX_PREVIEW_BYTES}"
+    with pytest.raises(ValueError):
+        _bounded_range("bytes=0-1,3-4")
+    assert _local_range(None, 1024) == (0, 1023)
+    assert _download_range(None, 1024) == (0, 1023)
+    assert _download_range("bytes=100-199", 1024) == (100, 199)
+    assert _download_range("bytes=-100", 1024) == (924, 1023)
+
+
 def test_extract_media_non_cn_needs_cookie_and_post_expand_block(monkeypatch):
     class FakeCookieEngine:
         name = "yt-dlp"
@@ -136,6 +239,17 @@ def test_extract_media_non_cn_needs_cookie_and_post_expand_block(monkeypatch):
 
     monkeypatch.setattr("app.extract.get_engines", lambda: [FakeCookieEngine()])
     monkeypatch.setattr("app.extract.expand_share_url", lambda u: u)
+
+    async def expand_inline(url: str):
+        from app.extract import expand_share_url
+
+        return expand_share_url(url)
+
+    async def run_inline(engine, url: str, _timeout: float):
+        return engine.extract(url)
+
+    monkeypatch.setattr("app.extract._expand_share", expand_inline)
+    monkeypatch.setattr("app.extract._run_engine", run_inline)
     res = asyncio.run(extract_media("https://vimeo.com/1084537"))
     assert res["ok"] is False
     assert res.get("needs_cookie") is True
@@ -146,6 +260,44 @@ def test_extract_media_non_cn_needs_cookie_and_post_expand_block(monkeypatch):
     blocked = asyncio.run(extract_media("https://t.cn/shortlink"))
     assert blocked["ok"] is False
     assert "Netflix" in blocked["error"]
+
+    class FakeBlockedResultEngine(FakeCookieEngine):
+        def extract(self, url: str) -> dict:
+            return {
+                "ok": True,
+                "page_url": url,
+                "direct_url": "https://www.netflix.com/media/video.mp4",
+                "extractor": "fake",
+            }
+
+    monkeypatch.setattr("app.extract.get_engines", lambda: [FakeBlockedResultEngine()])
+    monkeypatch.setattr("app.extract.expand_share_url", lambda u: u)
+    derived = asyncio.run(extract_media("https://vimeo.com/1084537"))
+    assert derived["ok"] is False
+    assert derived.get("blocked") is True
+    assert "Netflix" in derived["error"]
+
+
+def test_opaque_engine_does_not_receive_arbitrary_redirector(monkeypatch):
+    called = False
+
+    class FakeOpaqueEngine:
+        name = "opaque"
+        stage = 20
+
+        def available(self) -> bool:
+            return True
+
+        def extract(self, url: str) -> dict:
+            nonlocal called
+            called = True
+            return {"ok": False, "error": "unexpected"}
+
+    monkeypatch.setattr("app.extract.get_engines", lambda: [FakeOpaqueEngine()])
+    monkeypatch.setattr("app.extract.expand_share_url", lambda u: u)
+    result = asyncio.run(extract_media("https://redirector.example/next"))
+    assert result["ok"] is False
+    assert called is False
 
 
 def test_job_store_ttl_cleanup_removes_files_and_cookies(tmp_path: Path):
@@ -173,6 +325,132 @@ def test_job_store_ttl_cleanup_removes_files_and_cookies(tmp_path: Path):
     assert not Path(cookie_path).exists()
 
 
+def test_job_store_periodic_cleanup_preserves_live_files(tmp_path: Path):
+    download_dir = tmp_path / "downloads"
+    cookie_dir = download_dir / ".cookies"
+    cookie_dir.mkdir(parents=True)
+    orphan = download_dir / "orphan.part"
+    orphan.write_bytes(b"stale")
+    live = download_dir / "live.mp4"
+    live.write_bytes(b"video")
+    old = time.time() - 20.0
+    os.utime(orphan, (old, old))
+    os.utime(live, (old, old))
+
+    store = JobStore(
+        ttl=10.0,
+        max_jobs=2,
+        download_dir=download_dir,
+        cookie_upload_dir=cookie_dir,
+    )
+    store.create(
+        page_url="https://example.com/v/1",
+        title="live",
+        ext="mp4",
+        filesize=5,
+        thumbnail=None,
+        extractor="yt-dlp",
+        platform="example.com",
+        direct_url=None,
+        filepath=live,
+    )
+    assert store.cleanup_orphans(now=time.time()) == 1
+    assert not orphan.exists()
+    assert live.exists()
+    assert store.close() == 1
+    assert not live.exists()
+
+
+def test_oversized_cookie_is_rejected_before_validation(monkeypatch):
+    validation_called = False
+
+    def record_validation(_text: str) -> str | None:
+        nonlocal validation_called
+        validation_called = True
+        return None
+
+    monkeypatch.setattr("app.cookies.validate_netscape", record_validation)
+    with pytest.raises(ValueError, match="cookies 文件过大"):
+        save_uploaded_cookies(b"x" * (MAX_COOKIE_FILE_BYTES + 1))
+    assert validation_called is False
+
+
+def test_oversized_cookie_path_is_read_with_a_limit(tmp_path: Path):
+    cookie_path = tmp_path / "oversized-cookies.txt"
+    cookie_path.write_bytes(b"x" * (MAX_COOKIE_FILE_BYTES + 1))
+
+    with pytest.raises(ValueError, match="cookies 文件过大"):
+        resolve_local_path(str(cookie_path))
+
+
+def test_parse_rejects_oversized_declared_body():
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/parse",
+            content=b"{}",
+            headers={
+                "content-type": "application/json",
+                "content-length": str(MAX_PARSE_BODY_BYTES + 1),
+            },
+        )
+
+    assert response.status_code == 413
+    assert response.json()["error"] == "请求体过大"
+
+
+def test_parse_rejects_oversized_stream_without_content_length():
+    def oversized_body():
+        yield b"x" * (MAX_PARSE_BODY_BYTES + 1)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/parse",
+            content=oversized_body(),
+            headers={"content-type": "application/json"},
+        )
+
+    assert response.status_code == 413
+    assert response.json()["error"] == "请求体过大"
+
+
+def test_parse_rejects_oversized_multipart_stream():
+    boundary = "body-limit-boundary"
+
+    def oversized_body():
+        yield (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="cookies_file"; filename="cookies.txt"\r\n'
+            "Content-Type: text/plain\r\n\r\n"
+        ).encode()
+        yield b"x" * (MAX_PARSE_BODY_BYTES + 1)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/parse",
+            content=oversized_body(),
+            headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+        )
+
+    assert response.status_code == 413
+    assert response.json()["error"] == "请求体过大"
+
+
+def test_parse_rejects_cookie_over_file_limit():
+    cookie_prefix = b"# Netscape HTTP Cookie File\n"
+    oversized_cookie = cookie_prefix + b"#" * (
+        MAX_COOKIE_FILE_BYTES + 1 - len(cookie_prefix)
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/parse",
+            data={"url": "https://www.netflix.com/title/123"},
+            files={"cookies_file": ("cookies.txt", oversized_cookie, "text/plain")},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["error"] == "cookies 文件过大"
+
+
 def test_fastapi_endpoints_and_cookie_cleanup_on_fail():
     with TestClient(app) as client:
         r = client.get("/api/health")
@@ -180,6 +458,13 @@ def test_fastapi_endpoints_and_cookie_cleanup_on_fail():
         body = r.json()
         assert body["ok"] is True
         assert isinstance(body["engines"], list)
+
+        cross_origin = client.post(
+            "/api/parse",
+            headers={"Origin": "https://attacker.example"},
+            json={"url": "https://example.com/video/1"},
+        )
+        assert cross_origin.status_code == 403
 
         # Blocked platform rejected before extractors
         r2 = client.post("/api/parse", json={"url": "https://www.netflix.com/title/123"})

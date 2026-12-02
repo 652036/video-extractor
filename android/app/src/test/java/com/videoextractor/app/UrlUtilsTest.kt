@@ -1,12 +1,21 @@
 package com.videoextractor.app
 
+import com.videoextractor.app.core.BlockedUrlException
+import com.videoextractor.app.core.PolicyRedirectInterceptor
 import com.videoextractor.app.core.UrlUtils
+import com.videoextractor.app.engine.ExtractionUrlPolicy
+import com.videoextractor.app.model.ExtractResult
+import com.videoextractor.app.model.ExtractedVideo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Test
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
 
 class UrlUtilsTest {
 
@@ -35,7 +44,74 @@ class UrlUtilsTest {
         assertNotNull(UrlUtils.checkBlocked("https://v.qq.com./x/cover/abc.html"))
         assertNotNull(UrlUtils.checkBlocked("https://www.iqiyi.com/v_123.html"))
         assertNotNull(UrlUtils.checkBlocked("https://channels.weixin.qq.com/web/pages/feed"))
+        assertNotNull(UrlUtils.checkBlocked("https://weixin.qq.com/sph/video/123"))
+        assertNotNull(UrlUtils.checkBlocked("https://www.amazon.com/gp/video/detail/123"))
         assertNull(UrlUtils.checkBlocked("https://www.bilibili.com/video/BV1xx411c7mD"))
+    }
+
+    @Test
+    fun redirectPolicyRejectsBlockedTargetBeforeRequest() {
+        val response = Response.Builder()
+            .request(Request.Builder().url("https://example.com/redirect").build())
+            .protocol(Protocol.HTTP_1_1)
+            .code(302)
+            .message("Found")
+            .header("Location", "https://www.netflix.com/title/1")
+            .build()
+
+        assertThrows(BlockedUrlException::class.java) {
+            PolicyRedirectInterceptor().redirectRequest(response)
+        }
+    }
+
+    @Test
+    fun redirectPolicyPreservesAllowedTargetWithoutCookies() {
+        val response = Response.Builder()
+            .request(
+                Request.Builder()
+                    .url("https://example.com/redirect")
+                    .header("Cookie", "session=secret")
+                    .build()
+            )
+            .protocol(Protocol.HTTP_1_1)
+            .code(302)
+            .message("Found")
+            .header("Location", "https://cdn.example.net/video.mp4")
+            .build()
+
+        val redirected = PolicyRedirectInterceptor().redirectRequest(response)
+        assertEquals("https://cdn.example.net/video.mp4", redirected?.url.toString())
+        assertNull(redirected?.header("Cookie"))
+    }
+
+    @Test
+    fun extractorResultsRejectBlockedDerivedUrls() {
+        val result = ExtractionUrlPolicy.enforce(
+            ExtractResult.Success(
+                ExtractedVideo(
+                    title = "video",
+                    directUrl = "https://www.netflix.com/media/video.mp4",
+                    pageUrl = "https://example.com/watch/1",
+                    platform = "网页视频",
+                    engine = "test",
+                )
+            )
+        )
+        assertTrue(result is ExtractResult.Blocked)
+    }
+
+    @Test
+    fun extractorResultsPreserveAllowedMedia() {
+        val original = ExtractResult.Success(
+            ExtractedVideo(
+                title = "video",
+                directUrl = "https://cdn.example.com/media/video.mp4",
+                pageUrl = "https://example.com/watch/1",
+                platform = "网页视频",
+                engine = "test",
+            )
+        )
+        assertEquals(original, ExtractionUrlPolicy.enforce(original))
     }
 
     @Test
@@ -45,6 +121,9 @@ class UrlUtilsTest {
             "https://www.goofish.com/item?id=1101224115545&ut_sk=1",
             UrlUtils.extractTbJsRedirect(html),
         )
+        assertNull(UrlUtils.extractTbJsRedirect("""<script>var url = 'http://www.goofish.com/item?id=1';</script>"""))
+        assertTrue(UrlUtils.isHttpsUrl("https://cdn.example.com/video.mp4"))
+        assertFalse(UrlUtils.isHttpsUrl("http://cdn.example.com/video.mp4"))
     }
 
     @Test

@@ -85,6 +85,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import coil.ImageLoader
 import coil.compose.AsyncImage
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.model.DownloadState
@@ -431,6 +432,15 @@ private fun ResultSuccessCard(
     onCopyDirect: () -> Unit,
     onOpenSaved: (String) -> Unit,
 ) {
+    val context = LocalContext.current
+    val imageLoader = remember(context) {
+        ImageLoader.Builder(context)
+            .okHttpClient(HttpClients.default)
+            .build()
+    }
+    DisposableEffect(imageLoader) {
+        onDispose { imageLoader.shutdown() }
+    }
     Card(
         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
         shape = RoundedCornerShape(16.dp),
@@ -509,6 +519,7 @@ private fun ResultSuccessCard(
                         AsyncImage(
                             model = video.thumbnailUrl,
                             contentDescription = video.title,
+                            imageLoader = imageLoader,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),
                         )

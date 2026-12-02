@@ -24,6 +24,7 @@ import httpx
 
 from ..config import BROWSER_TIMEOUT, UA
 from ..cookies import cookies_for_domains, current
+from ..network import enforce_playwright_route, policy_client
 from ..urls import expand_share_url, is_xianyu, xianyu_item_id_of
 from ..util import platform_of
 
@@ -336,7 +337,7 @@ def _extract_via_mtop(item_id: str, page_url: str, user_cookies: list[dict]) -> 
 
     last_auth_fail: dict | None = None
     for api, app_key, headers in plans:
-        with httpx.Client(follow_redirects=True, headers=headers, cookies=jar, timeout=8.0) as client:
+        with policy_client(follow_redirects=True, headers=headers, cookies=jar, timeout=8.0) as client:
             payload = _call_mtop(client, api, "1.0", app_key, {"itemId": item_id})
             parsed = parse_xianyu_detail(payload, page_url)
             if parsed is None:
@@ -388,7 +389,9 @@ def _extract_via_browser(item_id: str, page_url: str, user_cookies: list[dict]) 
     h5_target = (h5_url, True)
     targets = (pc_target, h5_target) if user_cookies else (h5_target, pc_target)
 
-    with _LOCK:
+    if not _LOCK.acquire(blocking=False):
+        return {"ok": False, "error": "xianyu-browser 正忙，请稍后重试", "busy": True}
+    try:
         try:
             with sync_playwright() as p:
                 browser = _launch_browser(p)
@@ -408,9 +411,11 @@ def _extract_via_browser(item_id: str, page_url: str, user_cookies: list[dict]) 
                             user_agent=IPHONE_UA if is_mobile else UA,
                             is_mobile=is_mobile,
                             has_touch=is_mobile,
+                            service_workers="block",
                             extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
                         )
                         try:
+                            ctx.route("**/*", enforce_playwright_route)
                             ctx.add_init_script(
                                 "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                             )
@@ -534,6 +539,8 @@ def _extract_via_browser(item_id: str, page_url: str, user_cookies: list[dict]) 
                     browser.close()
         except Exception as exc:
             log.info("xianyu browser fail: %s", str(exc)[:160])
+    finally:
+        _LOCK.release()
 
     if saw_auth_block:
         return {
@@ -581,6 +588,8 @@ class XianyuEngine:
         browser_res = _extract_via_browser(item_id, page_url, user_cookies)
         if browser_res and browser_res.get("ok"):
             log.info("xianyu browser ok item_id=%s", item_id)
+            return browser_res
+        if browser_res and browser_res.get("busy"):
             return browser_res
         if browser_res and browser_res.get("no_video"):
             return {"ok": False, "error": browser_res["error"]}

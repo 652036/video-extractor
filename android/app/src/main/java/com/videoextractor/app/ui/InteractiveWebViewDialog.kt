@@ -49,6 +49,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.engine.DouyinExtractor
+import com.videoextractor.app.engine.ExtractionUrlPolicy
 import com.videoextractor.app.engine.SniffHelper
 import com.videoextractor.app.engine.SnifferJsBridge
 import com.videoextractor.app.engine.XianyuExtractor
@@ -185,19 +186,23 @@ fun InteractiveWebViewDialog(
                                 settings.useWideViewPort = true
                                 settings.loadWithOverviewMode = true
                                 settings.mediaPlaybackRequiresUserGesture = false
-                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                 settings.userAgentString = uaString
                                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 
                                 val platform = UrlUtils.platformOf(initialUrl)
 
                                 fun updateCaptured(video: ExtractedVideo, isStructured: Boolean) {
+                                    if (!UrlUtils.isHttpsUrl(video.directUrl)) return
+                                    val checked = ExtractionUrlPolicy.enforce(ExtractResult.Success(video))
+                                    if (checked !is ExtractResult.Success) return
+                                    val safeVideo = checked.video
                                     post {
                                         val prev = capturedVideo
                                         val prevIsStructured = prev != null &&
                                             (prev.engine.endsWith("router") || prev.engine.endsWith("mtop"))
                                         if (isStructured || !prevIsStructured) {
-                                            capturedVideo = video
+                                            capturedVideo = safeVideo
                                         }
                                     }
                                 }
@@ -210,6 +215,7 @@ fun InteractiveWebViewDialog(
                                     refererOverride: String? = null,
                                 ) {
                                     val clean = if (UrlUtils.isDouyin(initialUrl)) DouyinExtractor.dewatermark(rawUrl) else rawUrl
+                                    if (!UrlUtils.isHttpsUrl(clean)) return
                                     val headers = linkedMapOf("User-Agent" to uaString)
                                     if (!UrlUtils.isDouyin(initialUrl)) {
                                         headers["Referer"] = refererOverride?.takeIf { it.isNotBlank() }
@@ -284,16 +290,26 @@ fun InteractiveWebViewDialog(
                                         request: WebResourceRequest?,
                                     ): Boolean {
                                         val scheme = request?.url?.scheme?.lowercase().orEmpty()
-                                        return scheme != "http" && scheme != "https"
+                                        val nextUrl = request?.url?.toString().orEmpty()
+                                        if (UrlUtils.checkBlocked(nextUrl) != null) {
+                                            view?.stopLoading()
+                                            return true
+                                        }
+                                        return scheme != "https"
                                     }
 
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                         super.onPageStarted(view, url, favicon)
+                                        if (!UrlUtils.isHttpsUrl(url) || UrlUtils.checkBlocked(url.orEmpty()) != null) {
+                                            view?.stopLoading()
+                                            return
+                                        }
                                         view?.evaluateJavascript(SniffHelper.HOOK_JS, null)
                                     }
 
                                     override fun onPageFinished(view: WebView?, url: String?) {
                                         super.onPageFinished(view, url)
+                                        if (!UrlUtils.isHttpsUrl(url)) return
                                         runCatching { CookieManager.getInstance().flush() }
                                         view?.evaluateJavascript(SniffHelper.HOOK_JS, null)
                                         if (UrlUtils.isDouyin(initialUrl)) {
@@ -326,6 +342,10 @@ fun InteractiveWebViewDialog(
                                         request: WebResourceRequest?,
                                     ): WebResourceResponse? {
                                         val reqUrl = request?.url?.toString()
+                                        if (!reqUrl.isNullOrBlank() && UrlUtils.checkBlocked(reqUrl) != null) {
+                                            view?.let { blockedView -> blockedView.post { blockedView.stopLoading() } }
+                                            return SniffHelper.blockedWebResponse()
+                                        }
                                         if (SniffHelper.looksLikeMediaUrl(reqUrl)) {
                                             val ref = request?.requestHeaders?.get("Referer")
                                             recordVideo(reqUrl!!, "browser-sniff", refererOverride = ref)
@@ -335,7 +355,9 @@ fun InteractiveWebViewDialog(
                                 }
 
                                 webViewRef = this
-                                loadUrl(initialUrl)
+                                if (UrlUtils.isHttpsUrl(initialUrl) && UrlUtils.checkBlocked(initialUrl) == null) {
+                                    loadUrl(initialUrl)
+                                }
                             }
                         },
                         onRelease = { wv ->

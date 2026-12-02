@@ -18,6 +18,8 @@ import com.videoextractor.app.model.ExtractResult
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -273,6 +275,28 @@ class ParsersTest {
             28083412L,
             com.videoextractor.app.download.MediaDownloader.parseTotalFromContentRange("bytes 0-1/28083412"),
         )
+
+        val downloader = com.videoextractor.app.download.MediaDownloader
+        val maxBytes = downloader.MAX_DOWNLOAD_BYTES
+        assertEquals(Triple(0L, 1L, maxBytes), downloader.parseContentRange("bytes 0-1/$maxBytes"))
+        assertNull(downloader.parseContentRange("bytes 0-1/${Long.MAX_VALUE}"))
+        assertNull(downloader.parseContentRange("bytes 0-1/${100L * 1024L * 1024L * 1024L * 1024L}"))
+        assertNull(downloader.parseContentRange("bytes 0-0/0"))
+        assertNull(downloader.parseContentRange("bytes 0-1/1"))
+        assertNull(downloader.parseContentRange("prefix bytes 0-1/28083412"))
+        assertNull(downloader.parseContentRange(null))
+
+        assertTrue(downloader.contentRangeMatches("bytes 524288-1048575/28083412", 524288L, 1048575L, 28083412L))
+        assertFalse(downloader.contentRangeMatches("bytes 524288-1048574/28083412", 524288L, 1048575L, 28083412L))
+        assertFalse(downloader.contentRangeMatches("bytes 524288-1048575/28083413", 524288L, 1048575L, 28083412L))
+        assertFalse(downloader.contentRangeMatches(null, 524288L, 1048575L, 28083412L))
+
+        assertThrows(IllegalArgumentException::class.java) {
+            downloader.computeSegments(Long.MAX_VALUE, 8)
+        }
+        val reserveBytes = 20L * 1024L * 1024L
+        assertTrue(downloader.hasStorageCapacity(maxBytes * 2L + reserveBytes, maxBytes, 2, reserveBytes))
+        assertFalse(downloader.hasStorageCapacity(Long.MAX_VALUE, Long.MAX_VALUE, 2, reserveBytes))
     }
 
     @Test
@@ -317,6 +341,7 @@ class ParsersTest {
 
         // SniffHelper accepts download_video.mp4 (not false-rejected by "ad_"), rejects DASH segments & audio-only
         assertTrue(SniffHelper.looksLikeMediaUrl("https://cdn.example.com/download_video.mp4"))
+        assertFalse(SniffHelper.looksLikeMediaUrl("http://cdn.example.com/download_video.mp4"))
         assertFalse(SniffHelper.looksLikeMediaUrl("https://cdn.example.com/seg_01.m4s"))
         assertFalse(SniffHelper.looksLikeMediaUrl("https://rr1.googlevideo.com/videoplayback?mime=audio/mp4&itag=140"))
         assertFalse(SniffHelper.looksLikeMediaUrl("https://cdn.example.com/chunk.mp4?bytestart=0&byteend=999"))

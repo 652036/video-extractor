@@ -6,12 +6,13 @@ import json
 import re
 import time
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 
 from ..config import MOBILE_UA, SHARE_TIMEOUT, UA
 from ..cookies import current, httpx_cookie_dict
+from ..network import ensure_allowed_url, policy_client
 from ..urls import aweme_id_of, expand_share_url, is_douyin, is_kuaishou, photo_id_of
 
 ROUTER_RE = re.compile(r"window\._ROUTER_DATA\s*=\s*(.*?)</script>", re.S | re.I)
@@ -181,7 +182,7 @@ def _fetch(url: str, headers: dict, timeout: float = 8.0, client: httpx.Client |
             resp = client.get(url, headers=merged, timeout=timeout)
             resp.raise_for_status()
             return resp
-        with httpx.Client(follow_redirects=True, timeout=timeout, headers=merged, cookies=cookies) as c:
+        with policy_client(follow_redirects=True, timeout=timeout, headers=merged, cookies=cookies) as c:
             resp = c.get(url)
             resp.raise_for_status()
             return resp
@@ -190,17 +191,38 @@ def _fetch(url: str, headers: dict, timeout: float = 8.0, client: httpx.Client |
     try:
         from curl_cffi import requests as cf
 
-        r = cf.get(
-            url,
-            impersonate="chrome131",
-            timeout=timeout,
-            allow_redirects=True,
-            headers=merged,
-            cookies=cookies,
-        )
-        if r.status_code >= 400:
-            raise RuntimeError(f"HTTP {r.status_code}")
-        return _Resp(str(r.url), r.text or "", r.status_code)
+        current_url = url
+        request_cookies = cookies
+        for _ in range(5):
+            ensure_allowed_url(current_url)
+            r = cf.get(
+                current_url,
+                impersonate="chrome131",
+                timeout=timeout,
+                allow_redirects=False,
+                headers=merged,
+                cookies=request_cookies,
+            )
+            if r.status_code in {301, 302, 303, 307, 308}:
+                location = r.headers.get("location")
+                if not location:
+                    raise RuntimeError("redirect missing Location")
+                next_url = urljoin(str(r.url), location)
+                ensure_allowed_url(next_url)
+                old_authority = urlparse(current_url)
+                new_authority = urlparse(next_url)
+                if (old_authority.scheme, old_authority.hostname, old_authority.port) != (
+                    new_authority.scheme,
+                    new_authority.hostname,
+                    new_authority.port,
+                ):
+                    request_cookies = None
+                current_url = next_url
+                continue
+            if r.status_code >= 400:
+                raise RuntimeError(f"HTTP {r.status_code}")
+            return _Resp(str(r.url), r.text or "", r.status_code)
+        raise RuntimeError("too many redirects")
     except Exception as exc:
         raise last_err or exc
 
@@ -237,7 +259,7 @@ def _extract_douyin(url: str) -> dict:
             pages.append(u)
 
     cookies = httpx_cookie_dict(current()) or None
-    with httpx.Client(follow_redirects=True, cookies=cookies) as client:
+    with policy_client(follow_redirects=True, cookies=cookies) as client:
         if not aid:
             try:
                 remain = max(2.0, min(6.0, deadline - time.monotonic()))
@@ -360,7 +382,7 @@ def _extract_kuaishou(url: str) -> dict:
             pages.append(u)
 
     cookies = httpx_cookie_dict(current()) or None
-    with httpx.Client(follow_redirects=True, cookies=cookies) as client:
+    with policy_client(follow_redirects=True, cookies=cookies) as client:
         if not pid and time.monotonic() < deadline - 1.0:
             try:
                 resp = _fetch(url, KUAISHOU_HEADER_SETS[0], timeout=min(6.0, deadline - time.monotonic()), client=client)
