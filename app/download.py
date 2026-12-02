@@ -4,58 +4,99 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+import threading
+import time
 
-from .config import DOWNLOAD_DIR, DOWNLOAD_TIMEOUT, MAX_DOWNLOAD_BYTES, MOBILE_UA, UA
+from .config import (
+    DOWNLOAD_DIR,
+    DOWNLOAD_TIMEOUT,
+    MAX_DOWNLOAD_BYTES,
+    MAX_STORAGE_BYTES,
+    MOBILE_UA,
+    UA,
+)
+from .cookies import httpx_cookie_dict
 from .engines.ytdlp import YtDlpEngine
 from .jobs import Job, STORE
+from .network import ensure_allowed_url, policy_client
+from .resources import ResourceBusy
 from .urls import ytdlp_url
-from .util import hostname_of, is_hls, sanitize_filename
+from .util import hostname_of, is_hls, is_public_platform_url, sanitize_filename
 
 log = logging.getLogger("video_extractor")
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+_MATERIALIZE_LOCK = threading.Lock()
+
+
+class DownloadLimitExceeded(RuntimeError):
+    pass
+
+
+class DownloadTimedOut(RuntimeError):
+    pass
+
+
+def cleanup_job_artifacts(job: Job) -> None:
+    if job.filepath and Path(job.filepath).is_file():
+        return
+    stem = sanitize_filename(job.title or "video") + "_" + job.id[:8]
+    _cleanup_stem(stem)
 
 
 def materialize(job: Job) -> Path:
-    with job.lock:
+    if job.filepath and Path(job.filepath).is_file() and Path(job.filepath).stat().st_size > 0:
+        return Path(job.filepath)
+    if not _MATERIALIZE_LOCK.acquire(blocking=False):
+        raise ResourceBusy("已有下载正在进行，请稍后重试")
+    if not job.lock.acquire(blocking=False):
+        _MATERIALIZE_LOCK.release()
+        raise ResourceBusy("该任务正在下载，请稍后重试")
+    try:
         if job.filepath and Path(job.filepath).is_file() and Path(job.filepath).stat().st_size > 0:
             return Path(job.filepath)
 
+        STORE.cleanup()
         stem = sanitize_filename(job.title or "video") + "_" + job.id[:8]
         outtmpl = str(DOWNLOAD_DIR / (stem + ".%(ext)s"))
         ydl_target = ytdlp_url(job.page_url)
+        ensure_allowed_url(job.page_url)
+        if job.direct_url:
+            ensure_allowed_url(job.direct_url)
         extra_headers = (job.extra or {}).get("http_headers")
+        available = MAX_STORAGE_BYTES - _storage_bytes()
+        if available <= 0:
+            raise DownloadLimitExceeded("下载目录已达到容量上限")
 
         path: Path | None = None
         engine = (job.extractor or "yt-dlp").lower()
-        if engine == "yt-dlp" or job.needs_merge or is_hls(job.direct_url):
-            ydl = YtDlpEngine()
-            raw = ydl.download_to(ydl_target, outtmpl)
-            if raw:
-                path = Path(raw)
-        elif engine == "videofetch":
-            from .engines.videofetch_engine import VideofetchEngine
-
-            raw = VideofetchEngine().download_to(job.page_url, str(DOWNLOAD_DIR))
-            if raw:
-                path = Path(raw)
-        elif engine == "you-get":
-            from .engines.youget import YouGetEngine
-
-            raw = YouGetEngine().download_to(job.page_url, str(DOWNLOAD_DIR), stem)
-            if raw:
-                path = Path(raw)
-
-        if path is None and job.direct_url and job.direct_url.startswith("http") and not is_hls(job.direct_url):
+        opaque_ok = is_public_platform_url(ydl_target)
+        if (
+            engine != "yt-dlp"
+            and job.direct_url
+            and job.direct_url.startswith("http")
+            and not job.needs_merge
+            and not is_hls(job.direct_url)
+        ):
             path = _http_download(
                 job.direct_url,
                 DOWNLOAD_DIR / f"{stem}.{job.ext or 'mp4'}",
                 page_url=job.page_url,
                 extra_headers=extra_headers,
+                max_bytes=min(MAX_DOWNLOAD_BYTES, available),
             )
 
-        if path is None or not path.is_file():
-            # last resort: yt-dlp on the original page
-            raw = YtDlpEngine().download_to(ydl_target, outtmpl)
+        if (path is None or not path.is_file()) and opaque_ok:
+            # Merging can temporarily retain inputs and output.
+            available = MAX_STORAGE_BYTES - _storage_bytes()
+            ydl_limit = min(MAX_DOWNLOAD_BYTES, available // 2)
+            if ydl_limit <= 0:
+                raise DownloadLimitExceeded("下载目录空间不足")
+            raw = YtDlpEngine().download_to(
+                ydl_target,
+                outtmpl,
+                max_bytes=ydl_limit,
+                max_seconds=DOWNLOAD_TIMEOUT,
+            )
             if raw:
                 path = Path(raw)
 
@@ -64,9 +105,18 @@ def materialize(job: Job) -> Path:
         if path.stat().st_size > MAX_DOWNLOAD_BYTES:
             path.unlink(missing_ok=True)
             raise RuntimeError("文件过大，已取消")
+        if _storage_bytes() > MAX_STORAGE_BYTES:
+            path.unlink(missing_ok=True)
+            raise DownloadLimitExceeded("下载目录已达到容量上限")
         STORE.set_path(job.id, path)
         log.info("download job=%s size=%s", job.id, path.stat().st_size)
         return path
+    except BaseException:
+        _cleanup_stem(stem if "stem" in locals() else None)
+        raise
+    finally:
+        job.lock.release()
+        _MATERIALIZE_LOCK.release()
 
 
 def _http_download(
@@ -74,30 +124,66 @@ def _http_download(
     dest: Path,
     page_url: str | None = None,
     extra_headers: dict[str, str] | None = None,
+    max_bytes: int = MAX_DOWNLOAD_BYTES,
 ) -> Path | None:
-    try:
-        import httpx
-    except Exception:
-        return None
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     try:
         headers = _dl_headers(url, page_url, extra_headers=extra_headers)
-        with httpx.Client(follow_redirects=True, timeout=DOWNLOAD_TIMEOUT, headers=headers) as client:
+        cookies = httpx_cookie_dict()
+        deadline = time.monotonic() + DOWNLOAD_TIMEOUT
+        with policy_client(
+            follow_redirects=True,
+            timeout=DOWNLOAD_TIMEOUT,
+            headers=headers,
+            cookies=cookies,
+        ) as client:
             with client.stream("GET", url) as resp:
                 resp.raise_for_status()
+                declared = resp.headers.get("content-length")
+                if declared and declared.isdigit() and int(declared) > max_bytes:
+                    raise DownloadLimitExceeded("文件过大")
                 written = 0
                 with tmp.open("wb") as fh:
                     for chunk in resp.iter_bytes(1024 * 64):
+                        if time.monotonic() > deadline:
+                            raise DownloadTimedOut("下载超时")
                         written += len(chunk)
-                        if written > MAX_DOWNLOAD_BYTES:
-                            raise RuntimeError("文件过大")
+                        if written > max_bytes:
+                            raise DownloadLimitExceeded("文件过大")
                         fh.write(chunk)
         tmp.replace(dest)
         return dest
+    except (DownloadLimitExceeded, DownloadTimedOut):
+        tmp.unlink(missing_ok=True)
+        raise
     except Exception:
         tmp.unlink(missing_ok=True)
         return None
+
+
+def _storage_bytes() -> int:
+    root = DOWNLOAD_DIR.resolve()
+    total = 0
+    for path in root.rglob("*"):
+        try:
+            resolved = path.resolve()
+            if path.is_file() and root in resolved.parents and resolved.name != ".gitkeep":
+                total += path.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def _cleanup_stem(stem: str | None) -> None:
+    if not stem:
+        return
+    for path in DOWNLOAD_DIR.glob(stem + ".*"):
+        try:
+            if path.is_file():
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _dl_headers(

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import re
-
-import httpx
+from urllib.parse import urljoin
 
 from .config import MOBILE_UA, UA
-from .util import hostname_of
+from .network import policy_client
+from .util import hostname_of, is_blocked
 
 SHORT_LINK_HOSTS = {
     "v.douyin.com",
@@ -102,27 +102,53 @@ def extract_tb_js_redirect(html: str) -> str | None:
 def _follow_tb_short(url: str, timeout: float = 10.0) -> str:
     """m.tb.cn short links embed the target URL in JS `var url = '...'` instead of HTTP 302."""
     try:
-        with httpx.Client(follow_redirects=True, timeout=timeout, headers={"User-Agent": MOBILE_UA}) as client:
-            with client.stream("GET", url) as resp:
-                final = str(resp.url) or url
-                if hostname_of(final) != "m.tb.cn" and not hostname_of(final).endswith(".tb.cn"):
-                    return final
-                buf = bytearray()
-                for chunk in resp.iter_bytes(8192):
-                    buf.extend(chunk)
-                    if len(buf) >= 32768:
-                        break
-        target = extract_tb_js_redirect(buf.decode("utf-8", errors="replace"))
-        return target or final
+        current = url
+        with policy_client(follow_redirects=False, timeout=timeout, headers={"User-Agent": MOBILE_UA}) as client:
+            for _ in range(5):
+                with client.stream("GET", current) as resp:
+                    if resp.status_code in {301, 302, 303, 307, 308}:
+                        location = resp.headers.get("location")
+                        if not location:
+                            return current
+                        target = urljoin(str(resp.url), location)
+                        if is_blocked(target):
+                            return target
+                        if hostname_of(target) != "m.tb.cn" and not hostname_of(target).endswith(".tb.cn"):
+                            return target
+                        current = target
+                        continue
+
+                    final = str(resp.url) or current
+                    if hostname_of(final) != "m.tb.cn" and not hostname_of(final).endswith(".tb.cn"):
+                        return final
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes(8192):
+                        buf.extend(chunk)
+                        if len(buf) >= 32768:
+                            break
+                    target = extract_tb_js_redirect(buf.decode("utf-8", errors="replace"))
+                    return target or final
+        return current
     except Exception:
         return url
 
 
 def _follow(url: str, ua: str, timeout: float = 10.0) -> str:
     try:
-        with httpx.Client(follow_redirects=True, timeout=timeout, headers={"User-Agent": ua}) as client:
-            with client.stream("GET", url) as resp:
-                return str(resp.url) or url
+        current = url
+        with policy_client(follow_redirects=False, timeout=timeout, headers={"User-Agent": ua}) as client:
+            for _ in range(5):
+                with client.stream("GET", current) as resp:
+                    if resp.status_code not in {301, 302, 303, 307, 308}:
+                        return str(resp.url) or current
+                    location = resp.headers.get("location")
+                    if not location:
+                        return current
+                    target = urljoin(str(resp.url), location)
+                    if is_blocked(target):
+                        return target
+                    current = target
+        return current
     except Exception:
         return url
 

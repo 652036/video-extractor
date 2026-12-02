@@ -125,6 +125,11 @@ object UrlUtils {
         return candidate.ifBlank { null }
     }
 
+    fun isHttpsUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return url.toHttpUrlOrNull()?.isHttps == true
+    }
+
     fun hostnameOf(url: String?): String {
         if (url.isNullOrBlank()) return ""
         url.toHttpUrlOrNull()?.host?.let { return it.lowercase().trimEnd('.') }
@@ -156,6 +161,13 @@ object UrlUtils {
     fun checkBlocked(url: String): String? {
         val host = hostnameOf(url)
         if (host.isEmpty()) return null
+        val lowered = url.lowercase()
+        if (hostMatches(host, "weixin.qq.com") && ("/sph" in lowered || "/tv" in lowered)) {
+            return "不支持微信视频号（需要登录态/抓包，本项目仅支持公开 UGC 视频）"
+        }
+        if (hostMatches(host, "amazon.com") && listOf("/prime", "/gp/video", "/amazonvideo").any { it in lowered }) {
+            return "不支持 Prime Video（会员/DRM 版权平台，本项目仅支持公开 UGC 视频）"
+        }
         for ((suffix, label) in BLOCKED_HOSTS) {
             if (hostMatches(host, suffix)) {
                 return if (label == "微信视频号") {
@@ -308,7 +320,7 @@ object UrlUtils {
         val raw = (m.groupValues[1].ifBlank { m.groupValues[2] }).trim()
             .replace("\\/", "/")
             .replace("&amp;", "&")
-        return if (raw.startsWith("http://") || raw.startsWith("https://")) raw else null
+        return raw.takeIf(::isHttpsUrl)
     }
 
     fun normalizeCanonicalUrl(url: String): String {
@@ -327,6 +339,7 @@ object UrlUtils {
     }
 
     fun expandShareUrl(url: String, client: OkHttpClient = HttpClients.default): String {
+        if (!isHttpsUrl(url)) return url
         var current = url
         val noRedirectClient = client.newBuilder()
             .followRedirects(false)
@@ -356,13 +369,14 @@ object UrlUtils {
         return try {
             val req = Request.Builder()
                 .url(url)
+                .header(HttpClients.NO_POLICY_REDIRECT_HEADER, "1")
                 .header("User-Agent", HttpClients.MOBILE_UA)
                 .get()
                 .build()
             noRedirectClient.newCall(req).execute().use { resp ->
                 if (resp.code in 300..399) {
                     val loc = resp.header("Location") ?: return null
-                    resp.request.url.resolve(loc)?.toString()
+                    resp.request.url.resolve(loc)?.takeIf { it.isHttps }?.toString()
                 } else {
                     null
                 }
@@ -376,6 +390,7 @@ object UrlUtils {
         return try {
             val req = Request.Builder()
                 .url(url)
+                .header(HttpClients.NO_POLICY_REDIRECT_HEADER, "1")
                 .header("User-Agent", HttpClients.MOBILE_UA)
                 .header("Accept", "text/html,application/xhtml+xml")
                 .get()
@@ -384,7 +399,7 @@ object UrlUtils {
                 if (resp.code in 300..399) {
                     val loc = resp.header("Location")
                     if (!loc.isNullOrBlank()) {
-                        return resp.request.url.resolve(loc)?.toString()
+                        return resp.request.url.resolve(loc)?.takeIf { it.isHttps }?.toString()
                     }
                 }
                 val body = resp.body?.string()?.take(32_768).orEmpty()

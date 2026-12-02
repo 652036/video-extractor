@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import time
 from urllib.parse import urlparse
 
 import yt_dlp
@@ -129,21 +131,72 @@ class YtDlpEngine:
             "page_url": url,
         }
 
-    def download_to(self, url: str, outtmpl: str) -> str | None:
+    def download_to(
+        self,
+        url: str,
+        outtmpl: str,
+        *,
+        max_bytes: int,
+        max_seconds: float,
+    ) -> str | None:
         opts = _ydl_opts(url, download=True, outtmpl=outtmpl)
         opts["skip_download"] = False
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if not info:
-                return None
-            if info.get("_type") == "playlist" and info.get("entries"):
-                info = info["entries"][0] or {}
-            req = info.get("requested_downloads") or []
-            path = (req[0].get("filepath") if req and isinstance(req[0], dict) else None) or info.get("_filename")
-            if path:
-                return path
-            prepared = ydl.prepare_filename(info)
-            return prepared
+        budget = _DownloadBudget(max_bytes=max_bytes, max_seconds=max_seconds)
+        opts["max_filesize"] = max_bytes
+        opts["progress_hooks"] = [budget.check]
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                if not info:
+                    return None
+                if info.get("_type") == "playlist" and info.get("entries"):
+                    info = info["entries"][0] or {}
+                req = info.get("requested_downloads") or []
+                path = (
+                    req[0].get("filepath") if req and isinstance(req[0], dict) else None
+                ) or info.get("_filename")
+                result = path or ydl.prepare_filename(info)
+            if result and Path(result).is_file() and Path(result).stat().st_size > max_bytes:
+                raise yt_dlp.utils.DownloadError("文件过大")
+            return result
+        except BaseException:
+            _cleanup_download_artifacts(outtmpl)
+            raise
+
+
+class _DownloadBudget:
+    """Aggregate byte and wall-clock guard shared by all selected formats."""
+
+    def __init__(self, *, max_bytes: int, max_seconds: float) -> None:
+        self.max_bytes = max_bytes
+        self.deadline = time.monotonic() + max_seconds
+        self._bytes_by_file: dict[str, int] = {}
+
+    def check(self, status: dict) -> None:
+        if time.monotonic() > self.deadline:
+            raise yt_dlp.utils.DownloadError("下载超时")
+        if status.get("status") not in {"downloading", "finished"}:
+            return
+        key = str(status.get("filename") or status.get("tmpfilename") or "current")
+        downloaded = int(status.get("downloaded_bytes") or 0)
+        expected = int(status.get("total_bytes") or status.get("total_bytes_estimate") or 0)
+        self._bytes_by_file[key] = max(self._bytes_by_file.get(key, 0), downloaded)
+        other = sum(value for name, value in self._bytes_by_file.items() if name != key)
+        if other + max(downloaded, expected) > self.max_bytes:
+            raise yt_dlp.utils.DownloadError("文件过大")
+
+
+def _cleanup_download_artifacts(outtmpl: str) -> None:
+    template = Path(outtmpl)
+    prefix = template.name.split("%(", 1)[0]
+    if not prefix:
+        return
+    for path in template.parent.glob(prefix + "*"):
+        try:
+            if path.is_file():
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _extract_headers(fmt: dict, info: dict, req_formats: list) -> dict[str, str]:

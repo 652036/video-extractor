@@ -54,7 +54,9 @@ cd video-extractor
 
 启动后浏览器打开 **http://127.0.0.1:8787**。
 
-`start.sh` / `start.ps1` 会自动创建虚拟环境、尝试安装可选引擎（`videofetch`、`you-get`、Playwright），并在缺失时自动下载对应平台的 `lux` v0.24.1 到 `bin/`。
+启动脚本默认仅监听本机回环地址；确需其他设备访问时可显式传入 `--host` / `-BindAddress`，或设置 `VIDEO_EXTRACTOR_HOST`。
+
+`start.sh` / `start.ps1` 会自动创建虚拟环境并尝试安装可选引擎（`videofetch`、`you-get`、Playwright）。`lux` 必须由管理员显式安装到 `bin/lux`（Windows 为 `bin/lux.exe`），并将 `VIDEO_EXTRACTOR_LUX_SHA256` 设置为可信二进制文件的 SHA-256；启动脚本只验证该文件，不会下载可执行文件。
 
 **手动启动**
 

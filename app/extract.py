@@ -7,13 +7,17 @@ import logging
 import time
 
 from .config import BROWSER_TIMEOUT, CN_OVERALL_TIMEOUT, ENGINE_TIMEOUT, OVERALL_TIMEOUT, SHARE_TIMEOUT
+from .cookies import current
 from .engines import load_engines
+from .network import blocked_result_url
+from .resources import BROWSER_ADMISSION, EXTRACT_PROCESS_WORK, ResourceBusy
 from .urls import expand_share_url, is_cn_short_video, is_douyin, is_xianyu, ytdlp_url
-from .util import extract_url, hostname_of, is_blocked, platform_of
+from .util import extract_url, hostname_of, is_blocked, is_public_platform_url, platform_of
 
 log = logging.getLogger("video_extractor")
 
 _ENGINES = None
+_OPAQUE_EGRESS_ENGINES = {"yt-dlp", "videofetch", "you-get", "lux", "webparser"}
 
 SHARE_STAGE = 10
 BROWSER_STAGE = 15
@@ -59,19 +63,46 @@ def _stage_of(engine) -> int:
 def _matches(engine, url: str) -> bool:
     fn = getattr(engine, "matches", None)
     if fn is None:
-        return True
+        # Opaque third-party engines cannot expose a per-redirect policy hook, so arbitrary
+        # redirectors must not cross into them.
+        return is_public_platform_url(url)
     try:
         return bool(fn(url))
     except Exception:
-        return True
+        return False
 
 
 def _has_engine(group: list, name: str) -> bool:
     return any(getattr(e, "name", "") == name for e in group)
 
 
+def _extract_in_worker(engine, url: str) -> dict:
+    return engine.extract(url)
+
+
+async def _expand_share(url: str) -> str:
+    return await EXTRACT_PROCESS_WORK.run(expand_share_url, url, timeout=12.0)
+
+
 async def _run_engine(engine, url: str, timeout: float) -> dict:
-    return await asyncio.wait_for(asyncio.to_thread(engine.extract, url), timeout=timeout)
+    browser_lease = None
+    try:
+        if getattr(engine, "name", "") in {"douyin-browser", "xianyu"}:
+            browser_lease = BROWSER_ADMISSION.try_acquire()
+            if browser_lease is None:
+                raise ResourceBusy("浏览器解析正忙，请稍后重试")
+        return await EXTRACT_PROCESS_WORK.run(
+            _extract_in_worker,
+            engine,
+            url,
+            timeout=timeout,
+            cookie_opts=current(),
+        )
+    except ResourceBusy:
+        return {"ok": False, "error": "服务繁忙，请稍后重试", "busy": True}
+    finally:
+        if browser_lease is not None:
+            browser_lease.release()
 
 
 async def _race(engines: list, url: str, deadline: float, per_timeout: float) -> tuple[dict | None, list[str], bool]:
@@ -113,6 +144,18 @@ async def _race(engines: list, url: str, deadline: float, per_timeout: float) ->
                     errors.append(f"{name}: {str(exc)[:160]}")
                     continue
                 if result and result.get("ok"):
+                    violation = blocked_result_url(result)
+                    if violation:
+                        field, blocked = violation
+                        winner = {
+                            "ok": False,
+                            "blocked": True,
+                            "error": f"不支持会员/DRM 平台：{blocked}（{field}）",
+                        }
+                        for p in pending:
+                            p.cancel()
+                        pending.clear()
+                        break
                     winner = result
                     for p in pending:
                         p.cancel()
@@ -129,6 +172,7 @@ async def _race(engines: list, url: str, deadline: float, per_timeout: float) ->
         for task in tasks:
             if not task.done():
                 task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     return winner, errors, needs_cookie
 
 
@@ -143,7 +187,9 @@ async def extract_media(url: str) -> dict:
 
     resolved = url
     try:
-        resolved = await asyncio.wait_for(asyncio.to_thread(expand_share_url, url), timeout=12.0)
+        resolved = await _expand_share(url)
+    except ResourceBusy:
+        return {"ok": False, "error": "服务繁忙，请稍后重试", "busy": True}
     except Exception as exc:
         errors.append(f"短链展开: {str(exc)[:80]}")
         resolved = url
@@ -158,8 +204,15 @@ async def extract_media(url: str) -> dict:
     deadline = time.monotonic() + overall
 
     race_url = ytdlp_url(url, resolved)
+    blocked = is_blocked(race_url)
+    if blocked:
+        return {"ok": False, "blocked": True, "error": f"不支持会员/DRM 平台：{blocked}"}
 
     def matches_any(engine) -> bool:
+        if getattr(engine, "name", "") in _OPAQUE_EGRESS_ENGINES:
+            return is_public_platform_url(race_url) and _matches(engine, race_url)
+        if getattr(engine, "matches", None) is None:
+            return _matches(engine, race_url)
         return _matches(engine, url) or (resolved != url and _matches(engine, resolved))
 
     named_fallback = {"webparser", "lux"}
@@ -290,6 +343,9 @@ async def extract_media(url: str) -> dict:
             "platform": platform_of(resolved),
             "hint": hint,
         }
+
+    if any("服务繁忙" in error or "正忙" in error for error in errors):
+        return {"ok": False, "error": "服务繁忙，请稍后重试", "busy": True}
 
     log.info("parse host=%s fail webparser_budget=%.1fs", host, webparser_budget)
     detail = "；".join(errors[:8]) if errors else "所有引擎均未能解析"
