@@ -11,9 +11,8 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-import httpx
-
 from ..config import ROOT
+from ..network import policy_client
 from ..urls import is_douyin, is_kuaishou
 from ..util import platform_of
 
@@ -142,7 +141,7 @@ def ensure_lux() -> bool:
         binary_name = lux_bin_name()
         suffix = ".zip" if asset_name.endswith(".zip") else ".tgz"
         tmp = LUX_BIN.parent / f".lux{suffix}"
-        with httpx.Client(follow_redirects=True, timeout=60.0) as client:
+        with policy_client(follow_redirects=True, timeout=60.0) as client:
             resp = client.get(asset_url)
             resp.raise_for_status()
             tmp.write_bytes(resp.content)

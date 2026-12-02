@@ -11,6 +11,7 @@ from typing import Any
 
 import httpx
 
+from ..network import policy_client
 from ..urls import is_douyin, is_kuaishou
 from ..util import hostname_of, platform_of
 
@@ -187,7 +188,7 @@ def _json_or_none(resp: httpx.Response) -> Any:
 def _try_17change(url: str) -> dict:
     body = {"link": url}
     try:
-        with httpx.Client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
+        with policy_client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
             resp = client.post(PARSE_17, json=body, headers=_sign_17(body))
     except Exception as exc:
         return _fail("17change", str(exc)[:160])
@@ -215,7 +216,7 @@ def _try_evil0ctal(url: str) -> dict:
     params = {"url": url, "minimal": "true"}
     headers = {"User-Agent": SITE_UA, "Accept": "application/json"}
     try:
-        with httpx.Client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
+        with policy_client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
             resp = client.get(EVIL_HYBRID, params=params, headers=headers)
     except Exception as exc:
         return _fail("douyin.wtf", str(exc)[:160])
@@ -245,7 +246,7 @@ def _try_yujn(url: str) -> dict:
         return _fail("yujn", "仅处理抖音")
     headers = {"User-Agent": SITE_UA, "Accept": "application/json"}
     try:
-        with httpx.Client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
+        with policy_client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
             resp = client.get(YUJN_DY, params={"msg": url}, headers=headers)
     except Exception as exc:
         return _fail("yujn", str(exc)[:160])
@@ -267,7 +268,7 @@ def _try_yujn(url: str) -> dict:
 def _try_tenapi(url: str) -> dict:
     headers = {"User-Agent": SITE_UA}
     try:
-        with httpx.Client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
+        with policy_client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
             resp = client.post(TENAPI_V2, data={"url": url}, headers=headers)
     except Exception as exc:
         return _fail("tenapi", str(exc)[:160])

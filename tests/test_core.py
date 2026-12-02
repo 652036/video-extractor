@@ -7,6 +7,7 @@ import json
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -17,12 +18,14 @@ from app.engines.ytdlp import _pick_preview_format
 from app.extract import extract_media
 from app.jobs import JobStore
 from app.main import app
+from app.network import BlockedUrlError, blocked_result_url, policy_client
 from app.urls import aweme_id_of, is_douyin, is_kuaishou, photo_id_of, ytdlp_url
 from app.util import (
     extract_url,
     hostname_of,
     is_blocked,
     is_hls,
+    is_public_platform_url,
     looks_like_login_error,
     sanitize_filename,
 )
@@ -51,11 +54,18 @@ def test_helpers_and_blocklist():
     assert is_blocked("https://www.netflix.com/title/1") == "Netflix"
     assert is_blocked("https://v.qq.com/x/cover/abc.html") == "腾讯视频"
     assert is_blocked("https://channels.weixin.qq.com/web/pages/feed") is not None
+    assert is_blocked("https://www.amazon.com/gp/video/detail/123") == "Prime Video"
+    assert is_blocked("https://notamazon.com/gp/video/detail/123") is None
+    assert is_blocked("https://tv.apple.com/show/123") == "Apple TV+"
     assert is_blocked("https://www.douyin.com/video/1") is None
     assert sanitize_filename("a:b/c") == "a_b_c"
     assert is_hls("https://cdn.example/a.m3u8")
     assert is_douyin("https://www.iesdouyin.com/share/video/1")
     assert is_kuaishou("https://www.kuaishou.com/short-video/abc")
+    assert is_public_platform_url("https://vimeo.com/1084537")
+    assert is_public_platform_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    assert not is_public_platform_url("https://www.youtube.com/redirect?q=https://netflix.com")
+    assert not is_public_platform_url("https://redirector.example/next")
     assert aweme_id_of("https://www.douyin.com/video/987654") == "987654"
     assert photo_id_of("https://www.kuaishou.com/short-video/photoXYZ") == "photoXYZ"
     assert ytdlp_url("https://www.iesdouyin.com/share/video/987654") == "https://www.douyin.com/video/987654"
@@ -64,6 +74,45 @@ def test_helpers_and_blocklist():
         ytdlp_url("https://www.kuaishou.com/short-video/3xkn2z3x3wnbhdw", "https://www.kuaishou.com/login")
         == "https://www.kuaishou.com/short-video/3xkn2z3x3wnbhdw"
     )
+
+
+def test_policy_client_stops_before_blocked_redirect_hop():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        return httpx.Response(302, headers={"Location": "https://www.netflix.com/title/1"})
+
+    with policy_client(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+        with pytest.raises(BlockedUrlError):
+            client.get("https://example.invalid/redirect")
+
+    assert seen == ["https://example.invalid/redirect"]
+
+
+def test_policy_client_preserves_allowed_redirects():
+    seen = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if len(seen) == 1:
+            return httpx.Response(302, headers={"Location": "https://cdn.example.invalid/video.mp4"})
+        return httpx.Response(200, content=b"video")
+
+    with policy_client(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+        response = client.get("https://example.invalid/redirect")
+
+    assert response.status_code == 200
+    assert seen == ["https://example.invalid/redirect", "https://cdn.example.invalid/video.mp4"]
+
+
+def test_extractor_result_urls_share_blocklist():
+    result = {
+        "page_url": "https://example.invalid/watch/1",
+        "direct_url": "https://channels.weixin.qq.com/video.mp4",
+    }
+    assert blocked_result_url(result) == ("direct_url", "微信视频号（不支持登录抓取 / MITM）")
+    assert blocked_result_url({"direct_url": "https://cdn.example.invalid/video.mp4"}) is None
 
 
 def test_looks_like_login_error():
@@ -146,6 +195,44 @@ def test_extract_media_non_cn_needs_cookie_and_post_expand_block(monkeypatch):
     blocked = asyncio.run(extract_media("https://t.cn/shortlink"))
     assert blocked["ok"] is False
     assert "Netflix" in blocked["error"]
+
+    class FakeBlockedResultEngine(FakeCookieEngine):
+        def extract(self, url: str) -> dict:
+            return {
+                "ok": True,
+                "page_url": url,
+                "direct_url": "https://www.netflix.com/media/video.mp4",
+                "extractor": "fake",
+            }
+
+    monkeypatch.setattr("app.extract.get_engines", lambda: [FakeBlockedResultEngine()])
+    monkeypatch.setattr("app.extract.expand_share_url", lambda u: u)
+    derived = asyncio.run(extract_media("https://vimeo.com/1084537"))
+    assert derived["ok"] is False
+    assert derived.get("blocked") is True
+    assert "Netflix" in derived["error"]
+
+
+def test_opaque_engine_does_not_receive_arbitrary_redirector(monkeypatch):
+    called = False
+
+    class FakeOpaqueEngine:
+        name = "opaque"
+        stage = 20
+
+        def available(self) -> bool:
+            return True
+
+        def extract(self, url: str) -> dict:
+            nonlocal called
+            called = True
+            return {"ok": False, "error": "unexpected"}
+
+    monkeypatch.setattr("app.extract.get_engines", lambda: [FakeOpaqueEngine()])
+    monkeypatch.setattr("app.extract.expand_share_url", lambda u: u)
+    result = asyncio.run(extract_media("https://redirector.example/next"))
+    assert result["ok"] is False
+    assert called is False
 
 
 def test_job_store_ttl_cleanup_removes_files_and_cookies(tmp_path: Path):

@@ -28,6 +28,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.io.ByteArrayInputStream
 
 object SniffHelper {
     private val REJECT_WORDS = listOf(
@@ -106,6 +107,10 @@ object SniffHelper {
             return "https://h5.m.goofish.com/item?id=$it"
         }
         return canonicalUrl
+    }
+
+    fun blockedWebResponse(): WebResourceResponse {
+        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
     }
 
     /**
@@ -222,6 +227,7 @@ class WebViewSniffer(private val appContext: Context) {
     suspend fun sniff(canonicalUrl: String, timeoutMs: Long = 18_000L): ExtractResult? {
         val targetUrl = SniffHelper.buildSniffTargetUrl(canonicalUrl)
         if (!UrlUtils.isHttpsUrl(targetUrl)) return null
+        UrlUtils.checkBlocked(targetUrl)?.let { return ExtractResult.Blocked(it) }
         val platform = UrlUtils.platformOf(canonicalUrl)
         val deferred = CompletableDeferred<ExtractResult?>()
         var webView: WebView? = null
@@ -282,16 +288,18 @@ class WebViewSniffer(private val appContext: Context) {
                         headers["Cookie"] = cookies
                     }
                     deferred.complete(
-                        ExtractResult.Success(
-                            ExtractedVideo(
-                                title = (titleOverride ?: pageTitle)?.trim()?.ifBlank { null }?.take(120)
-                                    ?: "${platform}视频",
-                                directUrl = clean,
-                                pageUrl = canonicalUrl,
-                                platform = platform,
-                                engine = engineTag,
-                                thumbnailUrl = thumb,
-                                headers = headers,
+                        ExtractionUrlPolicy.enforce(
+                            ExtractResult.Success(
+                                ExtractedVideo(
+                                    title = (titleOverride ?: pageTitle)?.trim()?.ifBlank { null }?.take(120)
+                                        ?: "${platform}视频",
+                                    directUrl = clean,
+                                    pageUrl = canonicalUrl,
+                                    platform = platform,
+                                    engine = engineTag,
+                                    thumbnailUrl = thumb,
+                                    headers = headers,
+                                )
                             )
                         )
                     )
@@ -303,9 +311,9 @@ class WebViewSniffer(private val appContext: Context) {
                         "douyin_router" -> {
                             val parsed = DouyinExtractor.parseRouterDataJson(value, canonicalUrl)
                             if (parsed is ExtractResult.Success && UrlUtils.isHttpsUrl(parsed.video.directUrl)) {
-                                deferred.complete(
+                                deferred.complete(ExtractionUrlPolicy.enforce(
                                     ExtractResult.Success(parsed.video.copy(engine = "webview-router"))
-                                )
+                                ))
                             } else if (parsed is ExtractResult.NoVideo) {
                                 deferred.complete(parsed)
                             }
@@ -326,7 +334,9 @@ class WebViewSniffer(private val appContext: Context) {
                                 val parsed = XianyuExtractor.parseDetailPayload(json, canonicalUrl)
                                 when (val res = parsed.result) {
                                     is ExtractResult.Success -> if (UrlUtils.isHttpsUrl(res.video.directUrl)) {
-                                        deferred.complete(ExtractResult.Success(res.video.copy(engine = "webview-mtop")))
+                                        deferred.complete(ExtractionUrlPolicy.enforce(
+                                            ExtractResult.Success(res.video.copy(engine = "webview-mtop"))
+                                        ))
                                     }
                                     is ExtractResult.NoVideo -> deferred.complete(res)
                                     is ExtractResult.NeedsAuth -> deferred.complete(res)
@@ -377,7 +387,14 @@ class WebViewSniffer(private val appContext: Context) {
                         view: WebView?,
                         request: WebResourceRequest?,
                     ): Boolean {
-                        return request?.url?.scheme?.equals("https", ignoreCase = true) != true
+                        val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                        val nextUrl = request?.url?.toString().orEmpty()
+                        UrlUtils.checkBlocked(nextUrl)?.let {
+                            if (!deferred.isCompleted) deferred.complete(ExtractResult.Blocked(it))
+                            view?.stopLoading()
+                            return true
+                        }
+                        return scheme != "https"
                     }
 
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
@@ -386,6 +403,13 @@ class WebViewSniffer(private val appContext: Context) {
                             view?.stopLoading()
                             if (!deferred.isCompleted) deferred.complete(null)
                             return
+                        }
+                        if (!url.isNullOrBlank()) {
+                            UrlUtils.checkBlocked(url)?.let {
+                                if (!deferred.isCompleted) deferred.complete(ExtractResult.Blocked(it))
+                                view?.stopLoading()
+                                return
+                            }
                         }
                         if (SniffHelper.isAuthWallUrl(url) && !deferred.isCompleted) {
                             deferred.complete(
@@ -421,9 +445,9 @@ class WebViewSniffer(private val appContext: Context) {
                                         UrlUtils.isHttpsUrl(parsed.video.directUrl) &&
                                         !deferred.isCompleted
                                     ) {
-                                        deferred.complete(
+                                        deferred.complete(ExtractionUrlPolicy.enforce(
                                             ExtractResult.Success(parsed.video.copy(engine = "webview-router"))
-                                        )
+                                        ))
                                     } else if (parsed is ExtractResult.NoVideo && !deferred.isCompleted) {
                                         deferred.complete(parsed)
                                     }
@@ -459,6 +483,11 @@ class WebViewSniffer(private val appContext: Context) {
                     ): WebResourceResponse? {
                         val reqUrl = request?.url?.toString()
                         if (!reqUrl.isNullOrBlank() && !deferred.isCompleted) {
+                            UrlUtils.checkBlocked(reqUrl)?.let {
+                                if (!deferred.isCompleted) deferred.complete(ExtractResult.Blocked(it))
+                                view?.let { blockedView -> blockedView.post { blockedView.stopLoading() } }
+                                return SniffHelper.blockedWebResponse()
+                            }
                             if (SniffHelper.looksLikeMediaUrl(reqUrl)) {
                                 val ref = request.requestHeaders?.get("Referer")
                                 completeVideo(reqUrl, "webview-sniff", refererOverride = ref)
