@@ -54,7 +54,7 @@ cd video-extractor
 
 Open **http://127.0.0.1:8787**.
 
-`start.sh` / `start.ps1` also try to install optional engines (`videofetch`, `you-get`, Playwright) and auto-download the matching `lux` v0.24.1 binary into `bin/` when missing.
+`start.sh` / `start.ps1` also try to install optional engines (`videofetch`, `you-get`, Playwright). An administrator must explicitly install `lux` at `bin/lux` (`bin/lux.exe` on Windows) and set `VIDEO_EXTRACTOR_LUX_SHA256` to the trusted binary's SHA-256; the launchers only verify that file and never download an executable.
 
 **Manual install**
 

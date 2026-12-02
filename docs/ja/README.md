@@ -64,7 +64,7 @@ sudo apt-get install ffmpeg
 winget install --id Gyan.FFmpeg -e
 ```
 
-`start.sh`（macOS/Linux）または `start.ps1`（Windows）は任意エンジン（`videofetch`、`you-get`、Playwright）の導入も試し、なければ現在の OS/CPU 向け `lux` を `bin/` に取得します。
+`start.sh`（macOS/Linux）または `start.ps1`（Windows）は任意エンジン（`videofetch`、`you-get`、Playwright）の導入も試します。管理者は `lux` を `bin/lux`（Windows では `bin/lux.exe`）へ明示的に配置し、`VIDEO_EXTRACTOR_LUX_SHA256` に信頼できるバイナリの SHA-256 を設定する必要があります。起動スクリプトはそのファイルを検証するだけで、実行ファイルをダウンロードしません。
 
 ## API
 
