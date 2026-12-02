@@ -11,12 +11,20 @@
 [CmdletBinding()]
 param(
   [string]$Cookies = "",
-  [string]$CookiesFromBrowser = ""
+  [string]$CookiesFromBrowser = "",
+  [string]$BindAddress = ""
 )
 
 $ErrorActionPreference = "Continue"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
+if (-not $BindAddress) {
+  if ($env:VIDEO_EXTRACTOR_HOST) {
+    $BindAddress = $env:VIDEO_EXTRACTOR_HOST
+  } else {
+    $BindAddress = "127.0.0.1"
+  }
+}
 
 function Find-Python {
   foreach ($runner in @(
@@ -120,6 +128,6 @@ $luxCode = "from app.engines.lux import ensure_lux, lux_bin_path; print('[start]
 if ($LASTEXITCODE -ne 0) { Write-Host "[start] skip lux check" }
 
 $env:PYTHONUNBUFFERED = "1"
-Write-Host "[start] http://127.0.0.1:8787"
-& $venvPython -m uvicorn app.main:app --host 0.0.0.0 --port 8787
+Write-Host "[start] http://${BindAddress}:8787"
+& $venvPython -m uvicorn app.main:app --host $BindAddress --port 8787
 exit $LASTEXITCODE

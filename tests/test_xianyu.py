@@ -188,6 +188,15 @@ def test_xianyu_end_to_end_parse_endpoint(monkeypatch):
     )
     # Reset cached engines so XianyuEngine is definitely included
     monkeypatch.setattr("app.extract._ENGINES", [XianyuEngine()])
+
+    async def run_inline(engine, url: str, _timeout: float):
+        return engine.extract(url)
+
+    async def expand_inline(url: str):
+        return expand_share_url(url)
+
+    monkeypatch.setattr("app.extract._expand_share", expand_inline)
+    monkeypatch.setattr("app.extract._run_engine", run_inline)
     with TestClient(app) as client:
         r = client.post(
             "/api/parse",

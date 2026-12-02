@@ -289,8 +289,12 @@ class DouyinBrowserEngine:
     def extract(self, url: str) -> dict:
         if not is_douyin(url):
             return {"ok": False, "error": "douyin-browser 仅处理抖音"}
-        with _LOCK:
+        if not _LOCK.acquire(blocking=False):
+            return {"ok": False, "error": "douyin-browser 正忙，请稍后重试", "busy": True}
+        try:
             return _extract_locked(url)
+        finally:
+            _LOCK.release()
 
 
 def _launch_browser(p):
