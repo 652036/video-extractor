@@ -19,9 +19,8 @@ import threading
 import time
 from urllib.parse import urlparse
 
-import httpx
-
 from ..config import MOBILE_UA, ROOT, UA
+from ..network import enforce_playwright_route, policy_client
 from ..urls import aweme_id_of, is_douyin
 from ..util import platform_of
 
@@ -124,7 +123,7 @@ def _is_mp4(status: int, content_type: str, body: bytes) -> bool:
 
 def _verify_httpx(url: str) -> bool:
     try:
-        with httpx.Client(follow_redirects=True, timeout=8.0, headers=RANGE_HEADERS) as client:
+        with policy_client(follow_redirects=True, timeout=8.0, headers=RANGE_HEADERS) as client:
             with client.stream("GET", url) as resp:
                 buf = bytearray()
                 for chunk in resp.iter_bytes(2048):
@@ -386,9 +385,11 @@ def _extract_locked(url: str) -> dict:
                     user_agent=IPHONE_UA,
                     is_mobile=True,
                     has_touch=True,
+                    service_workers="block",
                     extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
                 )
                 try:
+                    mobile.route("**/*", enforce_playwright_route)
                     mobile.add_init_script(
                         "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                     )
@@ -435,9 +436,11 @@ def _extract_locked(url: str) -> dict:
                         timezone_id="Asia/Shanghai",
                         viewport={"width": 1280, "height": 800},
                         user_agent=UA,
+                        service_workers="block",
                         extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
                     )
                     try:
+                        desktop.route("**/*", enforce_playwright_route)
                         desktop.add_init_script(
                             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                         )

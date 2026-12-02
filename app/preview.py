@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from .config import DOWNLOAD_TIMEOUT
 from .download import _dl_headers
 from .jobs import STORE
+from .network import ensure_allowed_url, policy_async_client
 from .util import is_hls
 
 log = logging.getLogger("video_extractor")
@@ -27,7 +28,7 @@ _CLIENT: httpx.AsyncClient | None = None
 def _get_client() -> httpx.AsyncClient:
     global _CLIENT
     if _CLIENT is None or _CLIENT.is_closed:
-        _CLIENT = httpx.AsyncClient(follow_redirects=True, timeout=_TIMEOUT, limits=_LIMITS)
+        _CLIENT = policy_async_client(follow_redirects=True, timeout=_TIMEOUT, limits=_LIMITS)
     return _CLIENT
 
 
@@ -67,6 +68,10 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
     target_url = item.direct_url or extra.get("preview_direct_url")
     if not target_url or not str(target_url).startswith("http") or is_hls(target_url):
         return JSONResponse(_UNSUPPORTED, status_code=415)
+    try:
+        ensure_allowed_url(str(target_url))
+    except ValueError as exc:
+        raise HTTPException(403, str(exc)) from exc
 
     headers = _dl_headers(target_url, item.page_url, extra_headers=extra.get("http_headers"))
     rng = request.headers.get("range")

@@ -65,6 +65,10 @@ BLOCKED_HOSTS: dict[str, str] = {
     "hbomax.com": "HBO",
     "max.com": "HBO",
     "primevideo.com": "Prime Video",
+    "tv.apple.com": "Apple TV+",
+    "paramountplus.com": "Paramount+",
+    "peacocktv.com": "Peacock",
+    "crunchyroll.com": "Crunchyroll",
     "spotify.com": "Spotify",
     "hulu.com": "Hulu",
 }
@@ -72,6 +76,7 @@ BLOCKED_HOSTS: dict[str, str] = {
 # 视频号: refuse login/MITM style capture
 WECHAT_CHANNELS_HINTS = (
     "channels.weixin.qq.com",
+    "finder.video.qq.com",
     "weixin.qq.com/sph",
     "weixin.qq.com/tv",
 )

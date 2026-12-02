@@ -161,6 +161,13 @@ object UrlUtils {
     fun checkBlocked(url: String): String? {
         val host = hostnameOf(url)
         if (host.isEmpty()) return null
+        val lowered = url.lowercase()
+        if (hostMatches(host, "weixin.qq.com") && ("/sph" in lowered || "/tv" in lowered)) {
+            return "不支持微信视频号（需要登录态/抓包，本项目仅支持公开 UGC 视频）"
+        }
+        if (hostMatches(host, "amazon.com") && listOf("/prime", "/gp/video", "/amazonvideo").any { it in lowered }) {
+            return "不支持 Prime Video（会员/DRM 版权平台，本项目仅支持公开 UGC 视频）"
+        }
         for ((suffix, label) in BLOCKED_HOSTS) {
             if (hostMatches(host, suffix)) {
                 return if (label == "微信视频号") {
@@ -362,6 +369,7 @@ object UrlUtils {
         return try {
             val req = Request.Builder()
                 .url(url)
+                .header(HttpClients.NO_POLICY_REDIRECT_HEADER, "1")
                 .header("User-Agent", HttpClients.MOBILE_UA)
                 .get()
                 .build()
@@ -382,6 +390,7 @@ object UrlUtils {
         return try {
             val req = Request.Builder()
                 .url(url)
+                .header(HttpClients.NO_POLICY_REDIRECT_HEADER, "1")
                 .header("User-Agent", HttpClients.MOBILE_UA)
                 .header("Accept", "text/html,application/xhtml+xml")
                 .get()

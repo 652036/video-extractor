@@ -8,12 +8,14 @@ import time
 
 from .config import BROWSER_TIMEOUT, CN_OVERALL_TIMEOUT, ENGINE_TIMEOUT, OVERALL_TIMEOUT, SHARE_TIMEOUT
 from .engines import load_engines
+from .network import blocked_result_url
 from .urls import expand_share_url, is_cn_short_video, is_douyin, is_xianyu, ytdlp_url
-from .util import extract_url, hostname_of, is_blocked, platform_of
+from .util import extract_url, hostname_of, is_blocked, is_public_platform_url, platform_of
 
 log = logging.getLogger("video_extractor")
 
 _ENGINES = None
+_OPAQUE_EGRESS_ENGINES = {"yt-dlp", "videofetch", "you-get", "lux", "webparser"}
 
 SHARE_STAGE = 10
 BROWSER_STAGE = 15
@@ -59,11 +61,13 @@ def _stage_of(engine) -> int:
 def _matches(engine, url: str) -> bool:
     fn = getattr(engine, "matches", None)
     if fn is None:
-        return True
+        # Opaque third-party engines cannot expose a per-redirect policy hook, so arbitrary
+        # redirectors must not cross into them.
+        return is_public_platform_url(url)
     try:
         return bool(fn(url))
     except Exception:
-        return True
+        return False
 
 
 def _has_engine(group: list, name: str) -> bool:
@@ -113,6 +117,18 @@ async def _race(engines: list, url: str, deadline: float, per_timeout: float) ->
                     errors.append(f"{name}: {str(exc)[:160]}")
                     continue
                 if result and result.get("ok"):
+                    violation = blocked_result_url(result)
+                    if violation:
+                        field, blocked = violation
+                        winner = {
+                            "ok": False,
+                            "blocked": True,
+                            "error": f"不支持会员/DRM 平台：{blocked}（{field}）",
+                        }
+                        for p in pending:
+                            p.cancel()
+                        pending.clear()
+                        break
                     winner = result
                     for p in pending:
                         p.cancel()
@@ -158,8 +174,15 @@ async def extract_media(url: str) -> dict:
     deadline = time.monotonic() + overall
 
     race_url = ytdlp_url(url, resolved)
+    blocked = is_blocked(race_url)
+    if blocked:
+        return {"ok": False, "blocked": True, "error": f"不支持会员/DRM 平台：{blocked}"}
 
     def matches_any(engine) -> bool:
+        if getattr(engine, "name", "") in _OPAQUE_EGRESS_ENGINES:
+            return is_public_platform_url(race_url) and _matches(engine, race_url)
+        if getattr(engine, "matches", None) is None:
+            return _matches(engine, race_url)
         return _matches(engine, url) or (resolved != url and _matches(engine, resolved))
 
     named_fallback = {"webparser", "lux"}

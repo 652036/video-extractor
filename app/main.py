@@ -27,6 +27,7 @@ from .cookies import (
 from .download import materialize
 from .extract import engines_status, extract_media, normalize_input
 from .jobs import STORE
+from .network import blocked_result_url
 from .preview import close_client as close_preview_client, router as preview_router
 from .util import hostname_of, sanitize_filename
 
@@ -122,6 +123,11 @@ async def _parse_core(url_text: str, opts: CookieOpts, uploaded_path: str | None
             hint=result.get("hint"),
             platform=result.get("platform"),
         )
+    violation = blocked_result_url(result)
+    if violation:
+        _, blocked = violation
+        _unlink_quiet(uploaded_path)
+        return _empty_fail(f"不支持会员/DRM 平台：{blocked}")
     job = STORE.create(
         page_url=result.get("page_url") or url,
         title=result.get("title") or "video",

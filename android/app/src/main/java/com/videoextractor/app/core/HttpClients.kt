@@ -1,10 +1,17 @@
 package com.videoextractor.app.core
 
 import android.webkit.CookieManager
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
+import java.net.ProtocolException
 import java.util.concurrent.TimeUnit
 
 object HttpClients {
+    internal const val NO_POLICY_REDIRECT_HEADER = "X-VideoExtractor-No-Policy-Redirect"
+
     const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
             "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -19,8 +26,9 @@ object HttpClients {
 
     val default: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .followRedirects(true)
-            .followSslRedirects(true)
+            .addInterceptor(PolicyRedirectInterceptor())
+            .followRedirects(false)
+            .followSslRedirects(false)
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
@@ -35,8 +43,9 @@ object HttpClients {
         OkHttpClient.Builder()
             .dispatcher(dispatcher)
             .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
-            .followRedirects(true)
-            .followSslRedirects(true)
+            .addInterceptor(PolicyRedirectInterceptor())
+            .followRedirects(false)
+            .followSslRedirects(false)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(120, TimeUnit.SECONDS)
             .build()
@@ -57,8 +66,9 @@ object HttpClients {
             .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
             .dispatcher(dispatcher)
             .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
-            .followRedirects(true)
-            .followSslRedirects(true)
+            .addInterceptor(PolicyRedirectInterceptor())
+            .followRedirects(false)
+            .followSslRedirects(false)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .build()
@@ -85,5 +95,62 @@ object HttpClients {
             if (k.isNotEmpty()) out[k] = v
         }
         return out
+    }
+}
+
+internal class BlockedUrlException(message: String) : IOException(message)
+
+/** Follows redirects explicitly so every target is checked before OkHttp opens its connection. */
+internal class PolicyRedirectInterceptor : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        var request = chain.request()
+        val followRedirects = request.header(HttpClients.NO_POLICY_REDIRECT_HEADER) != "1"
+        request = request.newBuilder().removeHeader(HttpClients.NO_POLICY_REDIRECT_HEADER).build()
+
+        repeat(MAX_REDIRECTS + 1) { hop ->
+            UrlUtils.checkBlocked(request.url.toString())?.let { throw BlockedUrlException(it) }
+            val response = chain.proceed(request)
+            if (!followRedirects) return response
+
+            val next = try {
+                redirectRequest(response)
+            } catch (error: Throwable) {
+                response.close()
+                throw error
+            } ?: return response
+            response.close()
+            if (hop == MAX_REDIRECTS) throw ProtocolException("Too many redirects")
+            request = next
+        }
+        throw ProtocolException("Too many redirects")
+    }
+
+    internal fun redirectRequest(response: Response): Request? {
+        if (response.code !in REDIRECT_CODES) return null
+        val location = response.header("Location") ?: return null
+        val nextUrl = response.request.url.resolve(location) ?: return null
+        if (nextUrl.scheme != "http" && nextUrl.scheme != "https") return null
+
+        UrlUtils.checkBlocked(nextUrl.toString())?.let { throw BlockedUrlException(it) }
+
+        val original = response.request
+        val builder = original.newBuilder().url(nextUrl)
+        if (response.code !in setOf(307, 308) && original.method != "GET" && original.method != "HEAD") {
+            builder.method("GET", null)
+            builder.removeHeader("Transfer-Encoding")
+            builder.removeHeader("Content-Length")
+            builder.removeHeader("Content-Type")
+        }
+        if (original.url.scheme != nextUrl.scheme || original.url.host != nextUrl.host || original.url.port != nextUrl.port) {
+            builder.removeHeader("Authorization")
+            builder.removeHeader("Cookie")
+            builder.removeHeader("Proxy-Authorization")
+        }
+        return builder.build()
+    }
+
+    private companion object {
+        const val MAX_REDIRECTS = 10
+        val REDIRECT_CODES = setOf(300, 301, 302, 303, 307, 308)
     }
 }

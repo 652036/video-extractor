@@ -59,12 +59,13 @@ class VideoExtractorEngine(private val appContext: Context) {
             }
         }
 
-        when (fastResult) {
+        val checkedFastResult = fastResult?.let(ExtractionUrlPolicy::enforce)
+        when (checkedFastResult) {
             is ExtractResult.Success -> {
-                if (UrlUtils.isHttpsUrl(fastResult.video.directUrl)) return fastResult
+                if (UrlUtils.isHttpsUrl(checkedFastResult.video.directUrl)) return checkedFastResult
             }
             is ExtractResult.NoVideo,
-            is ExtractResult.Blocked -> return fastResult
+            is ExtractResult.Blocked -> return checkedFastResult
             else -> Unit
         }
 
@@ -72,11 +73,11 @@ class VideoExtractorEngine(private val appContext: Context) {
         onStageUpdate("直连未命中，正在启动内置 WebView 嗅探…")
         val sniffResult = webViewSniffer.sniff(resolvedUrl)
         if (sniffResult != null) {
-            return sniffResult
+            return ExtractionUrlPolicy.enforce(sniffResult)
         }
 
-        if (fastResult is ExtractResult.NeedsAuth) {
-            return fastResult
+        if (checkedFastResult is ExtractResult.NeedsAuth) {
+            return checkedFastResult
         }
 
         return ExtractResult.Failure(

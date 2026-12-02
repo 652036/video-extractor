@@ -24,6 +24,7 @@ import httpx
 
 from ..config import BROWSER_TIMEOUT, UA
 from ..cookies import cookies_for_domains, current
+from ..network import enforce_playwright_route, policy_client
 from ..urls import expand_share_url, is_xianyu, xianyu_item_id_of
 from ..util import platform_of
 
@@ -336,7 +337,7 @@ def _extract_via_mtop(item_id: str, page_url: str, user_cookies: list[dict]) -> 
 
     last_auth_fail: dict | None = None
     for api, app_key, headers in plans:
-        with httpx.Client(follow_redirects=True, headers=headers, cookies=jar, timeout=8.0) as client:
+        with policy_client(follow_redirects=True, headers=headers, cookies=jar, timeout=8.0) as client:
             payload = _call_mtop(client, api, "1.0", app_key, {"itemId": item_id})
             parsed = parse_xianyu_detail(payload, page_url)
             if parsed is None:
@@ -408,9 +409,11 @@ def _extract_via_browser(item_id: str, page_url: str, user_cookies: list[dict]) 
                             user_agent=IPHONE_UA if is_mobile else UA,
                             is_mobile=is_mobile,
                             has_touch=is_mobile,
+                            service_workers="block",
                             extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
                         )
                         try:
+                            ctx.route("**/*", enforce_playwright_route)
                             ctx.add_init_script(
                                 "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                             )

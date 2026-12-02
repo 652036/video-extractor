@@ -8,6 +8,7 @@ import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.download.DownloadBus
 import com.videoextractor.app.download.DownloadService
 import com.videoextractor.app.download.MediaDownloader
+import com.videoextractor.app.engine.ExtractionUrlPolicy
 import com.videoextractor.app.engine.SniffHelper
 import com.videoextractor.app.engine.VideoExtractorEngine
 import com.videoextractor.app.model.DownloadState
@@ -212,12 +213,17 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
         if (_state.value.downloadState !is DownloadState.Downloading) {
             DownloadBus.resetIfNotDownloading()
         }
+        val checked = ExtractionUrlPolicy.enforce(ExtractResult.Success(video))
+        if (checked !is ExtractResult.Success) {
+            _state.update { it.copy(interactiveBrowserUrl = null, result = checked) }
+            return
+        }
         _state.update {
             it.copy(
                 interactiveBrowserUrl = null,
                 isParsing = false,
                 stageMessage = "",
-                result = ExtractResult.Success(video),
+                result = checked,
                 previewEnabled = false,
             )
         }

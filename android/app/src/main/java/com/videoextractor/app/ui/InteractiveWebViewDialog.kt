@@ -49,6 +49,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.engine.DouyinExtractor
+import com.videoextractor.app.engine.ExtractionUrlPolicy
 import com.videoextractor.app.engine.SniffHelper
 import com.videoextractor.app.engine.SnifferJsBridge
 import com.videoextractor.app.engine.XianyuExtractor
@@ -193,12 +194,15 @@ fun InteractiveWebViewDialog(
 
                                 fun updateCaptured(video: ExtractedVideo, isStructured: Boolean) {
                                     if (!UrlUtils.isHttpsUrl(video.directUrl)) return
+                                    val checked = ExtractionUrlPolicy.enforce(ExtractResult.Success(video))
+                                    if (checked !is ExtractResult.Success) return
+                                    val safeVideo = checked.video
                                     post {
                                         val prev = capturedVideo
                                         val prevIsStructured = prev != null &&
                                             (prev.engine.endsWith("router") || prev.engine.endsWith("mtop"))
                                         if (isStructured || !prevIsStructured) {
-                                            capturedVideo = video
+                                            capturedVideo = safeVideo
                                         }
                                     }
                                 }
@@ -285,12 +289,18 @@ fun InteractiveWebViewDialog(
                                         view: WebView?,
                                         request: WebResourceRequest?,
                                     ): Boolean {
-                                        return request?.url?.scheme?.equals("https", ignoreCase = true) != true
+                                        val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                                        val nextUrl = request?.url?.toString().orEmpty()
+                                        if (UrlUtils.checkBlocked(nextUrl) != null) {
+                                            view?.stopLoading()
+                                            return true
+                                        }
+                                        return scheme != "https"
                                     }
 
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                         super.onPageStarted(view, url, favicon)
-                                        if (!UrlUtils.isHttpsUrl(url)) {
+                                        if (!UrlUtils.isHttpsUrl(url) || UrlUtils.checkBlocked(url.orEmpty()) != null) {
                                             view?.stopLoading()
                                             return
                                         }
@@ -332,6 +342,10 @@ fun InteractiveWebViewDialog(
                                         request: WebResourceRequest?,
                                     ): WebResourceResponse? {
                                         val reqUrl = request?.url?.toString()
+                                        if (!reqUrl.isNullOrBlank() && UrlUtils.checkBlocked(reqUrl) != null) {
+                                            view?.let { blockedView -> blockedView.post { blockedView.stopLoading() } }
+                                            return SniffHelper.blockedWebResponse()
+                                        }
                                         if (SniffHelper.looksLikeMediaUrl(reqUrl)) {
                                             val ref = request?.requestHeaders?.get("Referer")
                                             recordVideo(reqUrl!!, "browser-sniff", refererOverride = ref)
@@ -341,7 +355,7 @@ fun InteractiveWebViewDialog(
                                 }
 
                                 webViewRef = this
-                                if (UrlUtils.isHttpsUrl(initialUrl)) {
+                                if (UrlUtils.isHttpsUrl(initialUrl) && UrlUtils.checkBlocked(initialUrl) == null) {
                                     loadUrl(initialUrl)
                                 }
                             }

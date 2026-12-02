@@ -8,8 +8,9 @@ from pathlib import Path
 from .config import DOWNLOAD_DIR, DOWNLOAD_TIMEOUT, MAX_DOWNLOAD_BYTES, MOBILE_UA, UA
 from .engines.ytdlp import YtDlpEngine
 from .jobs import Job, STORE
+from .network import ensure_allowed_url, policy_client
 from .urls import ytdlp_url
-from .util import hostname_of, is_hls, sanitize_filename
+from .util import hostname_of, is_hls, is_public_platform_url, sanitize_filename
 
 log = logging.getLogger("video_extractor")
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -23,22 +24,26 @@ def materialize(job: Job) -> Path:
         stem = sanitize_filename(job.title or "video") + "_" + job.id[:8]
         outtmpl = str(DOWNLOAD_DIR / (stem + ".%(ext)s"))
         ydl_target = ytdlp_url(job.page_url)
+        ensure_allowed_url(job.page_url)
+        if job.direct_url:
+            ensure_allowed_url(job.direct_url)
         extra_headers = (job.extra or {}).get("http_headers")
 
         path: Path | None = None
         engine = (job.extractor or "yt-dlp").lower()
-        if engine == "yt-dlp" or job.needs_merge or is_hls(job.direct_url):
+        opaque_ok = is_public_platform_url(ydl_target)
+        if opaque_ok and (engine == "yt-dlp" or job.needs_merge or is_hls(job.direct_url)):
             ydl = YtDlpEngine()
             raw = ydl.download_to(ydl_target, outtmpl)
             if raw:
                 path = Path(raw)
-        elif engine == "videofetch":
+        elif opaque_ok and engine == "videofetch":
             from .engines.videofetch_engine import VideofetchEngine
 
             raw = VideofetchEngine().download_to(job.page_url, str(DOWNLOAD_DIR))
             if raw:
                 path = Path(raw)
-        elif engine == "you-get":
+        elif opaque_ok and engine == "you-get":
             from .engines.youget import YouGetEngine
 
             raw = YouGetEngine().download_to(job.page_url, str(DOWNLOAD_DIR), stem)
@@ -55,7 +60,7 @@ def materialize(job: Job) -> Path:
 
         if path is None or not path.is_file():
             # last resort: yt-dlp on the original page
-            raw = YtDlpEngine().download_to(ydl_target, outtmpl)
+            raw = YtDlpEngine().download_to(ydl_target, outtmpl) if opaque_ok else None
             if raw:
                 path = Path(raw)
 
@@ -75,15 +80,11 @@ def _http_download(
     page_url: str | None = None,
     extra_headers: dict[str, str] | None = None,
 ) -> Path | None:
-    try:
-        import httpx
-    except Exception:
-        return None
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     try:
         headers = _dl_headers(url, page_url, extra_headers=extra_headers)
-        with httpx.Client(follow_redirects=True, timeout=DOWNLOAD_TIMEOUT, headers=headers) as client:
+        with policy_client(follow_redirects=True, timeout=DOWNLOAD_TIMEOUT, headers=headers) as client:
             with client.stream("GET", url) as resp:
                 resp.raise_for_status()
                 written = 0
