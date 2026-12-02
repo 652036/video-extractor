@@ -166,11 +166,22 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
     fun openInteractiveBrowser(targetUrl: String? = null) {
         val url = targetUrl ?: run {
             val extracted = UrlUtils.extractUrl(_state.value.inputText)
-            if (extracted != null) SniffHelper.buildSniffTargetUrl(UrlUtils.normalizeCanonicalUrl(extracted))
-            else null
+            if (extracted == null) {
+                null
+            } else {
+                if (!UrlUtils.isHttpsUrl(extracted)) {
+                    showToast("仅支持 HTTPS 链接")
+                    return
+                }
+                SniffHelper.buildSniffTargetUrl(UrlUtils.normalizeCanonicalUrl(extracted))
+            }
         }
         if (url.isNullOrBlank()) {
             showToast("请先输入有效链接")
+            return
+        }
+        if (!UrlUtils.isHttpsUrl(url)) {
+            showToast("仅支持 HTTPS 链接")
             return
         }
         UrlUtils.checkBlocked(url)?.let { blocked ->

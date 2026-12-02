@@ -317,6 +317,7 @@ class ParsersTest {
 
         // SniffHelper accepts download_video.mp4 (not false-rejected by "ad_"), rejects DASH segments & audio-only
         assertTrue(SniffHelper.looksLikeMediaUrl("https://cdn.example.com/download_video.mp4"))
+        assertFalse(SniffHelper.looksLikeMediaUrl("http://cdn.example.com/download_video.mp4"))
         assertFalse(SniffHelper.looksLikeMediaUrl("https://cdn.example.com/seg_01.m4s"))
         assertFalse(SniffHelper.looksLikeMediaUrl("https://rr1.googlevideo.com/videoplayback?mime=audio/mp4&itag=140"))
         assertFalse(SniffHelper.looksLikeMediaUrl("https://cdn.example.com/chunk.mp4?bytestart=0&byteend=999"))

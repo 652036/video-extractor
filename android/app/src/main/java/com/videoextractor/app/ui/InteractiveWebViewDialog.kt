@@ -185,13 +185,14 @@ fun InteractiveWebViewDialog(
                                 settings.useWideViewPort = true
                                 settings.loadWithOverviewMode = true
                                 settings.mediaPlaybackRequiresUserGesture = false
-                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                 settings.userAgentString = uaString
                                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
 
                                 val platform = UrlUtils.platformOf(initialUrl)
 
                                 fun updateCaptured(video: ExtractedVideo, isStructured: Boolean) {
+                                    if (!UrlUtils.isHttpsUrl(video.directUrl)) return
                                     post {
                                         val prev = capturedVideo
                                         val prevIsStructured = prev != null &&
@@ -210,6 +211,7 @@ fun InteractiveWebViewDialog(
                                     refererOverride: String? = null,
                                 ) {
                                     val clean = if (UrlUtils.isDouyin(initialUrl)) DouyinExtractor.dewatermark(rawUrl) else rawUrl
+                                    if (!UrlUtils.isHttpsUrl(clean)) return
                                     val headers = linkedMapOf("User-Agent" to uaString)
                                     if (!UrlUtils.isDouyin(initialUrl)) {
                                         headers["Referer"] = refererOverride?.takeIf { it.isNotBlank() }
@@ -283,17 +285,21 @@ fun InteractiveWebViewDialog(
                                         view: WebView?,
                                         request: WebResourceRequest?,
                                     ): Boolean {
-                                        val scheme = request?.url?.scheme?.lowercase().orEmpty()
-                                        return scheme != "http" && scheme != "https"
+                                        return request?.url?.scheme?.equals("https", ignoreCase = true) != true
                                     }
 
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                         super.onPageStarted(view, url, favicon)
+                                        if (!UrlUtils.isHttpsUrl(url)) {
+                                            view?.stopLoading()
+                                            return
+                                        }
                                         view?.evaluateJavascript(SniffHelper.HOOK_JS, null)
                                     }
 
                                     override fun onPageFinished(view: WebView?, url: String?) {
                                         super.onPageFinished(view, url)
+                                        if (!UrlUtils.isHttpsUrl(url)) return
                                         runCatching { CookieManager.getInstance().flush() }
                                         view?.evaluateJavascript(SniffHelper.HOOK_JS, null)
                                         if (UrlUtils.isDouyin(initialUrl)) {
@@ -335,7 +341,9 @@ fun InteractiveWebViewDialog(
                                 }
 
                                 webViewRef = this
-                                loadUrl(initialUrl)
+                                if (UrlUtils.isHttpsUrl(initialUrl)) {
+                                    loadUrl(initialUrl)
+                                }
                             }
                         },
                         onRelease = { wv ->
