@@ -19,6 +19,7 @@ _CTX: ContextVar[CookieOpts | None] = ContextVar("cookie_opts", default=None)
 
 NETSCAPE_HINT = re.compile(r"(^# Netscape HTTP Cookie File)|(\t(TRUE|FALSE)\t)", re.I | re.M)
 JSON_HINT = re.compile(r"^\s*[\[{]")
+MAX_COOKIE_FILE_BYTES = 2 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -84,13 +85,17 @@ def validate_netscape(text: str) -> str | None:
     return "不是 Netscape cookies.txt（需要 # Netscape HTTP Cookie File 或制表符字段）"
 
 
-def save_uploaded_cookies(data: bytes) -> str:
+def _validate_cookie_data(data: bytes) -> None:
+    if len(data) > MAX_COOKIE_FILE_BYTES:
+        raise ValueError("cookies 文件过大")
     text = data.decode("utf-8", errors="replace")
     err = validate_netscape(text)
     if err:
         raise ValueError(err)
-    if len(data) > 2 * 1024 * 1024:
-        raise ValueError("cookies 文件过大")
+
+
+def save_uploaded_cookies(data: bytes) -> str:
+    _validate_cookie_data(data)
     COOKIE_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix="c_", suffix=".txt", dir=str(COOKIE_UPLOAD_DIR))
     try:
@@ -108,10 +113,9 @@ def resolve_local_path(path: str | None) -> str | None:
     p = Path(path).expanduser()
     if not p.is_file():
         raise ValueError("本机 cookies 路径不存在")
-    text = p.read_text(encoding="utf-8", errors="replace")
-    err = validate_netscape(text)
-    if err:
-        raise ValueError(err)
+    with p.open("rb") as cookie_file:
+        data = cookie_file.read(MAX_COOKIE_FILE_BYTES + 1)
+    _validate_cookie_data(data)
     return str(p.resolve())
 
 

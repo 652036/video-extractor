@@ -14,12 +14,12 @@ from fastapi.testclient import TestClient
 from yt_dlp.utils import DownloadError
 
 from app.config import COOKIE_UPLOAD_DIR
-from app.cookies import save_uploaded_cookies
+from app.cookies import MAX_COOKIE_FILE_BYTES, resolve_local_path, save_uploaded_cookies
 from app.engines.sharepage import _media_urls, _parse_kuaishou_html
 from app.engines.ytdlp import _DownloadBudget, _pick_preview_format
 from app.extract import extract_media
 from app.jobs import JobStore
-from app.main import _download_range, app
+from app.main import MAX_PARSE_BODY_BYTES, _download_range, app
 from app.network import BlockedUrlError, blocked_result_url, policy_client
 from app.preview import _bounded_range, _local_range
 from app.resources import CapacityLimiter, ProcessWork, SlidingWindowRateLimiter
@@ -359,6 +359,96 @@ def test_job_store_periodic_cleanup_preserves_live_files(tmp_path: Path):
     assert live.exists()
     assert store.close() == 1
     assert not live.exists()
+
+
+def test_oversized_cookie_is_rejected_before_validation(monkeypatch):
+    validation_called = False
+
+    def record_validation(_text: str) -> str | None:
+        nonlocal validation_called
+        validation_called = True
+        return None
+
+    monkeypatch.setattr("app.cookies.validate_netscape", record_validation)
+    with pytest.raises(ValueError, match="cookies 文件过大"):
+        save_uploaded_cookies(b"x" * (MAX_COOKIE_FILE_BYTES + 1))
+    assert validation_called is False
+
+
+def test_oversized_cookie_path_is_read_with_a_limit(tmp_path: Path):
+    cookie_path = tmp_path / "oversized-cookies.txt"
+    cookie_path.write_bytes(b"x" * (MAX_COOKIE_FILE_BYTES + 1))
+
+    with pytest.raises(ValueError, match="cookies 文件过大"):
+        resolve_local_path(str(cookie_path))
+
+
+def test_parse_rejects_oversized_declared_body():
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/parse",
+            content=b"{}",
+            headers={
+                "content-type": "application/json",
+                "content-length": str(MAX_PARSE_BODY_BYTES + 1),
+            },
+        )
+
+    assert response.status_code == 413
+    assert response.json()["error"] == "请求体过大"
+
+
+def test_parse_rejects_oversized_stream_without_content_length():
+    def oversized_body():
+        yield b"x" * (MAX_PARSE_BODY_BYTES + 1)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/parse",
+            content=oversized_body(),
+            headers={"content-type": "application/json"},
+        )
+
+    assert response.status_code == 413
+    assert response.json()["error"] == "请求体过大"
+
+
+def test_parse_rejects_oversized_multipart_stream():
+    boundary = "body-limit-boundary"
+
+    def oversized_body():
+        yield (
+            f"--{boundary}\r\n"
+            'Content-Disposition: form-data; name="cookies_file"; filename="cookies.txt"\r\n'
+            "Content-Type: text/plain\r\n\r\n"
+        ).encode()
+        yield b"x" * (MAX_PARSE_BODY_BYTES + 1)
+
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/parse",
+            content=oversized_body(),
+            headers={"content-type": f"multipart/form-data; boundary={boundary}"},
+        )
+
+    assert response.status_code == 413
+    assert response.json()["error"] == "请求体过大"
+
+
+def test_parse_rejects_cookie_over_file_limit():
+    cookie_prefix = b"# Netscape HTTP Cookie File\n"
+    oversized_cookie = cookie_prefix + b"#" * (
+        MAX_COOKIE_FILE_BYTES + 1 - len(cookie_prefix)
+    )
+    with TestClient(app) as client:
+        response = client.post(
+            "/api/parse",
+            data={"url": "https://www.netflix.com/title/123"},
+            files={"cookies_file": ("cookies.txt", oversized_cookie, "text/plain")},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["error"] == "cookies 文件过大"
 
 
 def test_fastapi_endpoints_and_cookie_cleanup_on_fail():
