@@ -64,7 +64,7 @@ sudo apt-get install ffmpeg
 winget install --id Gyan.FFmpeg -e
 ```
 
-`start.sh` (macOS/Linux) или `start.ps1` (Windows) также пытается поставить опциональные движки (`videofetch`, `you-get`, Playwright) и скачивает подходящий `lux` для вашей ОС/CPU в `bin/` при отсутствии.
+`start.sh` (macOS/Linux) или `start.ps1` (Windows) также пытается установить необязательные движки (`videofetch`, `you-get`, Playwright). Администратор должен явно установить `lux` в `bin/lux` (`bin/lux.exe` в Windows) и задать в `VIDEO_EXTRACTOR_LUX_SHA256` доверенный SHA-256 бинарного файла; скрипты запуска только проверяют этот файл и никогда не скачивают исполняемые файлы.
 
 ## API
 

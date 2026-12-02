@@ -64,7 +64,7 @@ sudo apt-get install ffmpeg
 winget install --id Gyan.FFmpeg -e
 ```
 
-`start.sh` (macOS/Linux) ou `start.ps1` (Windows) tente aussi d’installer les moteurs optionnels (`videofetch`, `you-get`, Playwright) et télécharge le `lux` adapté à votre OS/CPU dans `bin/` si besoin.
+`start.sh` (macOS/Linux) ou `start.ps1` (Windows) tente aussi d’installer les moteurs optionnels (`videofetch`, `you-get`, Playwright). Un administrateur doit installer explicitement `lux` dans `bin/lux` (`bin/lux.exe` sous Windows) et définir `VIDEO_EXTRACTOR_LUX_SHA256` avec le SHA-256 fiable du binaire ; les lanceurs vérifient uniquement ce fichier et ne téléchargent jamais d’exécutable.
 
 ## API
 
