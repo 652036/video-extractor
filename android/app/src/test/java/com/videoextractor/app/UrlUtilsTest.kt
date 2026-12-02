@@ -45,6 +45,9 @@ class UrlUtilsTest {
             "https://www.goofish.com/item?id=1101224115545&ut_sk=1",
             UrlUtils.extractTbJsRedirect(html),
         )
+        assertNull(UrlUtils.extractTbJsRedirect("""<script>var url = 'http://www.goofish.com/item?id=1';</script>"""))
+        assertTrue(UrlUtils.isHttpsUrl("https://cdn.example.com/video.mp4"))
+        assertFalse(UrlUtils.isHttpsUrl("http://cdn.example.com/video.mp4"))
     }
 
     @Test

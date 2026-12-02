@@ -125,6 +125,11 @@ object UrlUtils {
         return candidate.ifBlank { null }
     }
 
+    fun isHttpsUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        return url.toHttpUrlOrNull()?.isHttps == true
+    }
+
     fun hostnameOf(url: String?): String {
         if (url.isNullOrBlank()) return ""
         url.toHttpUrlOrNull()?.host?.let { return it.lowercase().trimEnd('.') }
@@ -308,7 +313,7 @@ object UrlUtils {
         val raw = (m.groupValues[1].ifBlank { m.groupValues[2] }).trim()
             .replace("\\/", "/")
             .replace("&amp;", "&")
-        return if (raw.startsWith("http://") || raw.startsWith("https://")) raw else null
+        return raw.takeIf(::isHttpsUrl)
     }
 
     fun normalizeCanonicalUrl(url: String): String {
@@ -327,6 +332,7 @@ object UrlUtils {
     }
 
     fun expandShareUrl(url: String, client: OkHttpClient = HttpClients.default): String {
+        if (!isHttpsUrl(url)) return url
         var current = url
         val noRedirectClient = client.newBuilder()
             .followRedirects(false)
@@ -362,7 +368,7 @@ object UrlUtils {
             noRedirectClient.newCall(req).execute().use { resp ->
                 if (resp.code in 300..399) {
                     val loc = resp.header("Location") ?: return null
-                    resp.request.url.resolve(loc)?.toString()
+                    resp.request.url.resolve(loc)?.takeIf { it.isHttps }?.toString()
                 } else {
                     null
                 }
@@ -384,7 +390,7 @@ object UrlUtils {
                 if (resp.code in 300..399) {
                     val loc = resp.header("Location")
                     if (!loc.isNullOrBlank()) {
-                        return resp.request.url.resolve(loc)?.toString()
+                        return resp.request.url.resolve(loc)?.takeIf { it.isHttps }?.toString()
                     }
                 }
                 val body = resp.body?.string()?.take(32_768).orEmpty()

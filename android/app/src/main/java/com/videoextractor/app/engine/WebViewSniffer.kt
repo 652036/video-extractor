@@ -40,9 +40,8 @@ object SniffHelper {
     )
 
     fun looksLikeMediaUrl(url: String?): Boolean {
-        if (url.isNullOrBlank()) return false
+        if (url == null || !UrlUtils.isHttpsUrl(url)) return false
         val low = url.lowercase()
-        if (!low.startsWith("http://") && !low.startsWith("https://")) return false
         if (REJECT_WORDS.any { low.contains(it) }) return false
         return low.contains(".mp4") ||
             low.contains(".m3u8") ||
@@ -222,6 +221,7 @@ class WebViewSniffer(private val appContext: Context) {
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun sniff(canonicalUrl: String, timeoutMs: Long = 18_000L): ExtractResult? {
         val targetUrl = SniffHelper.buildSniffTargetUrl(canonicalUrl)
+        if (!UrlUtils.isHttpsUrl(targetUrl)) return null
         val platform = UrlUtils.platformOf(canonicalUrl)
         val deferred = CompletableDeferred<ExtractResult?>()
         var webView: WebView? = null
@@ -244,7 +244,7 @@ class WebViewSniffer(private val appContext: Context) {
                     settings.useWideViewPort = true
                     settings.loadWithOverviewMode = true
                     settings.mediaPlaybackRequiresUserGesture = false
-                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     settings.userAgentString = uaString
                     CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                     measure(
@@ -267,6 +267,7 @@ class WebViewSniffer(private val appContext: Context) {
                 ) {
                     if (deferred.isCompleted) return
                     val clean = if (UrlUtils.isDouyin(canonicalUrl)) DouyinExtractor.dewatermark(rawUrl) else rawUrl
+                    if (!UrlUtils.isHttpsUrl(clean)) return
                     val headers = linkedMapOf(
                         "User-Agent" to uaString,
                     )
@@ -301,7 +302,7 @@ class WebViewSniffer(private val appContext: Context) {
                     when (type) {
                         "douyin_router" -> {
                             val parsed = DouyinExtractor.parseRouterDataJson(value, canonicalUrl)
-                            if (parsed is ExtractResult.Success) {
+                            if (parsed is ExtractResult.Success && UrlUtils.isHttpsUrl(parsed.video.directUrl)) {
                                 deferred.complete(
                                     ExtractResult.Success(parsed.video.copy(engine = "webview-router"))
                                 )
@@ -324,9 +325,9 @@ class WebViewSniffer(private val appContext: Context) {
                                 }
                                 val parsed = XianyuExtractor.parseDetailPayload(json, canonicalUrl)
                                 when (val res = parsed.result) {
-                                    is ExtractResult.Success -> deferred.complete(
-                                        ExtractResult.Success(res.video.copy(engine = "webview-mtop"))
-                                    )
+                                    is ExtractResult.Success -> if (UrlUtils.isHttpsUrl(res.video.directUrl)) {
+                                        deferred.complete(ExtractResult.Success(res.video.copy(engine = "webview-mtop")))
+                                    }
                                     is ExtractResult.NoVideo -> deferred.complete(res)
                                     is ExtractResult.NeedsAuth -> deferred.complete(res)
                                     else -> Unit
@@ -376,12 +377,16 @@ class WebViewSniffer(private val appContext: Context) {
                         view: WebView?,
                         request: WebResourceRequest?,
                     ): Boolean {
-                        val scheme = request?.url?.scheme?.lowercase().orEmpty()
-                        return scheme != "http" && scheme != "https"
+                        return request?.url?.scheme?.equals("https", ignoreCase = true) != true
                     }
 
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         super.onPageStarted(view, url, favicon)
+                        if (!UrlUtils.isHttpsUrl(url)) {
+                            view?.stopLoading()
+                            if (!deferred.isCompleted) deferred.complete(null)
+                            return
+                        }
                         if (SniffHelper.isAuthWallUrl(url) && !deferred.isCompleted) {
                             deferred.complete(
                                 ExtractResult.NeedsAuth(
@@ -397,6 +402,7 @@ class WebViewSniffer(private val appContext: Context) {
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
+                        if (!UrlUtils.isHttpsUrl(url)) return
                         try {
                             CookieManager.getInstance().flush()
                         } catch (_: Throwable) {
@@ -411,7 +417,10 @@ class WebViewSniffer(private val appContext: Context) {
                                 try {
                                     val unescaped = JSONTokener(raw).nextValue() as? String ?: return@evaluateJavascript
                                     val parsed = DouyinExtractor.parseRouterDataJson(unescaped, canonicalUrl)
-                                    if (parsed is ExtractResult.Success && !deferred.isCompleted) {
+                                    if (parsed is ExtractResult.Success &&
+                                        UrlUtils.isHttpsUrl(parsed.video.directUrl) &&
+                                        !deferred.isCompleted
+                                    ) {
                                         deferred.complete(
                                             ExtractResult.Success(parsed.video.copy(engine = "webview-router"))
                                         )
