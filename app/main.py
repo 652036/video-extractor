@@ -4,18 +4,28 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from contextlib import suppress
 import logging
 from pathlib import Path
 import shutil
+import time
 from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
-from .config import BROWSER_CHOICES, STATIC_DIR
+from .config import (
+    BROWSER_CHOICES,
+    CLEANUP_INTERVAL,
+    DOWNLOAD_RESPONSE_TIMEOUT,
+    DOWNLOAD_TIMEOUT,
+    MAX_DOWNLOAD_BYTES,
+    STATIC_DIR,
+)
 from .cookies import (
     CookieOpts,
     cookie_scope,
@@ -24,11 +34,19 @@ from .cookies import (
     save_uploaded_cookies,
     validate_browser,
 )
-from .download import materialize
+from .download import cleanup_job_artifacts, materialize
 from .extract import engines_status, extract_media, normalize_input
 from .jobs import STORE
 from .network import blocked_result_url
 from .preview import close_client as close_preview_client, router as preview_router
+from .resources import (
+    DOWNLOAD_PROCESS_WORK,
+    DOWNLOAD_RATE,
+    DOWNLOAD_TRANSFER_ADMISSION,
+    PARSE_ADMISSION,
+    PARSE_RATE,
+    ResourceBusy,
+)
 from .util import hostname_of, sanitize_filename
 
 from . import __version__
@@ -39,20 +57,51 @@ log = logging.getLogger("video_extractor")
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    STORE.cleanup()
+    STORE.cleanup_orphans()
+
+    async def cleanup_loop() -> None:
+        while True:
+            await asyncio.sleep(CLEANUP_INTERVAL)
+            STORE.cleanup()
+            STORE.cleanup_orphans()
+
+    cleanup_task = asyncio.create_task(cleanup_loop(), name="job-cleanup")
     try:
         yield
     finally:
+        cleanup_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await cleanup_task
         await close_preview_client()
+        STORE.close()
+        STORE.cleanup_orphans()
 
 
 app = FastAPI(title="公开视频提取 · video-extractor", version=__version__, docs_url="/api/docs", lifespan=_lifespan)
+_TRUSTED_UI_ORIGINS = {
+    "http://127.0.0.1:8787",
+    "http://localhost:8787",
+    "http://[::1]:8787",
+}
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=sorted(_TRUSTED_UI_ORIGINS),
     allow_methods=["*"],
     allow_headers=["*"],
 )
 app.include_router(preview_router)
+
+
+@app.middleware("http")
+async def reject_cross_origin_work(request: Request, call_next):
+    if request.url.path in {"/api/parse", "/api/download", "/api/preview"}:
+        origin = request.headers.get("origin")
+        host = request.headers.get("host")
+        same_origin = f"{request.url.scheme}://{host}" if host else None
+        if origin and origin not in _TRUSTED_UI_ORIGINS and origin != same_origin:
+            return JSONResponse({"ok": False, "error": "不允许跨站提交任务"}, status_code=403)
+    return await call_next(request)
 
 
 class ParseBody(BaseModel):
@@ -70,7 +119,14 @@ def _unlink_quiet(path: str | None) -> None:
         pass
 
 
-def _empty_fail(error: str, *, needs_cookie: bool = False, hint: str | None = None, platform=None):
+def _empty_fail(
+    error: str,
+    *,
+    needs_cookie: bool = False,
+    hint: str | None = None,
+    platform=None,
+    status_code: int = 200,
+):
     body = {
         "ok": False,
         "error": error,
@@ -87,7 +143,11 @@ def _empty_fail(error: str, *, needs_cookie: bool = False, hint: str | None = No
     }
     if hint:
         body["hint"] = hint
-    return JSONResponse(body)
+    return JSONResponse(body, status_code=status_code)
+
+
+def _principal(request: Request) -> str:
+    return request.client.host if request.client else "local"
 
 
 def _merge_cookie_opts(
@@ -122,6 +182,7 @@ async def _parse_core(url_text: str, opts: CookieOpts, uploaded_path: str | None
             needs_cookie=bool(result.get("needs_cookie")),
             hint=result.get("hint"),
             platform=result.get("platform"),
+            status_code=429 if result.get("busy") else 200,
         )
     violation = blocked_result_url(result)
     if violation:
@@ -181,8 +242,7 @@ async def engines():
     return {"engines": engines_status()}
 
 
-@app.post("/api/parse")
-async def parse(request: Request):
+async def _parse_request(request: Request):
     ctype = (request.headers.get("content-type") or "").lower()
     uploaded_path: str | None = None
     try:
@@ -212,11 +272,29 @@ async def parse(request: Request):
         return _empty_fail(str(exc))
 
 
+@app.post("/api/parse")
+async def parse(request: Request):
+    if not PARSE_RATE.allow(_principal(request)):
+        return _empty_fail("请求过于频繁，请稍后重试", status_code=429)
+    lease = PARSE_ADMISSION.try_acquire()
+    if lease is None:
+        return _empty_fail("服务繁忙，请稍后重试", status_code=429)
+    try:
+        return await _parse_request(request)
+    finally:
+        lease.release()
+
+
 @app.get("/api/download")
-async def download(job: str = Query(..., min_length=8, max_length=64)):
+async def download(request: Request, job: str = Query(..., min_length=8, max_length=64)):
+    if not DOWNLOAD_RATE.allow(_principal(request)):
+        raise HTTPException(429, "请求过于频繁，请稍后重试")
     item = STORE.get(job)
     if item is None:
         raise HTTPException(404, "任务不存在或已过期，请重新解析")
+    transfer_lease = DOWNLOAD_TRANSFER_ADMISSION.try_acquire()
+    if transfer_lease is None:
+        raise HTTPException(429, "下载连接过多，请稍后重试")
     extra = item.extra or {}
     opts = CookieOpts(
         cookiefile=extra.get("cookiefile"),
@@ -225,16 +303,101 @@ async def download(job: str = Query(..., min_length=8, max_length=64)):
     if not opts.configured():
         opts = current()
     try:
-        with cookie_scope(opts):
-            path = await asyncio.to_thread(materialize, item)
+        path = await DOWNLOAD_PROCESS_WORK.run(
+            materialize,
+            item,
+            timeout=DOWNLOAD_TIMEOUT + 5.0,
+            cookie_opts=opts,
+        )
+        path = Path(path)
+        STORE.set_path(item.id, path)
+    except ResourceBusy as exc:
+        transfer_lease.release()
+        raise HTTPException(429, str(exc)) from exc
+    except asyncio.TimeoutError as exc:
+        cleanup_job_artifacts(item)
+        transfer_lease.release()
+        raise HTTPException(504, "下载超时") from exc
+    except asyncio.CancelledError:
+        cleanup_job_artifacts(item)
+        transfer_lease.release()
+        raise
     except Exception as exc:
+        cleanup_job_artifacts(item)
+        transfer_lease.release()
         raise HTTPException(502, f"下载失败：{exc}") from exc
     filename = sanitize_filename(item.title) + "." + (path.suffix.lstrip(".") or item.ext or "mp4")
+    try:
+        return _download_response(path, filename, request.headers.get("range"), transfer_lease)
+    except ValueError as exc:
+        transfer_lease.release()
+        raise HTTPException(416, str(exc)) from exc
+    except BaseException:
+        transfer_lease.release()
+        raise
+
+
+def _download_response(path: Path, filename: str, raw_range: str | None, lease):
+    total = path.stat().st_size
+    if total <= 0 or total > MAX_DOWNLOAD_BYTES:
+        raise ValueError("下载文件大小无效")
+    start, end = _download_range(raw_range, total)
+    length = end - start + 1
+    partial = raw_range is not None
     headers = {
+        "Accept-Ranges": "bytes",
         "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+        "Content-Length": str(length),
     }
+    if partial:
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
     media = "video/mp4" if path.suffix.lower() in {".mp4", ".m4v"} else "application/octet-stream"
-    return FileResponse(path, media_type=media, filename=filename, headers=headers)
+
+    async def body():
+        deadline = time.monotonic() + DOWNLOAD_RESPONSE_TIMEOUT
+        remaining = length
+        try:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                while remaining > 0 and time.monotonic() < deadline:
+                    chunk = fh.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+                    yield chunk
+        finally:
+            lease.release()
+
+    return StreamingResponse(
+        body(),
+        status_code=206 if partial else 200,
+        media_type=media,
+        headers=headers,
+        background=BackgroundTask(lease.release),
+    )
+
+
+def _download_range(raw: str | None, total: int) -> tuple[int, int]:
+    if not raw:
+        return 0, total - 1
+    if not raw.lower().startswith("bytes=") or "," in raw:
+        raise ValueError("仅支持单个字节范围")
+    spec = raw.split("=", 1)[1].strip()
+    if "-" not in spec:
+        raise ValueError("无效的字节范围")
+    start_text, end_text = (part.strip() for part in spec.split("-", 1))
+    if not start_text:
+        if not end_text.isdigit() or int(end_text) <= 0:
+            raise ValueError("无效的字节范围")
+        count = min(int(end_text), total)
+        return total - count, total - 1
+    if not start_text.isdigit() or (end_text and not end_text.isdigit()):
+        raise ValueError("无效的字节范围")
+    start = int(start_text)
+    end = int(end_text) if end_text else total - 1
+    if start >= total or end < start:
+        raise ValueError("字节范围超出文件大小")
+    return start, min(end, total - 1, start + MAX_DOWNLOAD_BYTES - 1)
 
 
 @app.get("/")

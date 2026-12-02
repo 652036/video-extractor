@@ -4,6 +4,7 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
 # Optional: ./start.sh --cookies /path/to/cookies.txt --cookies-from-browser chrome
+SERVICE_BIND_ADDRESS="${VIDEO_EXTRACTOR_HOST:-127.0.0.1}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --cookies)
@@ -12,6 +13,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --cookies-from-browser)
       export VIDEO_EXTRACTOR_COOKIES_FROM_BROWSER="${2:-}"
+      shift 2
+      ;;
+    --host)
+      SERVICE_BIND_ADDRESS="${2:-127.0.0.1}"
       shift 2
       ;;
     *)
@@ -71,4 +76,5 @@ python -c "from app.engines.lux import ensure_lux, lux_bin_path; print('[start] 
   || echo "[start] skip lux check"
 
 export PYTHONUNBUFFERED=1
-exec python -m uvicorn app.main:app --host 0.0.0.0 --port 8787
+echo "[start] http://${SERVICE_BIND_ADDRESS}:8787"
+exec python -m uvicorn app.main:app --host "$SERVICE_BIND_ADDRESS" --port 8787

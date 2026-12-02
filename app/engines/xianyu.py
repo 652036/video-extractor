@@ -389,7 +389,9 @@ def _extract_via_browser(item_id: str, page_url: str, user_cookies: list[dict]) 
     h5_target = (h5_url, True)
     targets = (pc_target, h5_target) if user_cookies else (h5_target, pc_target)
 
-    with _LOCK:
+    if not _LOCK.acquire(blocking=False):
+        return {"ok": False, "error": "xianyu-browser 正忙，请稍后重试", "busy": True}
+    try:
         try:
             with sync_playwright() as p:
                 browser = _launch_browser(p)
@@ -537,6 +539,8 @@ def _extract_via_browser(item_id: str, page_url: str, user_cookies: list[dict]) 
                     browser.close()
         except Exception as exc:
             log.info("xianyu browser fail: %s", str(exc)[:160])
+    finally:
+        _LOCK.release()
 
     if saw_auth_block:
         return {
@@ -584,6 +588,8 @@ class XianyuEngine:
         browser_res = _extract_via_browser(item_id, page_url, user_cookies)
         if browser_res and browser_res.get("ok"):
             log.info("xianyu browser ok item_id=%s", item_id)
+            return browser_res
+        if browser_res and browser_res.get("busy"):
             return browser_res
         if browser_res and browser_res.get("no_video"):
             return {"ok": False, "error": browser_res["error"]}

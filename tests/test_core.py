@@ -4,21 +4,25 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import time
 from pathlib import Path
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from yt_dlp.utils import DownloadError
 
 from app.config import COOKIE_UPLOAD_DIR
 from app.cookies import save_uploaded_cookies
 from app.engines.sharepage import _media_urls, _parse_kuaishou_html
-from app.engines.ytdlp import _pick_preview_format
+from app.engines.ytdlp import _DownloadBudget, _pick_preview_format
 from app.extract import extract_media
 from app.jobs import JobStore
-from app.main import app
+from app.main import _download_range, app
 from app.network import BlockedUrlError, blocked_result_url, policy_client
+from app.preview import _bounded_range, _local_range
+from app.resources import CapacityLimiter, ProcessWork, SlidingWindowRateLimiter
 from app.urls import aweme_id_of, is_douyin, is_kuaishou, photo_id_of, ytdlp_url
 from app.util import (
     extract_url,
@@ -172,6 +176,56 @@ def test_pick_preview_format_prefers_progressive_mp4():
     assert hdrs == {"Referer": "https://example.com/"}
 
 
+def test_resource_admission_rejects_instead_of_queueing():
+    limiter = CapacityLimiter(1)
+    lease = limiter.try_acquire()
+    assert lease is not None
+    assert limiter.try_acquire() is None
+    lease.release()
+    replacement = limiter.try_acquire()
+    assert replacement is not None
+    replacement.release()
+
+    rate = SlidingWindowRateLimiter(2, window=60.0)
+    assert rate.allow("client", now=100.0)
+    assert rate.allow("client", now=101.0)
+    assert not rate.allow("client", now=102.0)
+    assert rate.allow("client", now=161.0)
+
+
+def _slow_process_helper():
+    time.sleep(10.0)
+
+
+def test_process_timeout_terminates_worker_and_releases_slot():
+    worker = ProcessWork(1)
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(worker.run(_slow_process_helper, timeout=0.05))
+    assert worker._limiter.active == 0
+
+
+def test_download_budget_counts_all_selected_formats():
+    budget = _DownloadBudget(max_bytes=100, max_seconds=60.0)
+    budget.check({"status": "downloading", "filename": "video.part", "downloaded_bytes": 60})
+    with pytest.raises(DownloadError, match="文件过大"):
+        budget.check({"status": "downloading", "filename": "audio.part", "downloaded_bytes": 41})
+
+
+def test_preview_ranges_are_bounded():
+    from app.config import MAX_PREVIEW_BYTES
+
+    assert _bounded_range(None) == f"bytes=0-{MAX_PREVIEW_BYTES - 1}"
+    assert _bounded_range("bytes=100-") == f"bytes=100-{100 + MAX_PREVIEW_BYTES - 1}"
+    assert _bounded_range(f"bytes=0-{MAX_PREVIEW_BYTES * 2}") == f"bytes=0-{MAX_PREVIEW_BYTES - 1}"
+    assert _bounded_range(f"bytes=-{MAX_PREVIEW_BYTES * 2}") == f"bytes=-{MAX_PREVIEW_BYTES}"
+    with pytest.raises(ValueError):
+        _bounded_range("bytes=0-1,3-4")
+    assert _local_range(None, 1024) == (0, 1023)
+    assert _download_range(None, 1024) == (0, 1023)
+    assert _download_range("bytes=100-199", 1024) == (100, 199)
+    assert _download_range("bytes=-100", 1024) == (924, 1023)
+
+
 def test_extract_media_non_cn_needs_cookie_and_post_expand_block(monkeypatch):
     class FakeCookieEngine:
         name = "yt-dlp"
@@ -185,6 +239,17 @@ def test_extract_media_non_cn_needs_cookie_and_post_expand_block(monkeypatch):
 
     monkeypatch.setattr("app.extract.get_engines", lambda: [FakeCookieEngine()])
     monkeypatch.setattr("app.extract.expand_share_url", lambda u: u)
+
+    async def expand_inline(url: str):
+        from app.extract import expand_share_url
+
+        return expand_share_url(url)
+
+    async def run_inline(engine, url: str, _timeout: float):
+        return engine.extract(url)
+
+    monkeypatch.setattr("app.extract._expand_share", expand_inline)
+    monkeypatch.setattr("app.extract._run_engine", run_inline)
     res = asyncio.run(extract_media("https://vimeo.com/1084537"))
     assert res["ok"] is False
     assert res.get("needs_cookie") is True
@@ -260,6 +325,42 @@ def test_job_store_ttl_cleanup_removes_files_and_cookies(tmp_path: Path):
     assert not Path(cookie_path).exists()
 
 
+def test_job_store_periodic_cleanup_preserves_live_files(tmp_path: Path):
+    download_dir = tmp_path / "downloads"
+    cookie_dir = download_dir / ".cookies"
+    cookie_dir.mkdir(parents=True)
+    orphan = download_dir / "orphan.part"
+    orphan.write_bytes(b"stale")
+    live = download_dir / "live.mp4"
+    live.write_bytes(b"video")
+    old = time.time() - 20.0
+    os.utime(orphan, (old, old))
+    os.utime(live, (old, old))
+
+    store = JobStore(
+        ttl=10.0,
+        max_jobs=2,
+        download_dir=download_dir,
+        cookie_upload_dir=cookie_dir,
+    )
+    store.create(
+        page_url="https://example.com/v/1",
+        title="live",
+        ext="mp4",
+        filesize=5,
+        thumbnail=None,
+        extractor="yt-dlp",
+        platform="example.com",
+        direct_url=None,
+        filepath=live,
+    )
+    assert store.cleanup_orphans(now=time.time()) == 1
+    assert not orphan.exists()
+    assert live.exists()
+    assert store.close() == 1
+    assert not live.exists()
+
+
 def test_fastapi_endpoints_and_cookie_cleanup_on_fail():
     with TestClient(app) as client:
         r = client.get("/api/health")
@@ -267,6 +368,13 @@ def test_fastapi_endpoints_and_cookie_cleanup_on_fail():
         body = r.json()
         assert body["ok"] is True
         assert isinstance(body["engines"], list)
+
+        cross_origin = client.post(
+            "/api/parse",
+            headers={"Origin": "https://attacker.example"},
+            json={"url": "https://example.com/video/1"},
+        )
+        assert cross_origin.status_code == 403
 
         # Blocked platform rejected before extractors
         r2 = client.post("/api/parse", json={"url": "https://www.netflix.com/title/123"})

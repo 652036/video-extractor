@@ -32,8 +32,17 @@ class Job:
     extra: dict[str, Any] = field(default_factory=dict)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
+    def __getstate__(self) -> dict[str, Any]:
+        state = dict(self.__dict__)
+        state.pop("lock", None)
+        return state
 
-def _cleanup_job_files(job: Job) -> None:
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self.lock = threading.Lock()
+
+
+def _cleanup_job_files(job: Job, cookie_upload_dir: Path = COOKIE_UPLOAD_DIR) -> None:
     if job.filepath:
         try:
             Path(job.filepath).unlink(missing_ok=True)
@@ -43,18 +52,26 @@ def _cleanup_job_files(job: Job) -> None:
     if uploaded:
         try:
             p = Path(uploaded).resolve()
-            if COOKIE_UPLOAD_DIR.resolve() in p.parents:
+            if cookie_upload_dir.resolve() in p.parents:
                 p.unlink(missing_ok=True)
         except OSError:
             pass
 
 
 class JobStore:
-    def __init__(self, ttl: float = JOB_TTL_SECONDS, max_jobs: int = MAX_JOBS) -> None:
+    def __init__(
+        self,
+        ttl: float = JOB_TTL_SECONDS,
+        max_jobs: int = MAX_JOBS,
+        download_dir: Path = DOWNLOAD_DIR,
+        cookie_upload_dir: Path = COOKIE_UPLOAD_DIR,
+    ) -> None:
         self._lock = threading.Lock()
         self._jobs: dict[str, Job] = {}
         self._ttl = ttl
         self._max_jobs = max_jobs
+        self._download_dir = download_dir
+        self._cookie_upload_dir = cookie_upload_dir
 
     def _evict_locked(self, now: float) -> list[Job]:
         removed: list[Job] = []
@@ -74,7 +91,45 @@ class JobStore:
         with self._lock:
             removed = self._evict_locked(ts)
         for job in removed:
-            _cleanup_job_files(job)
+            _cleanup_job_files(job, self._cookie_upload_dir)
+        return len(removed)
+
+    def cleanup_orphans(self, now: float | None = None, max_age: float | None = None) -> int:
+        """Remove old files not referenced by a live job, including crash leftovers."""
+        ts = time.time() if now is None else now
+        age = self._ttl if max_age is None else max_age
+        root = self._download_dir.resolve()
+        with self._lock:
+            active: set[Path] = set()
+            for job in self._jobs.values():
+                if job.filepath:
+                    active.add(Path(job.filepath).resolve())
+                uploaded = (job.extra or {}).get("uploaded_cookiefile")
+                if uploaded:
+                    active.add(Path(uploaded).resolve())
+        removed = 0
+        if not root.is_dir():
+            return removed
+        for path in root.rglob("*"):
+            try:
+                resolved = path.resolve()
+                if not path.is_file() or resolved == root / ".gitkeep" or root not in resolved.parents:
+                    continue
+                if resolved in active or ts - path.stat().st_mtime <= age:
+                    continue
+                path.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                continue
+        return removed
+
+    def close(self) -> int:
+        """Drop all in-memory jobs and their owned files during shutdown."""
+        with self._lock:
+            removed = list(self._jobs.values())
+            self._jobs.clear()
+        for job in removed:
+            _cleanup_job_files(job, self._cookie_upload_dir)
         return len(removed)
 
     def create(self, **kwargs) -> Job:
@@ -85,7 +140,7 @@ class JobStore:
             self._jobs[job_id] = job
             removed = self._evict_locked(now)
         for old in removed:
-            _cleanup_job_files(old)
+            _cleanup_job_files(old, self._cookie_upload_dir)
         return job
 
     def get(self, job_id: str) -> Job | None:
@@ -99,7 +154,7 @@ class JobStore:
             else:
                 expired = None
         if expired is not None:
-            _cleanup_job_files(expired)
+            _cleanup_job_files(expired, self._cookie_upload_dir)
         return job
 
     def set_path(self, job_id: str, path: Path) -> None:
