@@ -17,6 +17,8 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.formparsers import MultiPartException
 
 from .config import (
     BROWSER_CHOICES,
@@ -28,6 +30,7 @@ from .config import (
 )
 from .cookies import (
     CookieOpts,
+    MAX_COOKIE_FILE_BYTES,
     cookie_scope,
     current,
     resolve_local_path,
@@ -53,6 +56,57 @@ from . import __version__
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("video_extractor")
+
+MAX_PARSE_BODY_BYTES = MAX_COOKIE_FILE_BYTES + 64 * 1024
+_PARSE_INPUT_SLOTS = asyncio.Semaphore(4)
+
+
+class _ParseBodyTooLarge(MultiPartException):
+    pass
+
+
+class _ParseBodyLimitMiddleware:
+    """Bound /api/parse bodies before multipart or JSON parsing."""
+
+    def __init__(self, app: FastAPI, max_body_size: int):
+        self.app = app
+        self.max_body_size = max_body_size
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope.get("type") != "http"
+            or scope.get("method") != "POST"
+            or scope.get("path") != "/api/parse"
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        for name, value in scope.get("headers", ()):
+            if name != b"content-length":
+                continue
+            try:
+                declared_size = int(value)
+            except (TypeError, ValueError):
+                continue
+            if declared_size > self.max_body_size:
+                await _empty_fail("请求体过大", status_code=413)(scope, receive, send)
+                return
+
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message.get("type") == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_body_size:
+                    raise _ParseBodyTooLarge("请求体过大")
+            return message
+
+        try:
+            await self.app(scope, limited_receive, send)
+        except _ParseBodyTooLarge:
+            await _empty_fail("请求体过大", status_code=413)(scope, receive, send)
 
 
 @asynccontextmanager
@@ -84,6 +138,7 @@ _TRUSTED_UI_ORIGINS = {
     "http://localhost:8787",
     "http://[::1]:8787",
 }
+app.add_middleware(_ParseBodyLimitMiddleware, max_body_size=MAX_PARSE_BODY_BYTES)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=sorted(_TRUSTED_UI_ORIGINS),
@@ -246,27 +301,46 @@ async def _parse_request(request: Request):
     ctype = (request.headers.get("content-type") or "").lower()
     uploaded_path: str | None = None
     try:
-        if "multipart/form-data" in ctype:
-            form = await request.form()
-            url_text = str(form.get("url") or "")
-            browser = str(form.get("cookies_from_browser") or "") or None
-            path = str(form.get("cookies_path") or "") or None
-            upload = form.get("cookies_file")
-            if upload is not None and hasattr(upload, "read"):
-                data = await upload.read()
-                if data:
-                    uploaded_path = save_uploaded_cookies(data)
-            opts = _merge_cookie_opts(
-                cookies_from_browser=browser, cookies_path=path, uploaded=uploaded_path
-            )
-            return await _parse_core(url_text, opts, uploaded_path=uploaded_path)
-        body = ParseBody.model_validate(await request.json())
-        opts = _merge_cookie_opts(
-            cookies_from_browser=body.cookies_from_browser,
-            cookies_path=body.cookies_path,
-            uploaded=None,
+        if _PARSE_INPUT_SLOTS.locked():
+            return _empty_fail("请求过多，请稍后重试", status_code=429)
+        await _PARSE_INPUT_SLOTS.acquire()
+        try:
+            if "multipart/form-data" in ctype:
+                try:
+                    form = await request.form()
+                except StarletteHTTPException as exc:
+                    if exc.status_code == 400 and exc.detail == "请求体过大":
+                        raise _ParseBodyTooLarge("请求体过大") from exc
+                    raise
+                try:
+                    url_text = str(form.get("url") or "")
+                    browser = str(form.get("cookies_from_browser") or "") or None
+                    path = str(form.get("cookies_path") or "") or None
+                    upload = form.get("cookies_file")
+                    if upload is not None and hasattr(upload, "read"):
+                        data = await upload.read(MAX_COOKIE_FILE_BYTES + 1)
+                        if data:
+                            uploaded_path = save_uploaded_cookies(data)
+                finally:
+                    await form.close()
+                opts = _merge_cookie_opts(
+                    cookies_from_browser=browser, cookies_path=path, uploaded=uploaded_path
+                )
+            else:
+                body = ParseBody.model_validate(await request.json())
+                url_text = body.url
+                opts = _merge_cookie_opts(
+                    cookies_from_browser=body.cookies_from_browser,
+                    cookies_path=body.cookies_path,
+                    uploaded=None,
+                )
+        finally:
+            _PARSE_INPUT_SLOTS.release()
+        return await _parse_core(
+            url_text,
+            opts,
+            uploaded_path=uploaded_path,
         )
-        return await _parse_core(body.url, opts)
     except ValueError as exc:
         _unlink_quiet(uploaded_path)
         return _empty_fail(str(exc))
