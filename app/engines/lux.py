@@ -11,7 +11,6 @@ import sys
 from pathlib import Path
 
 from ..config import ROOT
-from ..network import policy_client
 from ..urls import is_douyin, is_kuaishou
 from ..util import platform_of
 
