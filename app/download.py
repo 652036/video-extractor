@@ -7,6 +7,8 @@ from pathlib import Path
 import threading
 import time
 
+import httpx
+
 from .config import (
     DOWNLOAD_DIR,
     DOWNLOAD_TIMEOUT,
@@ -15,7 +17,7 @@ from .config import (
     MOBILE_UA,
     UA,
 )
-from .cookies import httpx_cookie_dict
+from .cookies import httpx_cookie_jar
 from .engines.ytdlp import YtDlpEngine
 from .jobs import Job, STORE
 from .network import ensure_allowed_url, policy_client
@@ -130,13 +132,21 @@ def _http_download(
     tmp = dest.with_suffix(dest.suffix + ".part")
     try:
         headers = _dl_headers(url, page_url, extra_headers=extra_headers)
-        cookies = httpx_cookie_dict()
+        cookies = httpx.Cookies(httpx_cookie_jar())
+
+        def apply_cookie_scope(request: httpx.Request) -> None:
+            # HTTPX copies jars without their policy when building requests/redirects.
+            # Reapply the original jar so host-only cookies remain host-only too.
+            request.headers.pop("Cookie", None)
+            cookies.set_cookie_header(request)
+
         deadline = time.monotonic() + DOWNLOAD_TIMEOUT
         with policy_client(
             follow_redirects=True,
             timeout=DOWNLOAD_TIMEOUT,
             headers=headers,
-            cookies=cookies,
+            cookies=cookies.jar,
+            event_hooks={"request": [apply_cookie_scope]},
         ) as client:
             with client.stream("GET", url) as resp:
                 resp.raise_for_status()
