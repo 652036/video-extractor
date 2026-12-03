@@ -122,6 +122,8 @@ winget install --id Gyan.FFmpeg -e
 
 遇到需要登录的页面，可以通过 Netscape 格式的 `cookies.txt` 或 `--cookies-from-browser` 传入本机浏览器的登录态（仅用于当前任务）。
 
+直接 HTTP 下载会保留 Cookie 文件中的域名、子域、路径和 Secure（仅 HTTPS）限制，并在每次重定向时重新匹配。此下载路径忽略 `extra_headers` 中无作用域信息的 `Cookie` 头；需要传入登录态时请提供 Netscape Cookie 文件。
+
 **命令行启动**
 
 ```bash

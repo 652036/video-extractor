@@ -150,6 +150,7 @@ class ProcessWork:
             daemon=False,
         )
         ready = False
+        pipe_closed = False
         result_received = False
         result = None
         try:
@@ -162,8 +163,15 @@ class ProcessWork:
             send.close()
             deadline = time.monotonic() + timeout
             while True:
-                while receive.poll():
-                    kind, payload = receive.recv()
+                # Observe exit before draining so a just-sent result is not skipped.
+                exitcode = process.exitcode
+                while not pipe_closed and receive.poll():
+                    try:
+                        kind, payload = receive.recv()
+                    except EOFError:
+                        # EOF is readable too; retain any result already received.
+                        pipe_closed = True
+                        break
                     if kind == "ready":
                         ready = True
                     elif kind == "result":
@@ -171,11 +179,11 @@ class ProcessWork:
                         result = payload
                     elif kind == "error":
                         raise RuntimeError(str(payload))
-                if process.exitcode is not None:
+                if exitcode is not None:
                     process.join()
                     if result_received:
                         return result
-                    raise RuntimeError(f"helper exited without a result ({process.exitcode})")
+                    raise RuntimeError(f"helper exited without a result ({exitcode})")
                 if time.monotonic() >= deadline:
                     raise asyncio.TimeoutError
                 await asyncio.sleep(0.02)
