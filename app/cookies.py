@@ -9,6 +9,7 @@ import tempfile
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from pathlib import Path
 
 from .config import BROWSER_CHOICES, COOKIE_UPLOAD_DIR, COOKIES_FILE, COOKIES_FROM_BROWSER
@@ -151,6 +152,53 @@ def httpx_cookie_dict(opts: CookieOpts | None = None) -> dict[str, str]:
         if name:
             out[name] = value
     return out
+
+
+def httpx_cookie_jar(opts: CookieOpts | None = None) -> CookieJar:
+    """Load file cookies with their scope intact; browser extraction stays yt-dlp-only."""
+    jar = CookieJar(policy=DefaultCookiePolicy(
+        strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain,
+    ))
+    opts = opts or current()
+    if not opts.cookiefile:
+        return jar
+    try:
+        with Path(opts.cookiefile).open("rb") as cookie_file:
+            data = cookie_file.read(MAX_COOKIE_FILE_BYTES + 1)
+    except OSError:
+        return jar
+    _validate_cookie_data(data)
+    for raw in data.decode("utf-8", errors="replace").lstrip("\ufeff").splitlines():
+        http_only = raw.startswith("#HttpOnly_")
+        line = raw[len("#HttpOnly_") :] if http_only else raw
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) != 7:
+            continue
+        domain, include_subdomains, path, secure, expires, name, value = parts
+        include_subdomains, secure = include_subdomains.upper(), secure.upper()
+        domain = domain.strip().lower().lstrip(".")
+        if (not domain or not name or not path.startswith("/")
+                or include_subdomains not in {"TRUE", "FALSE"}
+                or secure not in {"TRUE", "FALSE"}):
+            continue
+        try:
+            # Netscape exports commonly use zero (or an empty field) for sessions.
+            expiry = None if expires in {"", "0"} else int(expires)
+        except ValueError:
+            continue
+        domain_cookie = include_subdomains == "TRUE"
+        jar.set_cookie(Cookie(
+            version=0, name=name, value=value, port=None, port_specified=False,
+            domain=("." if domain_cookie else "") + domain,
+            domain_specified=domain_cookie, domain_initial_dot=domain_cookie,
+            path=path, path_specified=True, secure=secure == "TRUE",
+            expires=expiry, discard=expiry is None, comment=None, comment_url=None,
+            rest={"HttpOnly": None} if http_only else {},
+        ))
+    jar.clear_expired_cookies()
+    return jar
 
 
 def _domain_matches(cookie_domain: str, suffixes: tuple[str, ...]) -> bool:
