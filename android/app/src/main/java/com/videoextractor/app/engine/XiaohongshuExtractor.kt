@@ -15,13 +15,15 @@ object XiaohongshuExtractor {
         RegexOption.DOT_MATCHES_ALL,
     )
     private val UNDEFINED_RE = Regex("""(?<=[:,\[])\s*undefined\b""")
-    private val ORIGIN_VIDEO_KEY_RE = Regex(""""originVideoKey"\s*:\s*"([^"]+)"""")
-    private val MASTER_URL_RE = Regex(""""masterUrl"\s*:\s*"(https?:[^"]+)"""")
     private val OG_VIDEO_RE = Regex("""<meta[^>]+property=["']og:video["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val OG_TITLE_RE = Regex("""<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val OG_IMAGE_RE = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val OG_URL_RE = Regex("""<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 
     fun parseHtml(html: String, pageUrl: String): ExtractResult? {
+        val targetId = UrlUtils.xhsNoteIdOf(pageUrl) ?: return null
+        val metadataId = OG_URL_RE.find(html)?.groupValues?.getOrNull(1)?.let(UrlUtils::xhsNoteIdOf)
+        if (metadataId != null && metadataId != targetId) return null
         var title = OG_TITLE_RE.find(html)?.groupValues?.getOrNull(1)?.trim()?.ifBlank { null } ?: "小红书视频"
         var cover = DouyinExtractor.normalizeUrl(OG_IMAGE_RE.find(html)?.groupValues?.getOrNull(1))
         var direct: String? = null
@@ -32,29 +34,20 @@ object XiaohongshuExtractor {
             try {
                 val sanitized = UNDEFINED_RE.replace(stateMatch.groupValues[1], "null")
                 val root = JSONObject(sanitized)
-                val extracted = walkXhsState(root)
+                val note = selectNote(root, targetId) ?: return null
+                val extracted = walkXhsState(note, targetId)
                 if (extracted.title != null) title = extracted.title
                 if (extracted.cover != null) cover = extracted.cover
                 if (extracted.videoUrl != null) direct = extracted.videoUrl
                 isImageOnlyNote = extracted.hasImageList && extracted.videoUrl == null
             } catch (_: Exception) {
-                // fallback to regex extraction below
+                // Only page-level Open Graph metadata may be used below.
             }
         }
+        if (isImageOnlyNote) return ExtractResult.NoVideo("该小红书笔记为图文内容（无视频）")
 
         if (direct == null) {
-            val key = ORIGIN_VIDEO_KEY_RE.find(html)?.groupValues?.getOrNull(1)
-                ?.replace("\\u002F", "/")
-                ?.replace("\\/", "/")
-                ?.trimStart('/')
-            if (!key.isNullOrBlank()) {
-                direct = "https://sns-video-bd.xhscdn.com/$key"
-            }
-        }
-
-        if (direct == null) {
-            direct = DouyinExtractor.normalizeUrl(MASTER_URL_RE.find(html)?.groupValues?.getOrNull(1))
-                ?: DouyinExtractor.normalizeUrl(OG_VIDEO_RE.find(html)?.groupValues?.getOrNull(1))
+            direct = if (metadataId == targetId) DouyinExtractor.normalizeUrl(OG_VIDEO_RE.find(html)?.groupValues?.getOrNull(1)) else null
         }
 
         if (direct == null) {
@@ -78,7 +71,18 @@ object XiaohongshuExtractor {
 
     private data class XhsFound(val title: String?, val cover: String?, val videoUrl: String?, val hasImageList: Boolean)
 
-    private fun walkXhsState(root: JSONObject): XhsFound {
+    private val NOTE_ID_KEYS = listOf("noteId", "note_id", "id")
+
+    private fun selectNote(root: JSONObject, targetId: String): JSONObject? {
+        TargetItemSelector.find(root, targetId, NOTE_ID_KEYS) { it.has("video") || it.has("imageList") }?.let { return it }
+        val noteRoot = root.optJSONObject("note") ?: return null
+        val detail = noteRoot.optJSONObject("noteDetailMap")?.optJSONObject(targetId)
+        val explicit = detail?.optJSONObject("note") ?: detail
+            ?: noteRoot.takeIf { it.has("video") || it.has("imageList") }
+        return explicit?.takeIf { TargetItemSelector.matchesOrMissing(it, targetId, NOTE_ID_KEYS) }
+    }
+
+    private fun walkXhsState(root: JSONObject, targetId: String): XhsFound {
         var title: String? = null
         var cover: String? = null
         var videoUrl: String? = null
@@ -88,6 +92,8 @@ object XiaohongshuExtractor {
             if (node == null || depth > 12) return
             when (node) {
                 is JSONObject -> {
+                    if ((node.has("noteId") || node.has("note_id")) &&
+                        !TargetItemSelector.matchesOrMissing(node, targetId, NOTE_ID_KEYS)) return
                     if (title == null) {
                         val t = node.optString("title").ifBlank { node.optString("desc") }.trim()
                         if (t.length >= 2) title = t
@@ -115,7 +121,9 @@ object XiaohongshuExtractor {
                     }
                     val keys = node.keys()
                     while (keys.hasNext()) {
-                        walk(node.opt(keys.next()), depth + 1)
+                        val key = keys.next()
+                        if (key in setOf("recommendations", "recommend", "related", "feeds")) continue
+                        walk(node.opt(key), depth + 1)
                     }
                 }
                 is JSONArray -> {
@@ -143,7 +151,11 @@ object XiaohongshuExtractor {
         return try {
             client.newCall(reqBuilder.build()).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                parseHtml(resp.body?.string().orEmpty(), resp.request.url.toString())
+                val finalUrl = resp.request.url.toString()
+                val requestedId = UrlUtils.xhsNoteIdOf(url)
+                val finalId = UrlUtils.xhsNoteIdOf(finalUrl)
+                if (requestedId != null && finalId != null && requestedId != finalId) return null
+                parseHtml(resp.body?.string().orEmpty(), if (requestedId != null) url else finalUrl)
             }
         } catch (_: Exception) {
             null

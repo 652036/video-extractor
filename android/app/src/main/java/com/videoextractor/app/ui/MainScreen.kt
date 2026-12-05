@@ -407,8 +407,8 @@ fun MainScreen(viewModel: ExtractorViewModel) {
                         title = "解析未成功",
                         message = res.message,
                         accentColor = ErrorCoral,
-                        actionLabel = if (!res.pageUrl.isNullOrBlank()) "在内置浏览器打开嗅探" else null,
-                        onAction = res.pageUrl?.let { target -> { viewModel.openInteractiveBrowser(target) } },
+                        actionLabel = if (res.allowBrowserFallback && !res.pageUrl.isNullOrBlank()) "在内置浏览器打开嗅探" else null,
+                        onAction = res.pageUrl?.takeIf { res.allowBrowserFallback }?.let { target -> { viewModel.openInteractiveBrowser(target) } },
                     )
                 }
 
@@ -543,6 +543,10 @@ private fun ResultSuccessCard(
 
             Spacer(modifier = Modifier.height(14.dp))
 
+            video.downloadUnavailableReason?.let { reason ->
+                Text(text = reason, color = TextMuted, fontSize = 12.sp)
+                Spacer(modifier = Modifier.height(8.dp))
+            }
             val isDownloading = downloadState is DownloadState.Downloading
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -562,13 +566,14 @@ private fun ResultSuccessCard(
                 } else {
                     Button(
                         onClick = onDownload,
+                        enabled = video.canDownload,
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen),
                     ) {
                         Icon(Icons.Default.Download, contentDescription = null, tint = BgDark, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("多线程保存到相册", color = BgDark, fontWeight = FontWeight.Bold)
+                        Text(if (video.canDownload) "多线程保存到相册" else "当前资源仅供预览", color = BgDark, fontWeight = FontWeight.Bold)
                     }
                 }
 
@@ -668,14 +673,16 @@ private fun VideoPreviewPlayer(
     val lifecycleOwner = LocalLifecycleOwner.current
     var playbackError by remember(video.directUrl) { mutableStateOf<String?>(null) }
 
-    val player = remember(video.directUrl) {
-        val headers = video.headers.toMutableMap()
-        val existingCookie = headers["Cookie"]?.trim().orEmpty()
-        val webCookie = HttpClients.webViewCookiesFor(video.directUrl)?.trim().orEmpty()
-        if (webCookie.isNotEmpty()) {
-            headers["Cookie"] = if (existingCookie.isNotEmpty()) "$existingCookie; $webCookie" else webCookie
-        }
-        val dataSourceFactory = OkHttpDataSource.Factory(HttpClients.download)
+    val player = remember(video) {
+        val headers = video.headers.filterKeys { !it.equals("Cookie", ignoreCase = true) }
+        // HLS audio/segment requests can use different paths/hosts without an HTTP redirect.
+        // Re-evaluate CookieManager for every resource, not just the top-level manifest.
+        val playbackClient = HttpClients.download.newBuilder().addInterceptor { chain ->
+            val request = chain.request().newBuilder().removeHeader("Cookie")
+            HttpClients.webViewCookiesFor(chain.request().url.toString())?.let { request.header("Cookie", it) }
+            chain.proceed(request.build())
+        }.build()
+        val dataSourceFactory = OkHttpDataSource.Factory(playbackClient)
             .setDefaultRequestProperties(headers)
         ExoPlayer.Builder(context)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
@@ -683,10 +690,14 @@ private fun VideoPreviewPlayer(
             .apply {
                 addListener(object : Player.Listener {
                     override fun onPlayerError(error: PlaybackException) {
-                        playbackError = "预览加载失败 (${error.errorCodeName})，仍可直接点击下方下载"
+                        playbackError = "预览加载失败 (${error.errorCodeName})。" +
+                            (video.downloadUnavailableReason ?: "可以尝试重新解析或下载，结果以实际下载为准。")
                     }
                 })
-                setMediaItem(MediaItem.fromUri(video.directUrl))
+                val mediaItem = MediaItem.Builder().setUri(video.directUrl).apply {
+                    if (video.isHls) setMimeType("application/x-mpegURL")
+                }.build()
+                setMediaItem(mediaItem)
                 prepare()
                 playWhenReady = true
             }

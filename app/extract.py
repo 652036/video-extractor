@@ -11,13 +11,18 @@ from .cookies import current
 from .engines import load_engines
 from .network import blocked_result_url
 from .resources import BROWSER_ADMISSION, EXTRACT_PROCESS_WORK, ResourceBusy
-from .urls import expand_share_url, is_cn_short_video, is_douyin, is_xianyu, ytdlp_url
+from .urls import (
+    aweme_id_of, canonical_media_url, expand_share_url, is_cn_short_video,
+    is_douyin, is_kuaishou, is_share_url, is_xianyu, photo_id_of,
+    xianyu_item_id_of, ytdlp_url,
+)
 from .util import extract_url, hostname_of, is_blocked, is_public_platform_url, platform_of
 
 log = logging.getLogger("video_extractor")
 
 _ENGINES = None
 _OPAQUE_EGRESS_ENGINES = {"yt-dlp", "videofetch", "you-get", "lux", "webparser"}
+_RESOLVING_ENGINES = {"share-page", "douyin-browser", "xianyu"}
 
 SHARE_STAGE = 10
 BROWSER_STAGE = 15
@@ -77,7 +82,9 @@ def _has_engine(group: list, name: str) -> bool:
 
 
 def _extract_in_worker(engine, url: str) -> dict:
-    return engine.extract(url)
+    from .media_validation import validate_result
+
+    return validate_result(engine.extract(url))
 
 
 async def _expand_share(url: str) -> str:
@@ -105,7 +112,10 @@ async def _run_engine(engine, url: str, timeout: float) -> dict:
             browser_lease.release()
 
 
-async def _race(engines: list, url: str, deadline: float, per_timeout: float) -> tuple[dict | None, list[str], bool]:
+async def _race(
+    engines: list, url: str, deadline: float, per_timeout: float,
+    resolved_urls: list[str] | None = None,
+) -> tuple[dict | None, list[str], bool]:
     errors: list[str] = []
     needs_cookie = False
     if not engines:
@@ -143,6 +153,17 @@ async def _race(engines: list, url: str, deadline: float, per_timeout: float) ->
                 except Exception as exc:
                     errors.append(f"{name}: {str(exc)[:160]}")
                     continue
+                if result and result.get("blocked"):
+                    winner = result
+                    for p in pending:
+                        p.cancel()
+                    pending.clear()
+                    break
+                if result and resolved_urls is not None and name in _RESOLVING_ENGINES:
+                    discovered = result.get("resolved_url")
+                    if (isinstance(discovered, str) and len(discovered) <= 8192
+                            and discovered not in resolved_urls):
+                        resolved_urls.append(discovered)
                 if result and result.get("ok"):
                     violation = blocked_result_url(result)
                     if violation:
@@ -163,7 +184,7 @@ async def _race(engines: list, url: str, deadline: float, per_timeout: float) ->
                     break
                 if result and result.get("needs_cookie"):
                     needs_cookie = True
-                    errors.append(f"{name}: needs cookie")
+                    errors.append(f"{name}: {result.get('error') or '解析器提示需要登录'}")
                 else:
                     errors.append(f"{name}: {(result or {}).get('error', '失败')}")
             if winner:
@@ -174,6 +195,21 @@ async def _race(engines: list, url: str, deadline: float, per_timeout: float) ->
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
     return winner, errors, needs_cookie
+
+
+def _usable_resolution(original: str, resolved: str, candidate: str) -> bool:
+    """A built-in resolver may reveal the same requested site's content URL."""
+    if not is_public_platform_url(candidate) or not is_public_platform_url(ytdlp_url(original, candidate)):
+        return False
+    for predicate, identify in (
+        (is_douyin, aweme_id_of), (is_kuaishou, photo_id_of), (is_xianyu, xianyu_item_id_of),
+    ):
+        if predicate(original) or predicate(resolved):
+            if not predicate(candidate):
+                return False
+            wanted_id = identify(resolved) or identify(original)
+            return not wanted_id or wanted_id == identify(candidate)
+    return False
 
 
 async def extract_media(url: str) -> dict:
@@ -218,42 +254,44 @@ async def extract_media(url: str) -> dict:
     named_fallback = {"webparser", "lux"}
     named_share = {"share-page"}
     named_browser = {"douyin-browser", "xianyu"}
-    share = [e for e in engines if (e.name in named_share or _stage_of(e) <= SHARE_STAGE) and matches_any(e)]
-    browser = [
-        e
-        for e in engines
-        if (e.name in named_browser or _stage_of(e) == BROWSER_STAGE) and matches_any(e)
-    ]
-    fallback = [e for e in engines if e.name in named_fallback and matches_any(e)]
-    assigned = set(share) | set(browser) | set(fallback)
-    core = [e for e in engines if e not in assigned and matches_any(e)]
+    def classify_engines() -> tuple[list, list, list, list]:
+        share = [e for e in engines if (e.name in named_share or _stage_of(e) <= SHARE_STAGE) and matches_any(e)]
+        browser = [e for e in engines if (e.name in named_browser or _stage_of(e) == BROWSER_STAGE) and matches_any(e)]
+        fallback = [e for e in engines if e.name in named_fallback and matches_any(e)]
+        assigned = set(share) | set(browser) | set(fallback)
+        core = [e for e in engines if e not in assigned and matches_any(e)]
+        return share, browser, fallback, core
 
-    # Douyin/Kuaishou: race share-page + public parsers + Chrome guest fetch
-    # in the FIRST stage so yt-dlp's needs_cookie cannot eat the budget.
-    first = list(share)
-    if cn:
-        for e in fallback:
-            if e not in first:
-                first.append(e)
-        for e in browser:
-            if e not in first:
-                first.insert(0, e)
+    attempted: set[str] = set()
+    discovered_urls: list[str] = []
 
-    stages: list[tuple[list, str, float, str]] = []
-    first_budget = max(SHARE_TIMEOUT, WEBPARSER_MIN_S + 1.0)
-    if browser and first and _has_engine(first, "douyin-browser"):
-        first_budget = max(first_budget, BROWSER_MIN_S)
-    if cn and first:
-        stages.append((first, resolved, first_budget, "first"))
-    # Dedicated browser/site-specific stage if it was not already in first.
-    if browser and not (cn and first and _has_engine(first, "douyin-browser")):
-        stages.append((browser, resolved, BROWSER_MIN_S, "browser"))
-    xianyu_only = (is_xianyu(url) or is_xianyu(resolved)) and _has_engine(browser, "xianyu")
-    if core and not xianyu_only:
-        stages.append((core, race_url, ENGINE_TIMEOUT, "core"))
-    # Only schedule a separate post-core fallback stage if fallback did not already run in first.
-    if cn and fallback and not any(e in first for e in fallback):
-        stages.append((fallback, resolved, WEBPARSER_MIN_S + 1.0, "fallback"))
+    def make_stages(share: list, browser: list, fallback: list, core: list) -> list[tuple[list, str, float, str]]:
+        stages: list[tuple[list, str, float, str]] = []
+
+        def add(group: list, target: str, per: float, label: str) -> None:
+            remaining = [e for e in group if e.name not in attempted]
+            if remaining:
+                stages.append((remaining, target, per, label))
+
+        # Douyin/Kuaishou: race share-page + public parsers + Chrome guest fetch
+        # first, so yt-dlp's login hint cannot consume their budget.
+        first = list(share)
+        if cn:
+            first.extend(e for e in fallback if e not in first)
+            first = [e for e in browser if e not in first] + first
+        first_budget = max(SHARE_TIMEOUT, WEBPARSER_MIN_S + 1.0)
+        if _has_engine(first, "douyin-browser"):
+            first_budget = max(first_budget, BROWSER_MIN_S)
+        if first:
+            add(first, resolved, first_budget, "first")
+        if browser and not (cn and _has_engine(first, "douyin-browser")):
+            add(browser, resolved, BROWSER_MIN_S, "browser")
+        xianyu_only = (is_xianyu(url) or is_xianyu(resolved)) and _has_engine(browser, "xianyu")
+        if not xianyu_only:
+            add(core, race_url, ENGINE_TIMEOUT, "core")
+            # A supported non-CN URL also deserves the remaining fallback budget.
+            add(fallback, race_url, WEBPARSER_MIN_S + 1.0, "fallback")
+        return stages
 
     webparser_budget = 0.0
     browser_budget = 0.0
@@ -280,39 +318,34 @@ async def extract_media(url: str) -> dict:
             webparser_budget = max(webparser_budget, min(per, max(remain, 0.0)))
         if has_br:
             browser_budget = max(browser_budget, min(per, max(remain, 0.0)))
-        winner, stage_errors, stage_cookie = await _race(group, target, deadline, per)
+        winner, stage_errors, stage_cookie = await _race(group, target, deadline, per, discovered_urls)
         errors.extend(stage_errors)
         needs_cookie = needs_cookie or stage_cookie
         return winner
 
-    for group, target, per, label in stages:
+    while True:
+        # Re-evaluate after each failed stage: a share-page/browser engine can
+        # resolve a short URL that the initial expansion could not resolve.
+        share, browser, fallback, core = classify_engines()
+        stages = make_stages(share, browser, fallback, core)
+        if not stages:
+            break
+        group, target, per, label = stages[0]
+        attempted.update(e.name for e in group)
         winner = await run_group(group, target, per)
         if winner:
             log.info("parse host=%s engine=%s stage=%s ok", host, winner.get("extractor"), label)
             return winner
-
-    # Douyin: never return needs_cookie until douyin-browser has finished or timed out.
-    if douyin and browser and browser_budget < BROWSER_MIN_S:
-        br = next((e for e in browser if getattr(e, "name", "") == "douyin-browser"), None)
-        if br:
-            deadline = time.monotonic() + BROWSER_MIN_S + 1.0
-            log.info("parse host=%s last-chance douyin-browser 25s", host)
-            winner = await run_group([br], resolved, BROWSER_MIN_S + 1.0)
-            if winner:
-                log.info("parse host=%s engine=%s stage=last-chance-browser ok", host, winner.get("extractor"))
-                return winner
-
-    # Do not return needs_cookie for CN platforms unless webparser was given a full 15s.
-    if cn and webparser_budget < WEBPARSER_MIN_S:
-        wp = next((e for e in fallback if getattr(e, "name", "") == "webparser"), None)
-        if wp:
-            deadline = time.monotonic() + WEBPARSER_MIN_S + 1.0
-            log.info("parse host=%s last-chance webparser 15s", host)
-            winner = await run_group([wp], resolved, WEBPARSER_MIN_S + 1.0)
-            webparser_budget = max(webparser_budget, WEBPARSER_MIN_S)
-            if winner:
-                log.info("parse host=%s engine=%s stage=last-chance ok", host, winner.get("extractor"))
-                return winner
+        for discovered in discovered_urls:
+            blocked = is_blocked(discovered)
+            if blocked:
+                return {"ok": False, "blocked": True, "error": f"不支持会员/DRM 平台：{blocked}"}
+            candidate = canonical_media_url(discovered)
+            if _usable_resolution(url, resolved, candidate):
+                resolved = candidate
+                race_url = ytdlp_url(url, candidate)
+                break
+        discovered_urls.clear()
 
     has_wp_engine = _has_engine(fallback, "webparser")
     wp_ready = (not cn) or (not has_wp_engine) or (webparser_budget >= WEBPARSER_MIN_S)
@@ -332,7 +365,7 @@ async def extract_media(url: str) -> dict:
             "或 VIDEO_EXTRACTOR_COOKIES / VIDEO_EXTRACTOR_COOKIES_FROM_BROWSER。"
             "不要把 Cookie 发给任何人。"
             if cn
-            else "目标平台限制了游客访问。可展开「本机 Cookies」上传 Netscape cookies.txt "
+            else "解析器提示可能需要登录；也可能是平台验证或解析器兼容性问题。可展开「本机 Cookies」上传 Netscape cookies.txt "
             "或使用 VIDEO_EXTRACTOR_COOKIES / VIDEO_EXTRACTOR_COOKIES_FROM_BROWSER。"
             "不要把 Cookie 发给任何人。"
         )
@@ -348,5 +381,8 @@ async def extract_media(url: str) -> dict:
         return {"ok": False, "error": "服务繁忙，请稍后重试", "busy": True}
 
     log.info("parse host=%s fail webparser_budget=%.1fs", host, webparser_budget)
-    detail = "；".join(errors[:8]) if errors else "所有引擎均未能解析"
+    detail = "；".join(errors[:8]) if errors else (
+        "分享短链未能展开，请重试或粘贴平台内的视频详情页链接"
+        if is_share_url(resolved) else "所有引擎均未能解析"
+    )
     return {"ok": False, "error": detail[:400], "platform": platform_of(resolved)}

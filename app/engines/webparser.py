@@ -7,7 +7,9 @@ import logging
 import random
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -119,7 +121,7 @@ def _pick_generic(data: Any) -> tuple[str | None, str | None, str | None]:
     if not cover_blob and isinstance(cd, dict):
         cover_blob = cd.get("cover") or cd.get("origin_cover")
     cover = _first_http(cover_blob)
-    video = data.get("video") or data.get("video_data") or data.get("data")
+    video = data.get("video") or data.get("video_data")
     direct = None
     if isinstance(video, dict):
         direct = (
@@ -138,18 +140,16 @@ def _pick_generic(data: Any) -> tuple[str | None, str | None, str | None]:
         or data.get("nwm_video_url")
         or data.get("play_video")
         or data.get("video_url")
-        or data.get("url")
         or data.get("play")
     )
     if not direct:
-        play = _walk_http(
-            data,
-            pred=lambda o: isinstance(o, dict)
-            and (o.get("url_list") or o.get("urlList"))
-            and (o.get("uri") or o.get("url_key") or o.get("data_size")),
-        )
-        if play and ("play" in play or "aweme" in play or "tos" in play or ".mp4" in play):
-            direct = play
+        # Some services use a plain `url` for media, others for their login/error page.
+        # Only recognize media-shaped URLs here; the worker still verifies actual bytes.
+        candidate = _first_http(data.get("url"))
+        if candidate:
+            path = urlsplit(candidate).path.lower()
+            if path.endswith((".mp4", ".m3u8", ".webm", ".mov", ".flv")) or "/aweme/v1/play" in path or "/video/tos/" in path:
+                direct = candidate
     if isinstance(direct, str) and not direct.startswith("http"):
         direct = None
     return direct, title, (cover if isinstance(cover, str) else None)
@@ -192,6 +192,8 @@ def _try_17change(url: str) -> dict:
             resp = client.post(PARSE_17, json=body, headers=_sign_17(body))
     except Exception as exc:
         return _fail("17change", str(exc)[:160])
+    if not 200 <= resp.status_code < 300:
+        return _fail("17change", f"HTTP {resp.status_code}")
     payload = _json_or_none(resp)
     log.info("webparser 17change status=%s body=%s", resp.status_code, (resp.text or "")[:240])
     if not isinstance(payload, dict):
@@ -220,6 +222,8 @@ def _try_evil0ctal(url: str) -> dict:
             resp = client.get(EVIL_HYBRID, params=params, headers=headers)
     except Exception as exc:
         return _fail("douyin.wtf", str(exc)[:160])
+    if not 200 <= resp.status_code < 300:
+        return _fail("douyin.wtf", f"HTTP {resp.status_code}")
     payload = _json_or_none(resp)
     snippet = (resp.text or "")[:240]
     log.info("webparser douyin.wtf status=%s body=%s", resp.status_code, snippet)
@@ -250,12 +254,15 @@ def _try_yujn(url: str) -> dict:
             resp = client.get(YUJN_DY, params={"msg": url}, headers=headers)
     except Exception as exc:
         return _fail("yujn", str(exc)[:160])
+    if not 200 <= resp.status_code < 300:
+        return _fail("yujn", f"HTTP {resp.status_code}")
     payload = _json_or_none(resp)
     log.info("webparser yujn status=%s body=%s", resp.status_code, (resp.text or "")[:240])
     if not isinstance(payload, dict):
         return _fail("yujn", f"非 JSON ({resp.status_code})")
+    if payload.get("code") not in (200, "200", 0, "0", 1, "1", "ok", "OK", None) or payload.get("success") is False:
+        return _fail("yujn", str(payload.get("msg") or payload.get("message") or "服务返回失败状态"))
     direct, title, cover = _pick_generic(payload)
-    direct = direct or _first_http(payload.get("play_video") or payload.get("video"))
     if not direct:
         msg = payload.get("msg") or payload.get("message") or "响应无视频地址"
         return _fail("yujn", str(msg))
@@ -272,6 +279,8 @@ def _try_tenapi(url: str) -> dict:
             resp = client.post(TENAPI_V2, data={"url": url}, headers=headers)
     except Exception as exc:
         return _fail("tenapi", str(exc)[:160])
+    if not 200 <= resp.status_code < 300:
+        return _fail("tenapi", f"HTTP {resp.status_code}")
     payload = _json_or_none(resp)
     log.info("webparser tenapi status=%s body=%s", resp.status_code, (resp.text or "")[:180])
     if not isinstance(payload, dict):
@@ -309,6 +318,8 @@ class WebParserEngine:
         return is_douyin(url) or is_kuaishou(url)
 
     def extract(self, url: str) -> dict:
+        from ..media_validation import validate_result
+
         backends: list[tuple[str, Any]] = [("17change", _try_17change)]
         if is_douyin(url):
             backends.append(("douyin.wtf", _try_evil0ctal))
@@ -318,7 +329,10 @@ class WebParserEngine:
         errors: list[str] = []
         pool = ThreadPoolExecutor(max_workers=len(backends))
         try:
-            futs = {pool.submit(fn, url): name for name, fn in backends}
+            def checked_backend(fn):
+                return validate_result(fn(url))
+
+            futs = {pool.submit(copy_context().run, checked_backend, fn): name for name, fn in backends}
             try:
                 for fut in as_completed(futs, timeout=RACE_TIMEOUT):
                     name = futs[fut]

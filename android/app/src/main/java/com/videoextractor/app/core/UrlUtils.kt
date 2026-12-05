@@ -13,19 +13,22 @@ import java.net.URI
  */
 object UrlUtils {
     private val URL_RE = Regex("""https?://[^\s<>"'\u0080-\uFFFF]+""", RegexOption.IGNORE_CASE)
-    private const val TRAILING_PUNCT = ".,;:!?)]}'\">」』】）》，。！？；："
+    private const val TRAILING_PUNCT = ".,;:!?'\">」』】）》，。！？；："
 
-    private val DOUYIN_ID_RE = Regex("/(?:video|note|slides|share/video|share/note|share/slides)/(\\d{10,25})")
-    private val KUAISHOU_ID_RE = Regex("/(?:short-video|photo|fw/photo)/([A-Za-z0-9_-]{6,32})")
+    private val DOUYIN_ID_RE = Regex("/(?:video|note|slides|share/video|share/note|share/slides)/(\\d{10,25})(?=/|$)")
+    private val KUAISHOU_ID_RE = Regex("/(?:short-video|photo|fw/photo|f)/([A-Za-z0-9_-]{6,32})(?=/|$)")
     private val XIANYU_ID_RE = Regex("(?:[?&]id=|/item/)(\\d{6,20})")
     private val XHS_ID_RE = Regex("/(?:explore|discovery/item|item|user/profile/[A-Za-z0-9]+)/([A-Za-z0-9]{16,32})")
     private val BV_ID_RE = Regex("\\b(BV[0-9A-Za-z]{10})\\b")
     private val AV_ID_RE = Regex("\\bav(\\d{3,15})\\b", RegexOption.IGNORE_CASE)
-    private val YT_ID_RE = Regex("(?:youtu\\.be/|youtube\\.com/(?:shorts/|embed/|live/|v/))([A-Za-z0-9_-]{11})")
-    private val TWEET_ID_RE = Regex("/status(?:es)?/(\\d{5,25})")
-    private val IG_CODE_RE = Regex("/(?:p|reel|reels|tv)/([A-Za-z0-9_-]{5,24})")
-    private val VIMEO_ID_RE = Regex("vimeo\\.com/(?:video/|channels/[^/]+/|groups/[^/]+/videos/|manage/videos/)?(\\d{5,15})")
-    private val VIMEO_HASH_RE = Regex("vimeo\\.com/\\d{5,15}/([A-Za-z0-9]{6,20})")
+    private val YT_ID_RE = Regex("^/(?:shorts/|embed/|live/|v/)([A-Za-z0-9_-]{11})(?=/|$)")
+    private val TWEET_ID_RE = Regex("/status(?:es)?/(\\d{5,25})(?=/|$)")
+    private val TWEET_MEDIA_RE = Regex("/status(?:es)?/\\d{5,25}/video/(\\d+)(?=/|$)")
+    private val IG_CODE_RE = Regex("^/(?:p|reel|reels|tv)/([A-Za-z0-9_-]{5,24})(?=/|$)")
+    private val TIKTOK_ID_RE = Regex("^/(?:@[^/]+/(?:video|photo)/|embed/(?:v2/)?|player/v1/)(\\d{10,25})(?=/|$)")
+    private val FACEBOOK_ID_RE = Regex("/(?:reel|videos)/(?:[^/]+/)?(\\d{1,25})(?=/|$)")
+    private val VIMEO_ID_RE = Regex("^/(?:video/|channels/[^/]+/|groups/[^/]+/videos/|manage/videos/|showcase/\\d+/video/)?(\\d{5,15})(?=/|$)")
+    private val VIMEO_HASH_RE = Regex("^/\\d{5,15}/([A-Za-z0-9]{6,20})(?=/|$)")
     private val TB_JS_URL_RE = Regex(
         """(?:var\s+url|location\.href|targetUrl)\s*=\s*['"](https?://[^'"]+)['"]|location\.replace\(\s*['"](https?://[^'"]+)['"]\s*\)""",
         RegexOption.IGNORE_CASE,
@@ -91,6 +94,8 @@ object UrlUtils {
         "b23.tv" to "B站",
         "kuaishou.com" to "快手",
         "chenzhongtech.com" to "快手",
+        "gifshow.com" to "快手",
+        "kwai.com" to "快手",
         "xiaohongshu.com" to "小红书",
         "xhslink.com" to "小红书",
         "goofish.com" to "闲鱼",
@@ -99,6 +104,7 @@ object UrlUtils {
         "weibo.com" to "微博",
         "weibo.cn" to "微博",
         "youtube.com" to "YouTube",
+        "youtube-nocookie.com" to "YouTube",
         "youtu.be" to "YouTube",
         "ixigua.com" to "西瓜视频",
         "acfun.cn" to "AcFun",
@@ -119,8 +125,10 @@ object UrlUtils {
         if (rawText.isNullOrBlank()) return null
         val match = URL_RE.find(rawText.trim()) ?: return null
         var candidate = match.value.trimEnd { it in TRAILING_PUNCT }
-        while (candidate.endsWith(")") && candidate.count { it == ')' } > candidate.count { it == '(' }) {
-            candidate = candidate.dropLast(1)
+        for ((close, open) in listOf(')' to '(', ']' to '[', '}' to '{')) {
+            while (candidate.endsWith(close) && candidate.count { it == close } > candidate.count { it == open }) {
+                candidate = candidate.dropLast(1)
+            }
         }
         return candidate.ifBlank { null }
     }
@@ -195,7 +203,8 @@ object UrlUtils {
 
     fun isKuaishou(url: String): Boolean {
         val host = hostnameOf(url)
-        return hostMatches(host, "kuaishou.com") || hostMatches(host, "chenzhongtech.com")
+        return hostMatches(host, "kuaishou.com") || hostMatches(host, "chenzhongtech.com") ||
+            hostMatches(host, "gifshow.com") || hostMatches(host, "kwai.com")
     }
 
     fun isXianyu(url: String): Boolean {
@@ -218,7 +227,7 @@ object UrlUtils {
 
     fun isYouTube(url: String): Boolean {
         val host = hostnameOf(url)
-        return hostMatches(host, "youtube.com") || hostMatches(host, "youtu.be")
+        return hostMatches(host, "youtube.com") || hostMatches(host, "youtube-nocookie.com") || hostMatches(host, "youtu.be")
     }
 
     fun isTikTok(url: String): Boolean {
@@ -256,14 +265,18 @@ object UrlUtils {
 
     fun awemeIdOf(url: String): String? {
         if (!isDouyin(url)) return null
-        DOUYIN_ID_RE.find(url)?.groupValues?.getOrNull(1)?.let { return it }
-        return queryParam(url, "modal_id")?.takeIf { it.all(Char::isDigit) && it.length in 10..25 }
+        DOUYIN_ID_RE.find(pathOf(url))?.groupValues?.getOrNull(1)?.let { return it }
+        return listOf("modal_id", "aweme_id", "item_id").firstNotNullOfOrNull { key ->
+            queryParam(url, key)?.takeIf { it.all(Char::isDigit) && it.length in 10..25 }
+        }
     }
 
     fun kuaishouIdOf(url: String): String? {
         if (!isKuaishou(url)) return null
-        KUAISHOU_ID_RE.find(url)?.groupValues?.getOrNull(1)?.let { return it }
-        return queryParam(url, "photoId")
+        KUAISHOU_ID_RE.find(pathOf(url))?.groupValues?.getOrNull(1)?.let { return it }
+        return listOf("photoId", "photo_id").firstNotNullOfOrNull { key ->
+            queryParam(url, key)?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{6,32}")) }
+        }
     }
 
     fun xianyuItemIdOf(url: String): String? {
@@ -275,7 +288,7 @@ object UrlUtils {
 
     fun xhsNoteIdOf(url: String): String? {
         if (!isXiaohongshu(url)) return null
-        return XHS_ID_RE.find(url)?.groupValues?.getOrNull(1)
+        return XHS_ID_RE.find(pathOf(url))?.groupValues?.getOrNull(1)
     }
 
     fun bilibiliBvidOf(url: String): String? {
@@ -290,29 +303,49 @@ object UrlUtils {
 
     fun youtubeVideoIdOf(url: String): String? {
         if (!isYouTube(url)) return null
-        queryParam(url, "v")?.takeIf { it.length == 11 }?.let { return it }
-        return YT_ID_RE.find(url)?.groupValues?.getOrNull(1)
+        queryParam(url, "v")?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }?.let { return it }
+        if (hostMatches(hostnameOf(url), "youtu.be")) {
+            return Regex("^/([A-Za-z0-9_-]{11})(?=/|$)").find(pathOf(url))?.groupValues?.getOrNull(1)
+        }
+        return YT_ID_RE.find(pathOf(url))?.groupValues?.getOrNull(1)
+    }
+
+    fun tiktokVideoIdOf(url: String): String? {
+        if (!isTikTok(url)) return null
+        return TIKTOK_ID_RE.find(pathOf(url))?.groupValues?.getOrNull(1)
     }
 
     fun tweetIdOf(url: String): String? {
         if (!isXTwitter(url)) return null
-        return TWEET_ID_RE.find(url)?.groupValues?.getOrNull(1)
+        return TWEET_ID_RE.find(pathOf(url))?.groupValues?.getOrNull(1)
+    }
+
+    /** X numbers attachments from one, including photos before the requested video. */
+    fun tweetMediaIndexOf(url: String): Int? {
+        if (!isXTwitter(url)) return null
+        return TWEET_MEDIA_RE.find(pathOf(url))?.groupValues?.getOrNull(1)?.toIntOrNull()
     }
 
     fun instagramShortcodeOf(url: String): String? {
         if (!isInstagram(url)) return null
-        return IG_CODE_RE.find(url)?.groupValues?.getOrNull(1)
+        return IG_CODE_RE.find(pathOf(url))?.groupValues?.getOrNull(1)
+    }
+
+    fun facebookVideoIdOf(url: String): String? {
+        if (!isFacebook(url)) return null
+        queryParam(url, "v")?.takeIf { it.matches(Regex("[0-9]{1,25}")) }?.let { return it }
+        return FACEBOOK_ID_RE.find(pathOf(url))?.groupValues?.getOrNull(1)
     }
 
     fun vimeoIdOf(url: String): String? {
         if (!isVimeo(url)) return null
-        return VIMEO_ID_RE.find(url)?.groupValues?.getOrNull(1)
+        return VIMEO_ID_RE.find(pathOf(url))?.groupValues?.getOrNull(1)
     }
 
     fun vimeoHashOf(url: String): String? {
         if (!isVimeo(url)) return null
         queryParam(url, "h")?.takeIf { it.isNotBlank() }?.let { return it }
-        return VIMEO_HASH_RE.find(url)?.groupValues?.getOrNull(1)
+        return VIMEO_HASH_RE.find(pathOf(url))?.groupValues?.getOrNull(1)
     }
 
     fun extractTbJsRedirect(html: String): String? {
@@ -325,16 +358,25 @@ object UrlUtils {
 
     fun normalizeCanonicalUrl(url: String): String {
         xianyuItemIdOf(url)?.let { return "https://h5.m.goofish.com/item?id=$it" }
-        awemeIdOf(url)?.let { return "https://www.douyin.com/video/$it" }
+        awemeIdOf(url)?.let {
+            val kind = when {
+                pathOf(url).contains("/slides/") -> "slides"
+                pathOf(url).contains("/note/") -> "note"
+                else -> "video"
+            }
+            return "https://www.douyin.com/$kind/$it"
+        }
         return url
     }
 
-    private fun isShortLinkUrl(url: String): Boolean {
+    fun isShareLinkUrl(url: String): Boolean {
         val host = hostnameOf(url)
         if (SHORT_LINK_HOSTS.any { hostMatches(host, it) }) return true
-        // TikTok /t/ short links & Reddit /r/sub/s/<token> share links
-        if (hostMatches(host, "tiktok.com") && url.contains("/t/")) return true
-        if (hostMatches(host, "reddit.com") && url.contains("/s/")) return true
+        val path = pathOf(url)
+        if (hostMatches(host, "tiktok.com") && path.startsWith("/t/")) return true
+        if (hostMatches(host, "reddit.com") && Regex("^/r/[^/]+/s/[^/]+").containsMatchIn(path)) return true
+        if (hostMatches(host, "facebook.com") && Regex("^/share/(?:v|r)/[^/]+").containsMatchIn(path)) return true
+        if (hostMatches(host, "instagram.com") && path.startsWith("/share/reel/")) return true
         return false
     }
 
@@ -347,6 +389,8 @@ object UrlUtils {
             .build()
 
         for (hop in 0 until 5) {
+            // Return a blocked destination to the coordinator, without requesting it.
+            if (checkBlocked(current) != null) return current
             val host = hostnameOf(current)
             if (hostMatches(host, "m.tb.cn")) {
                 val next = followTbShort(current, noRedirectClient) ?: break
@@ -354,7 +398,7 @@ object UrlUtils {
                 current = next
                 continue
             }
-            if (!isShortLinkUrl(current)) break
+            if (!isShareLinkUrl(current)) break
             val next = followSingleHop(current, noRedirectClient) ?: break
             if (next == current) break
             // Stop before cookieless login/captcha walls so we preserve noteId/xsec_token/shortcode
@@ -364,6 +408,8 @@ object UrlUtils {
         }
         return normalizeCanonicalUrl(current)
     }
+
+    private fun pathOf(url: String): String = url.toHttpUrlOrNull()?.encodedPath.orEmpty()
 
     private fun followSingleHop(url: String, noRedirectClient: OkHttpClient): String? {
         return try {
@@ -378,12 +424,32 @@ object UrlUtils {
                     val loc = resp.header("Location") ?: return null
                     resp.request.url.resolve(loc)?.takeIf { it.isHttps }?.toString()
                 } else {
-                    null
+                    if (resp.isSuccessful && (isFacebook(url) || isInstagram(url))) {
+                        sharePageCanonicalUrl(resp.peekBody(65_536).string(), url)
+                    } else null
                 }
             }
         } catch (_: Exception) {
             null
         }
+    }
+
+    internal fun sharePageCanonicalUrl(html: String, pageUrl: String): String? {
+        val base = pageUrl.toHttpUrlOrNull() ?: return null
+        val tagPattern = Regex("""<(?:meta|link)\b[^>]*>""", RegexOption.IGNORE_CASE)
+        val attributePattern = Regex("""([\w:-]+)\s*=\s*(["'])(.*?)\2""", RegexOption.DOT_MATCHES_ALL)
+        for (tag in tagPattern.findAll(html)) {
+            val attrs = attributePattern.findAll(tag.value).associate { it.groupValues[1].lowercase() to it.groupValues[3] }
+            val raw = when {
+                attrs["property"]?.lowercase() == "og:url" -> attrs["content"]
+                attrs["rel"]?.lowercase()?.split(' ')?.contains("canonical") == true -> attrs["href"]
+                else -> null
+            } ?: continue
+            val destination = base.resolve(raw.replace("&amp;", "&"))?.takeIf { it.isHttps }?.toString() ?: continue
+            if (isFacebook(pageUrl) && isFacebook(destination) && facebookVideoIdOf(destination) != null) return destination
+            if (isInstagram(pageUrl) && isInstagram(destination) && instagramShortcodeOf(destination) != null) return destination
+        }
+        return null
     }
 
     private fun followTbShort(url: String, noRedirectClient: OkHttpClient): String? {

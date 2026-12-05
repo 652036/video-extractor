@@ -1,0 +1,120 @@
+"""Check candidates inside the existing killable extraction worker, before accepting a winner."""
+
+from __future__ import annotations
+
+import time
+from urllib.parse import urlsplit
+
+import httpx
+
+from .cookies import current, httpx_cookie_jar
+from .media_content import media_kind
+from .network import BlockedUrlError, blocked_result_url, policy_client
+
+PROBE_BYTES = 4096
+PROBE_SECONDS = 8.0
+
+
+def _probe(url: str, page_url: str | None, headers: dict | None) -> dict:
+    # Use the same request headers and scoped cookie policy as the actual download.
+    from .download import _dl_headers
+
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        return {"error": "候选地址不是有效的 HTTP(S) 媒体地址"}
+    request_headers = _dl_headers(url, page_url, extra_headers=headers)
+    request_headers.update({"Range": f"bytes=0-{PROBE_BYTES - 1}", "Accept-Encoding": "identity"})
+    cookies = httpx.Cookies(httpx_cookie_jar())
+
+    def apply_cookie_scope(request: httpx.Request) -> None:
+        request.headers.pop("Cookie", None)
+        cookies.set_cookie_header(request)
+
+    deadline = time.monotonic() + PROBE_SECONDS
+    with policy_client(
+        follow_redirects=True,
+        timeout=httpx.Timeout(PROBE_SECONDS, connect=4.0),
+        max_redirects=5,
+        headers=request_headers,
+        cookies=cookies.jar,
+        event_hooks={"request": [apply_cookie_scope]},
+    ) as client:
+        with client.stream("GET", url) as response:
+            if response.status_code not in {200, 206}:
+                return {"error": f"候选媒体地址返回 HTTP {response.status_code}", "http_status": response.status_code}
+            if response.status_code == 206 and not response.headers.get("content-range", "").startswith("bytes 0-"):
+                return {"error": "候选媒体返回了错误的分段范围"}
+            prefix = bytearray()
+            for chunk in response.iter_bytes(chunk_size=1024):
+                if time.monotonic() > deadline:
+                    return {"error": "候选媒体读取超时"}
+                prefix.extend(chunk[: PROBE_BYTES - len(prefix)])
+                if len(prefix) >= PROBE_BYTES:
+                    break
+            kind = media_kind(bytes(prefix), response.headers.get("content-type", ""))
+            if not kind:
+                return {"error": "候选地址未返回可识别的视频内容（可能是网页、错误响应或失效地址）"}
+            return {"kind": kind, "http_status": response.status_code}
+
+
+def validate_result(result: dict) -> dict:
+    if not result or not result.get("ok"):
+        return result
+    # Only our own validator sets this internal field, after checking a candidate.
+    # WebParser validates each backend before racing; its enclosing worker must not re-probe it.
+    if result.get("_media_checked") is True:
+        return result
+    violation = blocked_result_url(result)
+    if violation:
+        field, blocked = violation
+        return {"ok": False, "blocked": True, "error": f"不支持会员/DRM 平台：{blocked}（{field}）"}
+    out = dict(result)
+    # A yt-dlp merge result describes formats, not a verified downloadable single file.
+    merge_metadata = bool(out.get("needs_merge")) and out.get("extractor") == "yt-dlp"
+    browser_cookie_download = out.get("extractor") == "yt-dlp" and bool(current().cookies_from_browser)
+    direct = out.get("direct_url")
+    target = (out.get("preview_direct_url") or direct) if merge_metadata else direct
+    if not isinstance(target, str) or not target:
+        if merge_metadata:
+            out.update(media_verification="requires_merge", preview_available=False)
+            return out
+        return {"ok": False, "error": "解析结果缺少可检查的媒体地址", "resolved_url": out.get("resolved_url")}
+    try:
+        probe = _probe(target, out.get("page_url"), out.get("http_headers"))
+    except BlockedUrlError as error:
+        return {"ok": False, "blocked": True, "error": str(error)}
+    except Exception:
+        probe = {"error": "候选媒体读取失败或超时，尚未确认可用"}
+    if probe.get("error"):
+        if merge_metadata or browser_cookie_download:
+            out.update(
+                media_verification="preview_unavailable",
+                media_warning=probe["error"],
+                preview_available=False,
+                preview_direct_url=None,
+            )
+            if browser_cookie_download:
+                # Browser cookies are loaded by yt-dlp, not flattened into this HTTP probe.
+                # Preserve format metadata and force a scoped yt-dlp download instead of
+                # presenting the unverified address as an ordinary direct download.
+                out.update(needs_merge=True, direct_url=None)
+            return out
+        return {
+            "ok": False,
+            "error": probe["error"],
+            "media_verification": "unavailable",
+            "resolved_url": out.get("resolved_url"),
+        }
+    kind = probe["kind"]
+    manifest = kind in {"hls", "dash"}
+    out.update(
+        media_verification="manifest" if manifest else "header",
+        preview_available=not manifest,
+        _media_checked=True,
+    )
+    if not merge_metadata:
+        if manifest:
+            out.update(needs_merge=True, ext="m3u8" if kind == "hls" else "mpd")
+        elif out.get("ext") not in {"mp4", "m4v", "mov", "webm", "flv", "ogg"}:
+            out["ext"] = kind
+    return out

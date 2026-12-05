@@ -22,6 +22,7 @@ COOKIE_ROWS = (
     "#HttpOnly_media.test\tFALSE\t/\tFALSE\t0\tsession\tfake-session\n"
     "media.test\tFALSE\t/\tFALSE\t\tblank_session\tfake-blank\n"
 )
+SYNTHETIC_MP4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 12
 ROOT = {"sid=fake-root", "host_only=fake-host", "session=fake-session", "blank_session=fake-blank"}
 SECURE = {"secure_only=fake-secure"}
 PRIVATE = {"sid=fake-private"}
@@ -46,7 +47,7 @@ def run_download(tmp_path: Path, monkeypatch):
             if index + 1 < len(urls):
                 headers["Location"] = urls[index + 1]
                 return httpx.Response(302, headers=headers)
-            return httpx.Response(200, headers=headers, content=b"synthetic-video")
+            return httpx.Response(200, headers=headers, content=SYNTHETIC_MP4)
 
         def mock_client(**kwargs):
             return policy_client(transport=httpx.MockTransport(handler), **kwargs)
@@ -56,7 +57,7 @@ def run_download(tmp_path: Path, monkeypatch):
         with cookie_scope(opts):
             result = download._http_download(urls[0], dest, extra_headers=extra_headers)
         assert result == dest
-        assert dest.read_bytes() == b"synthetic-video"
+        assert dest.read_bytes() == SYNTHETIC_MP4
         assert not dest.with_suffix(".mp4.part").exists()
         assert [url for url, _ in seen] == urls
         # Preserve duplicate names with different scope instead of parsing into a dict.

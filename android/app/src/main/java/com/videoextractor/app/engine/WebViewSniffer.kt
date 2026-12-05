@@ -109,6 +109,38 @@ object SniffHelper {
         return canonicalUrl
     }
 
+    fun requiresStructuredTarget(url: String): Boolean =
+        UrlUtils.isDouyin(url) || UrlUtils.isKuaishou(url) || UrlUtils.isTikTok(url) ||
+            UrlUtils.isXiaohongshu(url) || UrlUtils.isInstagram(url) || UrlUtils.isFacebook(url) ||
+            UrlUtils.isXTwitter(url) || UrlUtils.isXianyu(url) || UrlUtils.isShareLinkUrl(url)
+
+    fun parseStructuredHtml(html: String, pageUrl: String): ExtractResult? = when {
+        UrlUtils.isDouyin(pageUrl) -> DouyinExtractor.parseShareHtml(html, pageUrl)
+        UrlUtils.isKuaishou(pageUrl) -> KuaishouExtractor.parseShareHtml(html, pageUrl)
+        UrlUtils.isTikTok(pageUrl) -> TikTokExtractor.parseHtml(html, pageUrl)
+        UrlUtils.isXiaohongshu(pageUrl) -> XiaohongshuExtractor.parseHtml(html, pageUrl)
+        UrlUtils.isInstagram(pageUrl) -> InstagramExtractor.parseHtml(html, pageUrl)
+        UrlUtils.isFacebook(pageUrl) -> FacebookExtractor.parseHtml(html, pageUrl)
+        else -> null
+    }
+
+    fun structuredPageUrl(requested: String, observed: String): String {
+        val hasTarget = UrlUtils.awemeIdOf(requested) != null || UrlUtils.kuaishouIdOf(requested) != null ||
+            UrlUtils.tiktokVideoIdOf(requested) != null || UrlUtils.xhsNoteIdOf(requested) != null ||
+            UrlUtils.instagramShortcodeOf(requested) != null || UrlUtils.facebookVideoIdOf(requested) != null ||
+            UrlUtils.tweetIdOf(requested) != null || UrlUtils.xianyuItemIdOf(requested) != null
+        return if (hasTarget || UrlUtils.platformOf(requested) != UrlUtils.platformOf(observed)) requested else observed
+    }
+
+    fun parseXianyuDetailForTarget(payload: JSONObject, pageUrl: String): ExtractResult? {
+        if (!UrlUtils.isXianyu(pageUrl)) return null
+        val wanted = UrlUtils.xianyuItemIdOf(pageUrl) ?: return null
+        val data = payload.optJSONObject("data") ?: return null
+        val item = data.optJSONObject("itemDO") ?: data.optJSONObject("itemDo") ?: data.optJSONObject("item") ?: return null
+        if (item.optString("itemId").ifBlank { item.optString("id") } != wanted) return null
+        return XianyuExtractor.parseDetailPayload(payload, pageUrl).result
+    }
+
     fun blockedWebResponse(): WebResourceResponse {
         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
     }
@@ -272,6 +304,11 @@ class WebViewSniffer(private val appContext: Context) {
                     refererOverride: String? = null,
                 ) {
                     if (deferred.isCompleted) return
+                    // A network/DOM request alone does not identify the requested post:
+                    // login pages, recommendations and ads can load valid MP4s too.
+                    if (SniffHelper.requiresStructuredTarget(canonicalUrl) &&
+                        engineTag in setOf("webview-dom", "webview-sniff")
+                    ) return
                     val clean = if (UrlUtils.isDouyin(canonicalUrl)) DouyinExtractor.dewatermark(rawUrl) else rawUrl
                     if (!UrlUtils.isHttpsUrl(clean)) return
                     val headers = linkedMapOf(
@@ -283,7 +320,6 @@ class WebViewSniffer(private val appContext: Context) {
                             ?: SniffHelper.defaultRefererFor(canonicalUrl)
                     }
                     val cookies = HttpClients.webViewCookiesFor(clean)
-                        ?: if (UrlUtils.sameSite(clean, canonicalUrl)) HttpClients.webViewCookiesFor(canonicalUrl) else null
                     if (!cookies.isNullOrBlank()) {
                         headers["Cookie"] = cookies
                     }
@@ -324,15 +360,11 @@ class WebViewSniffer(private val appContext: Context) {
                             }
                         }
                         "mtop" -> {
+                            if (!UrlUtils.isXianyu(canonicalUrl)) return@SnifferJsBridge
                             try {
                                 val json = JSONObject(value)
-                                val vq = XianyuExtractor.parseVideoQuery(json)
-                                if (!vq.isNullOrBlank()) {
-                                    completeVideo(vq, "webview-mtop")
-                                    return@SnifferJsBridge
-                                }
-                                val parsed = XianyuExtractor.parseDetailPayload(json, canonicalUrl)
-                                when (val res = parsed.result) {
+                                // Unrelated video-query responses do not prove an item association.
+                                when (val res = SniffHelper.parseXianyuDetailForTarget(json, canonicalUrl)) {
                                     is ExtractResult.Success -> if (UrlUtils.isHttpsUrl(res.video.directUrl)) {
                                         deferred.complete(ExtractionUrlPolicy.enforce(
                                             ExtractResult.Success(res.video.copy(engine = "webview-mtop"))
@@ -433,6 +465,20 @@ class WebViewSniffer(private val appContext: Context) {
                             // ignore
                         }
                         view?.evaluateJavascript(SniffHelper.HOOK_JS, null)
+                        if (SniffHelper.requiresStructuredTarget(canonicalUrl) && !deferred.isCompleted) {
+                            val parseUrl = SniffHelper.structuredPageUrl(canonicalUrl, url.orEmpty())
+                            view?.evaluateJavascript(
+                                "(function(){return document.documentElement ? document.documentElement.outerHTML.slice(0,1000000) : '';})()",
+                            ) { raw ->
+                                if (deferred.isCompleted || raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
+                                val html = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull()
+                                    ?: return@evaluateJavascript
+                                val parsed = runCatching { SniffHelper.parseStructuredHtml(html, parseUrl) }.getOrNull()
+                                if ((parsed is ExtractResult.Success || parsed is ExtractResult.NoVideo) && !deferred.isCompleted) {
+                                    deferred.complete(ExtractionUrlPolicy.enforce(parsed))
+                                }
+                            }
+                        }
                         if (UrlUtils.isDouyin(canonicalUrl) && !deferred.isCompleted) {
                             view?.evaluateJavascript(
                                 "(function(){try{return window._ROUTER_DATA?JSON.stringify(window._ROUTER_DATA):'';}catch(e){return '';}})()",
