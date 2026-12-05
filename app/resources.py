@@ -181,17 +181,23 @@ class ProcessWork:
                         raise RuntimeError(str(payload))
                 if exitcode is not None:
                     process.join()
-                    if result_received:
-                        return result
-                    raise RuntimeError(f"helper exited without a result ({exitcode})")
+                    if not result_received:
+                        raise RuntimeError(f"helper exited without a result ({exitcode})")
+                if result_received:
+                    # The callable has completed even if its non-daemon threads
+                    # are still holding the helper alive. Return its full result;
+                    # finally terminates remaining work before releasing the slot.
+                    return result
                 if time.monotonic() >= deadline:
                     raise asyncio.TimeoutError
                 await asyncio.sleep(0.02)
         finally:
-            if process.pid is not None and process.is_alive():
-                await _terminate_process(process, ready)
-            receive.close()
-            lease.release()
+            try:
+                if process.pid is not None and process.is_alive():
+                    await _terminate_process(process, ready)
+            finally:
+                receive.close()
+                lease.release()
 
 
 async def _terminate_process(process, group_ready: bool) -> None:

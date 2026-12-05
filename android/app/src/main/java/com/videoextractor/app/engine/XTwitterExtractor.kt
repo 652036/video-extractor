@@ -24,35 +24,38 @@ object XTwitterExtractor {
     }
 
     fun parseSyndicationPayload(payload: JSONObject, pageUrl: String): ExtractResult? {
+        val targetId = UrlUtils.tweetIdOf(pageUrl) ?: return null
+        if (!TargetItemSelector.matchesOrMissing(payload, targetId, listOf("id_str", "id"))) return null
         val text = payload.optString("text").trim().ifBlank { "X 视频" }.lines().first().take(120)
         val mediaDetails = payload.optJSONArray("mediaDetails") ?: return null
+        val requestedIndex = UrlUtils.tweetMediaIndexOf(pageUrl)
+        val media = if (requestedIndex != null) {
+            mediaDetails.optJSONObject(requestedIndex - 1)
+                ?: return ExtractResult.NoVideo("该推文第 $requestedIndex 项媒体不存在")
+        } else {
+            (0 until mediaDetails.length()).firstNotNullOfOrNull { index ->
+                mediaDetails.optJSONObject(index)?.takeIf { it.has("video_info") }
+            } ?: return ExtractResult.NoVideo("该推文没有包含视频（可能为纯文本或图片推文）")
+        }
+        val variants = media.optJSONObject("video_info")?.optJSONArray("variants")
+            ?: return ExtractResult.NoVideo("该推文指定的媒体不是视频")
         var bestUrl: String? = null
         var bestBitrate = -1L
-        var cover: String? = null
+        val cover = DouyinExtractor.normalizeUrl(media.optString("media_url_https"))
 
-        for (i in 0 until mediaDetails.length()) {
-            val media = mediaDetails.optJSONObject(i) ?: continue
-            if (cover == null) cover = DouyinExtractor.normalizeUrl(media.optString("media_url_https"))
-            val variants = media.optJSONObject("video_info")?.optJSONArray("variants") ?: continue
-            for (j in 0 until variants.length()) {
-                val v = variants.optJSONObject(j) ?: continue
-                val contentType = v.optString("content_type").lowercase()
-                if (!contentType.contains("mp4")) continue
-                val u = DouyinExtractor.normalizeUrl(v.optString("url")) ?: continue
-                val br = v.optLong("bitrate", 0L)
-                if (bestUrl == null || br > bestBitrate) {
-                    bestUrl = u
-                    bestBitrate = br
-                }
+        for (j in 0 until variants.length()) {
+            val v = variants.optJSONObject(j) ?: continue
+            val contentType = v.optString("content_type").lowercase()
+            if (!contentType.contains("mp4")) continue
+            val u = DouyinExtractor.normalizeUrl(v.optString("url")) ?: continue
+            val br = v.optLong("bitrate", 0L)
+            if (bestUrl == null || br > bestBitrate) {
+                bestUrl = u
+                bestBitrate = br
             }
         }
-        if (bestUrl == null) {
-            return if (payload.has("text") || payload.has("id_str")) {
-                ExtractResult.NoVideo("该推文没有包含视频（可能为纯文本或图片推文）")
-            } else {
-                null
-            }
-        }
+        // A video with no supported variant is not an image-only post; allow API fallback.
+        if (bestUrl == null) return null
 
         return ExtractResult.Success(
             ExtractedVideo(
@@ -72,12 +75,29 @@ object XTwitterExtractor {
 
     fun parseFxTwitterPayload(payload: JSONObject, pageUrl: String): ExtractResult? {
         val tweet = payload.optJSONObject("tweet") ?: return null
+        val targetId = UrlUtils.tweetIdOf(pageUrl) ?: return null
+        if (!TargetItemSelector.matchesOrMissing(tweet, targetId, listOf("id", "id_str"))) return null
         val text = tweet.optString("text").trim().ifBlank { "X 视频" }.lines().first().take(120)
-        val videos = tweet.optJSONObject("media")?.optJSONArray("videos")
+        val media = tweet.optJSONObject("media") ?: return ExtractResult.NoVideo("该推文没有包含视频（可能为纯文本或图片推文）")
+        val videos = media.optJSONArray("videos")
         if (videos == null || videos.length() == 0) {
             return ExtractResult.NoVideo("该推文没有包含视频（可能为纯文本或图片推文）")
         }
-        val first = videos.optJSONObject(0) ?: return null
+        val requestedIndex = UrlUtils.tweetMediaIndexOf(pageUrl)
+        val allMedia = media.optJSONArray("all")
+        val first = when {
+            requestedIndex == null -> videos.optJSONObject(0)
+            allMedia != null -> {
+                val selected = allMedia.optJSONObject(requestedIndex - 1)
+                    ?: return ExtractResult.NoVideo("该推文第 $requestedIndex 项媒体不存在")
+                if (selected.optString("type") !in setOf("video", "gif", "animated_gif")) {
+                    return ExtractResult.NoVideo("该推文指定的媒体不是视频")
+                }
+                selected
+            }
+            (media.optJSONArray("photos")?.length() ?: 0) > 0 -> return null // Cannot reconstruct mixed attachment order.
+            else -> videos.optJSONObject(requestedIndex - 1)
+        } ?: return ExtractResult.NoVideo("该推文指定的视频不存在")
         val direct = DouyinExtractor.normalizeUrl(first.optString("url")) ?: return null
         val cover = DouyinExtractor.normalizeUrl(first.optString("thumbnail_url"))
         return ExtractResult.Success(
@@ -95,7 +115,8 @@ object XTwitterExtractor {
 
     fun extract(url: String, client: OkHttpClient = HttpClients.default): ExtractResult? {
         val tweetId = UrlUtils.tweetIdOf(url) ?: return null
-        val pageUrl = "https://x.com/i/status/$tweetId"
+        val mediaSuffix = UrlUtils.tweetMediaIndexOf(url)?.let { "/video/$it" }.orEmpty()
+        val pageUrl = "https://x.com/i/status/$tweetId$mediaSuffix"
 
         // 1. Official public syndication endpoint
         val token = syndicationToken(tweetId)

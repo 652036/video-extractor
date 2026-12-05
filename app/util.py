@@ -30,10 +30,12 @@ def extract_url(text: str) -> str | None:
 
 def _clean_url(url: str) -> str:
     # Decoding an entire URL changes reserved delimiters and signed payloads.
-    # Remove surrounding share-text punctuation without touching percent escapes.
-    url = url.strip().rstrip(TRAIL_PUNCT)
-    # Chinese share links sometimes trail with stray slashes before punctuation
-    url = url.rstrip("/").rstrip(TRAIL_PUNCT)
+    # A slash or punctuation at the end of a query can be part of a signature.
+    # CJK share-text punctuation is already excluded by URL_RE; do not guess at
+    # the boundary of an opaque query/fragment payload.
+    url = url.strip()
+    if "?" not in url and "#" not in url:
+        url = url.rstrip(TRAIL_PUNCT).rstrip("/").rstrip(TRAIL_PUNCT)
     if "://" in url:
         scheme, rest = url.split("://", 1)
         url = scheme.lower() + "://" + rest
@@ -74,6 +76,11 @@ def is_public_platform_url(url: str) -> bool:
     host = hostname_of(url)
     try:
         parsed = urlparse(url)
+        if parsed.scheme.lower() not in {"http", "https"} or parsed.username or parsed.password:
+            return False
+        # Accessing port also rejects malformed authority syntax.
+        if parsed.port not in {None, 80, 443}:
+            return False
     except Exception:
         return False
     path = parsed.path.lower()
@@ -87,15 +94,24 @@ def is_public_platform_url(url: str) -> bool:
     if any(on(domain) for domain in ("kuaishou.com", "kuaishouapp.com", "chenzhongtech.com", "kwai.com", "gifshow.com")):
         return bool(re.fullmatch(r"/(?:short-video|photo|fw/photo)/[a-z0-9_-]+/?", path))
     if on("tiktok.com"):
-        return bool(re.fullmatch(r"/@[^/]+/video/\d+/?", path))
+        return bool(re.fullmatch(r"/(?:@[^/]+/video|embed(?:/v[23])?|share/video)/\d+/?", path))
     if on("bilibili.com"):
-        return bool(re.fullmatch(r"/video/(?:bv[a-z0-9]+|av\d+)/?", path))
+        return bool(re.fullmatch(r"/video/(?:bv[a-z0-9]+|av\d+)/?", path)) or (
+            bool(re.fullmatch(r"/festival/[^/]+/?", path))
+            and any(re.fullmatch(r"BV[a-zA-Z0-9]{10}", value, re.I) for value in query.get("bvid", []))
+        )
     if on("xiaohongshu.com"):
         return bool(re.fullmatch(r"/(?:explore|discovery/item)/[a-z0-9]+/?", path))
     if on("goofish.com") or host == "2.taobao.com":
         return "/item" in path and bool(query.get("id") or query.get("itemId"))
     if on("weibo.com") or on("weibo.cn"):
-        return bool(re.fullmatch(r"/(?:status|detail|tv/show)/[a-z0-9]+/?", path))
+        video_id = r"\d+:(?:[0-9a-f]{32}|\d{16,})"
+        return (
+            bool(re.fullmatch(r"/(?:status|detail|\d+)/[a-z0-9]+/?", path))
+            or bool(re.fullmatch(rf"/tv/show/{video_id}/?", path))
+            or (host == "video.weibo.com" and path.rstrip("/") == "/show"
+                and any(re.fullmatch(video_id, value, re.I) for value in query.get("fid", [])))
+        )
     if on("youtube.com"):
         return (
             (path == "/watch" and bool(query.get("v")))
@@ -103,25 +119,26 @@ def is_public_platform_url(url: str) -> bool:
         )
     if host == "youtu.be":
         return bool(re.fullmatch(r"/[a-z0-9_-]{6,}/?", path))
+    if on("youtube-nocookie.com"):
+        return bool(re.fullmatch(r"/embed/[a-z0-9_-]{6,}/?", path))
     if on("instagram.com"):
-        return bool(re.fullmatch(r"/(?:p|reel|reels|tv)/[a-z0-9_-]+/?", path))
-    if on("twitter.com") or host == "x.com":
-        return bool(re.fullmatch(r"/[^/]+/status(?:es)?/\d+/?", path))
+        return bool(re.fullmatch(r"/(?!(?:share)/)(?:[^/]+/)?(?:p|reel|reels|tv)/[a-z0-9_-]+(?:/embed(?:/captioned)?)?/?", path))
+    if on("twitter.com") or on("x.com"):
+        return bool(re.fullmatch(
+            r"/(?:(?:[a-z0-9_]+|i/web)/status(?:es)?|statuses)/\d+(?:/(?:video|photo)/\d+)?/?", path,
+        )) or bool(re.fullmatch(r"/i/(?:cards/tfw/v1|videos(?:/tweet)?)/\d+/?", path))
     if on("facebook.com"):
         return (
-            (path.rstrip("/") == "/watch" and bool(query.get("v")))
-            or bool(re.fullmatch(r"/(?:reel|[^/]+/videos)/[a-z0-9_-]+/?", path))
+            (path.rstrip("/") in {"/watch", "/video.php"}
+             and any(re.fullmatch(r"\d+", value) for value in query.get("v", [])))
+            or bool(re.fullmatch(r"/(?:reel|[^/]+/videos(?:/[^/]+)?)/\d+/?", path))
         )
-    if host == "fb.watch":
-        return path.strip("/") != ""
     if on("reddit.com"):
-        return bool(re.fullmatch(r"/r/[^/]+/comments/[a-z0-9]+(?:/[^/]*)?/?", path))
-    if host == "redd.it":
-        return path.strip("/") != ""
+        return bool(re.fullmatch(r"/(?:(?:r|user)/[^/]+/)?comments/[a-z0-9]+(?:/[^/]*)?/?", path))
     if on("vimeo.com"):
         return bool(
             re.fullmatch(
-                r"/(?:video/|channels/[^/]+/|groups/[^/]+/videos/|manage/videos/)?\d+(?:/[a-z0-9]+)?/?",
+                r"/(?:video/|channels/[^/]+/|groups/[^/]+/videos/|manage/videos/|(?:album|showcase)/\d+/video/)?\d+(?:/[a-z0-9]+)?/?",
                 path,
             )
         )
@@ -130,6 +147,10 @@ def is_public_platform_url(url: str) -> bool:
 
 def platform_of(url: str, extractor_key: str | None = None) -> str:
     host = hostname_of(url)
+    if host == "youtube-nocookie.com" or host.endswith(".youtube-nocookie.com"):
+        return "YouTube"
+    if host == "instagr.am" or host.endswith(".instagr.am"):
+        return "Instagram"
     for suffix, name in PLATFORM_HINTS:
         if host == suffix or host.endswith("." + suffix):
             return name
@@ -164,12 +185,24 @@ def sanitize_filename(name: str, fallback: str = "video") -> str:
 
 def looks_like_login_error(msg: str) -> bool:
     text = (msg or "").lower()
+    # A revoked extractor application's OAuth credentials are not evidence that
+    # the requested public video requires the user's account cookies.
+    if any(key in text for key in (
+        "oauth token", "client_credentials", "invalid client", "invalid_client",
+        "tls fingerprint", "tls/ssl fingerprint", "certificate_verify_failed", "ssl certificate",
+    )):
+        return False
     keys = (
         "sign in",
         "login required",
+        "logged-in",
         "log in",
-        "cookies",
-        "cookie",
+        "fresh cookies",
+        "cookies are needed",
+        "cookies are required",
+        "requires cookies",
+        "need cookies",
+        "provide cookies",
         "authentication",
         "unauthorized",
         "http error 401",

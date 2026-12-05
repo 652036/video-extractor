@@ -1,0 +1,66 @@
+package com.videoextractor.app.engine
+
+import com.videoextractor.app.core.BlockedUrlException
+import com.videoextractor.app.core.HttpClients
+import com.videoextractor.app.core.MediaContent
+import com.videoextractor.app.core.MediaContent.MediaKind
+import com.videoextractor.app.core.UrlUtils
+import com.videoextractor.app.model.ExtractResult
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import java.util.concurrent.TimeUnit
+
+/** Bounded GET checks also cover servers which reject HEAD or label an HTML error as video/mp4. */
+object MediaVerifier {
+    fun verify(result: ExtractResult, client: OkHttpClient = HttpClients.default): ExtractResult {
+        val checked = ExtractionUrlPolicy.enforce(result)
+        if (checked !is ExtractResult.Success) return checked
+        val original = checked.video
+        val reddit = UrlUtils.isReddit(original.pageUrl) || UrlUtils.hostMatches(UrlUtils.hostnameOf(original.directUrl), "redd.it")
+        val bilibili = UrlUtils.isBilibili(original.pageUrl) || UrlUtils.hostMatches(UrlUtils.hostnameOf(original.directUrl), "bilivideo.com")
+        val video = if (original.downloadRestriction == null &&
+            ((reddit && original.engine != "reddit-json") || (bilibili && original.engine != "bilibili-api"))
+        ) {
+            original.copy(downloadRestriction = "浏览器捕获的地址无法确认音视频轨道完整性，当前仅供预览和复制")
+        } else original
+        fun failure(message: String) = ExtractResult.Failure(message, video.pageUrl, video.platform)
+        if (!UrlUtils.isHttpsUrl(video.directUrl)) return failure("视频地址不是 HTTPS，已停止解析")
+
+        val probeClient = client.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
+            .build()
+        val request = Request.Builder().url(video.directUrl)
+        video.headers.filterKeys { !it.equals("Cookie", ignoreCase = true) }.forEach { (key, value) -> request.header(key, value) }
+        HttpClients.webViewCookiesFor(video.directUrl)?.let { request.header("Cookie", it) }
+        if (request.build().header("User-Agent") == null) request.header("User-Agent", HttpClients.MOBILE_UA)
+        request.header("Range", "bytes=0-4095").header("Accept-Encoding", "identity")
+        return try {
+            probeClient.newCall(request.build()).execute().use { response ->
+                if (response.code !in setOf(200, 206)) {
+                    return failure("候选视频地址返回 HTTP ${response.code}，暂时无法读取。可重试解析或在内置浏览器中播放后重试。")
+                }
+                if (response.code == 206 && !response.header("Content-Range").orEmpty().startsWith("bytes 0-")) {
+                    return failure("视频服务器返回了错误的分段范围，未确认媒体内容")
+                }
+                val source = response.body?.source() ?: return failure("视频服务器返回空内容")
+                source.request(4096)
+                val prefix = source.readByteArray(minOf(4096L, source.buffer.size))
+                when (MediaContent.classify(prefix, response.header("Content-Type"))) {
+                    MediaKind.MP4 -> checked.copy(video = video.copy(ext = if (video.ext in setOf("mp4", "mov", "m4v")) video.ext else "mp4"))
+                    MediaKind.WEBM -> checked.copy(video = video.copy(ext = "webm"))
+                    MediaKind.FLV -> checked.copy(video = video.copy(ext = "flv"))
+                    MediaKind.OGG -> checked.copy(video = video.copy(ext = "ogg"))
+                    MediaKind.HLS -> checked.copy(video = video.copy(ext = "m3u8"))
+                    MediaKind.DASH -> failure("已取得 DASH 播放清单，当前应用尚不支持合并保存该格式")
+                    MediaKind.UNKNOWN -> failure("候选地址没有返回可识别的视频内容，可能是失效链接或网页响应")
+                }
+            }
+        } catch (error: BlockedUrlException) {
+            ExtractResult.Blocked(error.message ?: "视频跳转到了不支持的平台")
+        } catch (_: Exception) {
+            failure("视频地址读取失败或超时，未确认媒体可用；请重试或使用内置浏览器")
+        }
+    }
+}

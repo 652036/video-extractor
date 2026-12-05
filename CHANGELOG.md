@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) where tagged.
 
+## [1.2.3] - 2026-12-05
+
+### Fixed
+
+- Preserve both Android and Web/API. Expand common Facebook/Instagram/TikTok share formats and other first-party content URLs without losing signed parameters or allowing arbitrary redirectors into opaque engines.
+- Match structured Douyin/Kuaishou/TikTok/Xiaohongshu/Instagram/Facebook data to the requested item; preserve X video attachment selection and stop accepting unrelated page advertisements as media. Automatic Android WebView fallback uses structured target data on these recommendation-heavy platforms.
+- Reuse a share parser's verified expansion when scheduling remaining Web engines. Normalize ordinary Vimeo video pages to the same-ID player entry, preserving privacy hashes.
+- Check bounded media bytes before accepting direct candidates; HTTP errors, HTML/JSON disguised as video and partial range responses no longer count as usable direct results. Web merge metadata, unavailable previews and readable manifests are reported separately from completed downloads.
+- Keep original authentication errors instead of replacing every failure with a Cookie prompt. Report the Douyin browser engine unavailable when its browser executable is absent.
+- Android preserves Bilibili part selection and refuses invalid parts, multi-segment or separate-track results instead of silently saving the first segment. Reddit tracks with missing or uncertain audio and HLS/DASH are explicitly preview-only; saving remains available for supported complete single-file candidates.
+- Recheck media type, response lengths and storage publication before reporting a saved file. Re-evaluate Android Cookie scope for redirect targets and each playback resource; reject HTTPS downgrades.
+
+### Validation
+
+- Added offline regression cases for route selection, safe short-link recovery, target identity, media response checks, Cookie scope and download completeness. These checks do not certify every platform's current availability, full decoding or watermark status.
+
 ## [1.2.2]
 
 ### Fixed

@@ -23,13 +23,14 @@ object TikTokExtractor {
     )
 
     fun parseHtml(html: String, pageUrl: String): ExtractResult? {
+        val targetId = UrlUtils.tiktokVideoIdOf(pageUrl) ?: return null
         UNIVERSAL_RE.find(html)?.groupValues?.getOrNull(1)?.let { raw ->
             try {
                 val root = JSONObject(raw)
                 val scope = root.optJSONObject("__DEFAULT_SCOPE__")
                 val detail = scope?.optJSONObject("webapp.video-detail")
                 val itemStruct = detail?.optJSONObject("itemInfo")?.optJSONObject("itemStruct")
-                if (itemStruct != null) {
+                if (itemStruct != null && TargetItemSelector.matchesOrMissing(itemStruct, targetId, listOf("id", "aweme_id"))) {
                     parseItemStruct(itemStruct, pageUrl)?.let { return it }
                 }
             } catch (_: Exception) {
@@ -41,12 +42,11 @@ object TikTokExtractor {
             try {
                 val root = JSONObject(raw)
                 val itemModule = root.optJSONObject("ItemModule")
-                val keys = itemModule?.keys()
-                if (keys != null && keys.hasNext()) {
-                    val item = itemModule.optJSONObject(keys.next())
-                    if (item != null) {
-                        parseItemStruct(item, pageUrl)?.let { return it }
-                    }
+                // The module also contains recommendations; its first key is not the request.
+                val item = itemModule?.optJSONObject(targetId)
+                    ?: TargetItemSelector.find(itemModule, targetId, listOf("id", "aweme_id"))
+                if (item != null && TargetItemSelector.matchesOrMissing(item, targetId, listOf("id", "aweme_id"))) {
+                    parseItemStruct(item, pageUrl)?.let { return it }
                 }
             } catch (_: Exception) {
                 // fall through
@@ -129,7 +129,11 @@ object TikTokExtractor {
                 val mergedCookies = listOfNotNull(webCookies, setCookies.joinToString("; ").ifBlank { null })
                     .joinToString("; ")
                     .ifBlank { null }
-                val res = parseHtml(resp.body?.string().orEmpty(), resp.request.url.toString())
+                val finalUrl = resp.request.url.toString()
+                val requestedId = UrlUtils.tiktokVideoIdOf(url)
+                val finalId = UrlUtils.tiktokVideoIdOf(finalUrl)
+                if (requestedId != null && finalId != null && requestedId != finalId) return null
+                val res = parseHtml(resp.body?.string().orEmpty(), if (requestedId != null) url else finalUrl)
                 if (res is ExtractResult.Success && !mergedCookies.isNullOrBlank()) {
                     val h = res.video.headers.toMutableMap()
                     h["Cookie"] = mergedCookies

@@ -1,0 +1,330 @@
+"""Preview credentials and connection lifetimes; synthetic cookies, no network."""
+
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from fastapi import HTTPException, Request
+
+from app import preview
+from app.cookies import CookieOpts, MAX_COOKIE_FILE_BYTES, cookie_scope
+from app.jobs import JobStore
+from app.network import policy_async_client
+from app.resources import CapacityLimiter, SlidingWindowRateLimiter
+
+
+MP4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 12
+
+
+class TrackedStream(httpx.AsyncByteStream):
+    def __init__(self, content=MP4):
+        self.content = content
+        self.closed = False
+
+    async def __aiter__(self):
+        yield self.content
+
+    async def aclose(self):
+        # Exercise cleanup under Starlette's cancelled task-group scope too.
+        await asyncio.sleep(0)
+        self.closed = True
+
+
+def request(method="GET", range_header=None, *, asgi_version="2.4"):
+    return Request({
+        "type": "http", "method": method, "scheme": "http", "path": "/api/preview",
+        "query_string": b"", "client": ("synthetic-client", 123),
+        "headers": [] if range_header is None else [(b"range", range_header.encode())],
+        "asgi": {"version": "3.0", "spec_version": asgi_version},
+    })
+
+
+async def consume(response):
+    chunks = [chunk async for chunk in response.body_iterator]
+    if response.background is not None:
+        await response.background()
+    return b"".join(chunks)
+
+
+@pytest.fixture
+def harness(monkeypatch, tmp_path):
+    store = JobStore(download_dir=tmp_path, cookie_upload_dir=tmp_path)
+    limiter = CapacityLimiter(4)
+    clients = []
+    monkeypatch.setattr(preview, "STORE", store)
+    monkeypatch.setattr(preview, "PREVIEW_ADMISSION", limiter)
+    monkeypatch.setattr(preview, "PREVIEW_RATE", SlidingWindowRateLimiter(1000))
+    monkeypatch.setattr(preview, "_ACTIVE_PREVIEWS", set())
+
+    def install(handler):
+        def new_client(**kwargs):
+            client = policy_async_client(transport=httpx.MockTransport(handler), **kwargs)
+            clients.append(client)
+            return client
+        monkeypatch.setattr(preview, "policy_async_client", new_client)
+
+    def cookie_file(name, rows):
+        path = tmp_path / f"{name}.txt"
+        path.write_text("# Netscape HTTP Cookie File\n" + rows)
+        return str(path)
+
+    def job(url="https://media.test/video.mp4", **extra):
+        return store.create(
+            page_url="https://www.douyin.com/video/7321000000000000001",
+            title="Synthetic", ext="mp4", filesize=None, thumbnail=None,
+            extractor="share-page", platform="Douyin", direct_url=url, extra=extra,
+        )
+
+    yield SimpleNamespace(
+        install=install, cookie_file=cookie_file, job=job, clients=clients, limiter=limiter,
+    )
+    asyncio.run(preview.close_client())
+
+
+def cookies_seen(request):
+    raw = request.headers.get("cookie", "")
+    return set(raw.split("; ")) if raw else set()
+
+
+def test_redirects_recheck_host_path_secure_and_response_cookies(harness):
+    cookiefile = harness.cookie_file("scoped", (
+        ".media.test\tTRUE\t/\tFALSE\t4102444800\tdomain\tfake-root\n"
+        "media.test\tFALSE\t/\tFALSE\t4102444800\thost\tfake-host\n"
+        "media.test\tFALSE\t/private\tFALSE\t4102444800\tprivate\tfake-private\n"
+        ".media.test\tTRUE\t/\tTRUE\t4102444800\tsecure\tfake-secure\n"
+    ))
+    urls = [
+        "https://media.test/private/start", "https://media.test/public/next",
+        "https://sub.media.test/next", "http://media.test/public/next",
+        "https://unrelated.test/next", "https://media.test/private/final",
+    ]
+    seen = []
+    stream = TrackedStream()
+
+    def handler(req):
+        index = len(seen)
+        seen.append((str(req.url), cookies_seen(req)))
+        if index + 1 < len(urls):
+            headers = {"Location": urls[index + 1]}
+            if index == 0:
+                headers["Set-Cookie"] = "fresh=fake-response; Path=/private; Secure"
+            return httpx.Response(302, headers=headers)
+        return httpx.Response(200, stream=stream)
+
+    harness.install(handler)
+    item = harness.job(urls[0], cookiefile=cookiefile, http_headers={"cOoKiE": "unscoped=must-not-leak"})
+
+    async def scenario():
+        response = await preview.preview(request(), item.id)
+        assert harness.limiter.active == 1
+        assert await consume(response) == MP4
+        assert stream.closed and harness.clients[0].is_closed
+        assert harness.limiter.active == 0
+
+    asyncio.run(scenario())
+    root = {"domain=fake-root", "host=fake-host"}
+    assert seen == list(zip(urls, [
+        root | {"private=fake-private", "secure=fake-secure"},
+        root | {"secure=fake-secure"},
+        {"domain=fake-root", "secure=fake-secure"},
+        root, set(),
+        root | {"private=fake-private", "secure=fake-secure", "fresh=fake-response"},
+    ]))
+
+
+def test_different_jobs_do_not_share_uploaded_or_response_cookies(harness):
+    file_a = harness.cookie_file("a", "media.test\tFALSE\t/\tTRUE\t4102444800\tsid\tfake-a\n")
+    file_b = harness.cookie_file("b", "media.test\tFALSE\t/\tTRUE\t4102444800\tsid\tfake-b\n")
+    seen = {}
+    streams = []
+
+    def handler(req):
+        name = req.url.params["job"]
+        seen[(name, req.url.path)] = cookies_seen(req)
+        if req.url.path == "/start":
+            return httpx.Response(302, headers={
+                "Location": f"https://media.test/final?job={name}",
+                "Set-Cookie": f"fresh=fake-{name}; Path=/; Secure",
+            })
+        stream = TrackedStream()
+        streams.append(stream)
+        return httpx.Response(200, stream=stream)
+
+    harness.install(handler)
+    items = [
+        harness.job("https://media.test/start?job=a", cookiefile=file_a),
+        harness.job("https://media.test/start?job=b", cookiefile=file_b),
+        harness.job("https://media.test/start?job=anonymous"),
+    ]
+
+    async def scenario():
+        # An unrelated ambient context must not supply cookies for the anonymous job.
+        with cookie_scope(CookieOpts(cookiefile=file_a)):
+            responses = await asyncio.gather(*(preview.preview(request(), item.id) for item in items))
+        assert harness.limiter.active == 3
+        assert len({id(client) for client in harness.clients}) == 3
+        assert await asyncio.gather(*(consume(response) for response in responses)) == [MP4] * 3
+        assert all(client.is_closed for client in harness.clients)
+        assert all(stream.closed for stream in streams)
+        assert harness.limiter.active == 0
+
+    asyncio.run(scenario())
+    for name in ("a", "b", "anonymous"):
+        initial = {f"sid=fake-{name}"} if name != "anonymous" else set()
+        assert seen[(name, "/start")] == initial
+        assert seen[(name, "/final")] == initial | {f"fresh=fake-{name}"}
+
+
+def test_head_uses_preview_target_and_closes_upstream(harness):
+    stream = TrackedStream(b"x")
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        return httpx.Response(206, headers={"Content-Range": "bytes 0-0/1234", "Content-Length": "1"}, stream=stream)
+
+    harness.install(handler)
+    item = harness.job("https://media.test/wrong.mp4", preview_direct_url="https://media.test/preview.mp4")
+
+    async def scenario():
+        response = await preview.preview(request("HEAD"), item.id)
+        assert response.status_code == 200
+        assert response.headers["content-length"] == "1234"
+        assert "content-range" not in response.headers
+        assert stream.closed and harness.clients[0].is_closed
+        assert harness.limiter.active == 0
+
+    asyncio.run(scenario())
+    assert str(seen[0].url) == "https://media.test/preview.mp4"
+    assert seen[0].method == "GET" and seen[0].headers["range"] == "bytes=0-0"
+    assert seen[0].headers["accept-encoding"] == "identity"
+
+
+@pytest.mark.parametrize("kind", ["status", "oversized", "connect", "cookiefile"])
+def test_upstream_errors_close_clients_and_release_lease(harness, tmp_path, kind):
+    stream = TrackedStream()
+
+    def handler(req):
+        if kind == "connect":
+            raise httpx.ConnectError("synthetic failure", request=req)
+        headers = {"Content-Length": str(preview.MAX_PREVIEW_BYTES + 1)} if kind == "oversized" else {}
+        return httpx.Response(403 if kind == "status" else 200, headers=headers, stream=stream)
+
+    harness.install(handler)
+    extra = {}
+    if kind == "cookiefile":
+        path = tmp_path / "oversized.txt"
+        path.write_bytes(b"#" * (MAX_COOKIE_FILE_BYTES + 1))
+        extra["cookiefile"] = str(path)
+    item = harness.job(**extra)
+
+    async def scenario():
+        with pytest.raises(HTTPException) as error:
+            await preview.preview(request(), item.id)
+        assert error.value.status_code == 502
+        assert harness.limiter.active == 0
+        assert all(client.is_closed for client in harness.clients)
+        if kind not in {"connect", "cookiefile"}:
+            assert stream.closed
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("kind,status", [("unavailable", 415), ("blocked", 403), ("range", 416)])
+def test_rejected_preview_releases_lease_without_opening_client(harness, kind, status):
+    def unexpected(req):
+        raise AssertionError("Rejected previews must not contact an upstream")
+
+    harness.install(unexpected)
+    item = harness.job(
+        "https://www.netflix.com/title/1" if kind == "blocked" else "https://media.test/video.mp4",
+        preview_available=False if kind == "unavailable" else True,
+        cookies_from_browser="chrome" if kind == "unavailable" else None,
+    )
+
+    async def scenario():
+        req = request(range_header="bytes=9-1" if kind == "range" else None)
+        if kind == "unavailable":
+            response = await preview.preview(req, item.id)
+            assert response.status_code == status
+        else:
+            with pytest.raises(HTTPException) as error:
+                await preview.preview(req, item.id)
+            assert error.value.status_code == status
+        assert harness.limiter.active == 0 and harness.clients == []
+
+    asyncio.run(scenario())
+
+
+def test_cancellation_while_opening_upstream_closes_client(harness):
+    async def scenario():
+        entered = asyncio.Event()
+
+        async def handler(req):
+            entered.set()
+            await asyncio.Event().wait()
+
+        harness.install(handler)
+        item = harness.job()
+        task = asyncio.create_task(preview.preview(request(), item.id))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert harness.clients[0].is_closed and harness.limiter.active == 0
+
+    asyncio.run(scenario())
+
+
+def test_cancellation_while_streaming_closes_response_and_client(harness):
+    async def scenario():
+        entered = asyncio.Event()
+
+        class BlockingStream(TrackedStream):
+            async def __aiter__(self):
+                entered.set()
+                await asyncio.Event().wait()
+                yield b"unreachable"
+
+        stream = BlockingStream()
+        harness.install(lambda req: httpx.Response(200, stream=stream))
+        response = await preview.preview(request(), harness.job().id)
+        task = asyncio.create_task(consume(response))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert stream.closed and harness.clients[0].is_closed
+        assert harness.limiter.active == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_asgi_disconnect_or_header_send_failure_always_closes_upstream(harness, disconnect):
+    async def scenario():
+        stream = TrackedStream()
+        harness.install(lambda req: httpx.Response(200, stream=stream))
+        req = request(asgi_version="2.3" if disconnect else "2.4")
+        response = await preview.preview(req, harness.job().id)
+
+        async def receive():
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if not disconnect:
+                raise OSError("synthetic disconnected socket")
+            await asyncio.sleep(0)
+
+        if disconnect:
+            await response(req.scope, receive, send)
+        else:
+            with pytest.raises(Exception):
+                await response(req.scope, receive, send)
+        assert stream.closed and harness.clients[0].is_closed
+        assert harness.limiter.active == 0
+
+    asyncio.run(scenario())

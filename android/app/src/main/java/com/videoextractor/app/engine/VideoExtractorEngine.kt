@@ -59,13 +59,17 @@ class VideoExtractorEngine(private val appContext: Context) {
             }
         }
 
-        val checkedFastResult = fastResult?.let(ExtractionUrlPolicy::enforce)
+        val checkedFastResult = fastResult?.let {
+            onStageUpdate("正在检查候选视频地址…")
+            withContext(Dispatchers.IO) { MediaVerifier.verify(it) }
+        }
         when (checkedFastResult) {
             is ExtractResult.Success -> {
                 if (UrlUtils.isHttpsUrl(checkedFastResult.video.directUrl)) return checkedFastResult
             }
             is ExtractResult.NoVideo,
             is ExtractResult.Blocked -> return checkedFastResult
+            is ExtractResult.Failure -> if (!checkedFastResult.allowBrowserFallback) return checkedFastResult
             else -> Unit
         }
 
@@ -73,12 +77,16 @@ class VideoExtractorEngine(private val appContext: Context) {
         onStageUpdate("直连未命中，正在启动内置 WebView 嗅探…")
         val sniffResult = webViewSniffer.sniff(resolvedUrl)
         if (sniffResult != null) {
-            return ExtractionUrlPolicy.enforce(sniffResult)
+            onStageUpdate("正在检查嗅探到的视频地址…")
+            val checked = withContext(Dispatchers.IO) { MediaVerifier.verify(sniffResult) }
+            if (checked !is ExtractResult.Failure) return checked
+            return checked
         }
 
         if (checkedFastResult is ExtractResult.NeedsAuth) {
             return checkedFastResult
         }
+        if (checkedFastResult is ExtractResult.Failure) return checkedFastResult
 
         return ExtractResult.Failure(
             message = "自动解析未能提取到直链。你可以点击下方「内置浏览器打开」，在页面加载播放或登录后自动嗅探。",

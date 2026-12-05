@@ -147,7 +147,7 @@ fun InteractiveWebViewDialog(
                     ) {
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text(
-                                text = "已嗅探到 ${video.platform} 视频",
+                                text = "已捕获 ${video.platform} 视频候选，请预览确认",
                                 color = SuccessGreen,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
@@ -222,7 +222,6 @@ fun InteractiveWebViewDialog(
                                             ?: SniffHelper.defaultRefererFor(initialUrl)
                                     }
                                     val cookies = HttpClients.webViewCookiesFor(clean)
-                                        ?: if (UrlUtils.sameSite(clean, initialUrl)) HttpClients.webViewCookiesFor(initialUrl) else null
                                     if (!cookies.isNullOrBlank()) {
                                         headers["Cookie"] = cookies
                                     }
@@ -253,6 +252,7 @@ fun InteractiveWebViewDialog(
                                                 }
                                             }
                                             "mtop" -> {
+                                                if (!UrlUtils.isXianyu(initialUrl)) return@SnifferJsBridge
                                                 try {
                                                     val json = JSONObject(value)
                                                     val vq = XianyuExtractor.parseVideoQuery(json)

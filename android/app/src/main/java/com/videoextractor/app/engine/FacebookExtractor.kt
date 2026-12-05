@@ -12,37 +12,38 @@ import okhttp3.Request
  * Extracts `browser_native_hd_url` / `playable_url_quality_hd` / `browser_native_sd_url` / `og:video`.
  */
 object FacebookExtractor {
-    private val HD_PATTERNS = listOf(
-        Regex(""""browser_native_hd_url"\s*:\s*"(https?:[^"]+)""""),
-        Regex(""""playable_url_quality_hd"\s*:\s*"(https?:[^"]+)""""),
-        Regex(""""hd_src_no_ratelimit"\s*:\s*"(https?:[^"]+)""""),
-        Regex(""""hd_src"\s*:\s*"(https?:[^"]+)""""),
-    )
-    private val SD_PATTERNS = listOf(
-        Regex(""""browser_native_sd_url"\s*:\s*"(https?:[^"]+)""""),
-        Regex(""""playable_url"\s*:\s*"(https?:[^"]+)""""),
-        Regex(""""sd_src_no_ratelimit"\s*:\s*"(https?:[^"]+)""""),
-        Regex(""""sd_src"\s*:\s*"(https?:[^"]+)""""),
-    )
+    private val MEDIA_FIELDS = listOf("browser_native_hd_url", "playable_url_quality_hd", "hd_src_no_ratelimit", "hd_src",
+        "browser_native_sd_url", "playable_url", "sd_src_no_ratelimit", "sd_src")
+    private val ID_FIELDS = listOf("id", "video_id", "videoId")
     private val OG_VIDEO_RE = Regex("""<meta[^>]+property=["']og:video(?::secure_url)?["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val OG_TITLE_RE = Regex("""<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val OG_IMAGE_RE = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val OG_URL_RE = Regex("""<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 
     fun parseHtml(html: String, pageUrl: String): ExtractResult? {
-        val rawDirect = HD_PATTERNS.firstNotNullOfOrNull { it.find(html)?.groupValues?.getOrNull(1) }
-            ?: SD_PATTERNS.firstNotNullOfOrNull { it.find(html)?.groupValues?.getOrNull(1) }
-            ?: OG_VIDEO_RE.find(html)?.groupValues?.getOrNull(1)
+        val videoId = UrlUtils.facebookVideoIdOf(pageUrl) ?: return null
+        if (TargetItemSelector.hasLoginWall(html)) {
+            return ExtractResult.NeedsAuth(
+                platform = "Facebook", pageUrl = pageUrl,
+                message = "Facebook 返回登录页面，可在内置浏览器中登录后重试",
+            )
+        }
+        if (TargetItemSelector.hasUnavailablePage(html)) return null
+        val metadataId = OG_URL_RE.find(html)?.groupValues?.getOrNull(1)?.let(UrlUtils::facebookVideoIdOf)
+        if (metadataId != null && metadataId != videoId) return null
+        val roots = TargetItemSelector.scriptObjects(html)
+        val matching = roots.firstNotNullOfOrNull { TargetItemSelector.find(it, videoId, ID_FIELDS) }
+        val explicit = roots.flatMap { root ->
+            listOfNotNull(root.optJSONObject("video"), root.optJSONObject("data")?.optJSONObject("video"))
+        }.filter { node ->
+            MEDIA_FIELDS.any(node::has) && TargetItemSelector.matchesOrMissing(node, videoId, ID_FIELDS)
+        }.singleOrNull()
+        val media = matching ?: explicit
+        val rawDirect = media?.let { TargetItemSelector.mediaUrl(it, MEDIA_FIELDS, videoId, ID_FIELDS) }
+            ?: if (metadataId == videoId) OG_VIDEO_RE.find(html)?.groupValues?.getOrNull(1) else null
 
         val direct = DouyinExtractor.normalizeUrl(rawDirect)
         if (direct == null) {
-            val low = html.lowercase()
-            if (low.contains("login_form") || low.contains("/login/?next=")) {
-                return ExtractResult.NeedsAuth(
-                    platform = "Facebook",
-                    pageUrl = pageUrl,
-                    message = "Facebook 需要登录后查看，可点击「内置浏览器打开」在本机登录后嗅探",
-                )
-            }
             return null
         }
         val title = OG_TITLE_RE.find(html)?.groupValues?.getOrNull(1)?.trim()?.ifBlank { null } ?: "Facebook 视频"
@@ -79,7 +80,11 @@ object FacebookExtractor {
         return try {
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                parseHtml(resp.body?.string().orEmpty(), resp.request.url.toString())
+                val finalUrl = resp.request.url.toString()
+                val requestedId = UrlUtils.facebookVideoIdOf(url)
+                val finalId = UrlUtils.facebookVideoIdOf(finalUrl)
+                if (requestedId != null && finalId != null && requestedId != finalId) return null
+                parseHtml(resp.body?.string().orEmpty(), if (requestedId != null) url else finalUrl)
             }
         } catch (_: Exception) {
             null

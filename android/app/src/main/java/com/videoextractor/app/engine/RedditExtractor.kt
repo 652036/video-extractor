@@ -55,14 +55,27 @@ object RedditExtractor {
 
             val fallbackMp4 = DouyinExtractor.normalizeUrl(redditVideo.optString("fallback_url"))
             val hlsUrl = DouyinExtractor.normalizeUrl(redditVideo.optString("hls_url"))
-            val hasAudio = redditVideo.optBoolean("has_audio", false)
+            // Reddit's fallback_url is normally a video-only DASH representation.
+            // A missing has_audio field does NOT establish that the original was silent.
+            val audioFlag = redditVideo.opt("has_audio")
+            val hasAudio = audioFlag == true
+            val explicitlySilent = audioFlag == false || (!hasAudio && redditVideo.opt("is_gif") == true)
 
-            val chosen = fallbackMp4 ?: hlsUrl ?: continue
-            val ext = if (chosen.lowercase().contains(".m3u8")) "m3u8" else "mp4"
+            // The HLS master can describe both audio and video, making it the useful
+            // preview when we cannot safely save a complete progressive file.
+            val chosen = if (explicitlySilent) fallbackMp4 ?: hlsUrl else hlsUrl ?: fallbackMp4
+            if (chosen == null) continue
+            val ext = if (chosen == hlsUrl) "m3u8" else "mp4"
+            val restriction = when {
+                ext == "m3u8" -> "已取得 Reddit HLS 播放流，可预览或复制链接；当前版本尚不支持合并音视频保存"
+                hasAudio -> "当前只取得 Reddit 视频轨，缺少原帖音频；可预览画面，暂不能保存完整视频"
+                !explicitlySilent -> "无法确认 Reddit 音轨是否完整；可预览画面，暂不能保存，避免丢失音频"
+                else -> null
+            }
 
             return ExtractResult.Success(
                 ExtractedVideo(
-                    title = if (hasAudio && ext == "mp4") "$title (仅视频轨)" else title,
+                    title = title,
                     directUrl = chosen,
                     pageUrl = pageUrl,
                     platform = "Reddit",
@@ -70,6 +83,7 @@ object RedditExtractor {
                     ext = ext,
                     thumbnailUrl = thumb,
                     headers = mapOf("User-Agent" to HttpClients.DESKTOP_UA),
+                    downloadRestriction = restriction,
                 )
             )
         }

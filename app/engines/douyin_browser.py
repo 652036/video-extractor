@@ -15,12 +15,16 @@ No user cookies, no VIP/DRM, no login.
 from __future__ import annotations
 
 import logging
+import os
+import shutil
 import threading
 import time
+from pathlib import Path
 from urllib.parse import urlparse
 
 from ..config import MOBILE_UA, ROOT, UA
 from ..network import enforce_playwright_route, policy_client
+from ..media_content import media_kind
 from ..urls import aweme_id_of, is_douyin
 from ..util import platform_of
 
@@ -110,15 +114,38 @@ def _rank(url: str) -> tuple:
 
 
 def _is_mp4(status: int, content_type: str, body: bytes) -> bool:
-    if status not in (200, 206):
-        return False
-    ct = (content_type or "").lower()
-    if "json" in ct or "text/" in ct or "html" in ct:
-        return False
-    if "video/" in ct:
+    return status in (200, 206) and media_kind(body or b"", content_type) in {"mp4", "webm"}
+
+
+def _browser_installed() -> bool:
+    """Do not advertise a usable browser just because the Python package imports."""
+    if any(shutil.which(name) for name in ("google-chrome", "google-chrome-stable")):
         return True
-    blob = body or b""
-    return blob[4:8] == b"ftyp" or blob[:3] == b"\x1aE\xdf"
+    chrome_paths = [Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")]
+    for variable in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+        if os.environ.get(variable):
+            chrome_paths.append(Path(os.environ[variable]) / "Google/Chrome/Application/chrome.exe")
+    if any(path.is_file() for path in chrome_paths):
+        return True
+    roots = [Path.home() / ".cache/ms-playwright", Path.home() / "Library/Caches/ms-playwright"]
+    custom = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    if custom and custom != "0":
+        roots = [Path(custom)]
+    if os.environ.get("LOCALAPPDATA"):
+        roots.append(Path(os.environ["LOCALAPPDATA"]) / "ms-playwright")
+    try:
+        import playwright
+        roots.append(Path(playwright.__file__).parent / "driver/package/.local-browsers")
+    except (ImportError, TypeError):
+        pass
+    patterns = (
+        "chromium-*/chrome-linux*/chrome", "chromium-*/chrome-win*/chrome.exe",
+        "chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium",
+        "chromium_headless_shell-*/chrome-linux*/headless_shell",
+        "chromium_headless_shell-*/chrome-headless-shell-linux*/chrome-headless-shell",
+        "chromium_headless_shell-*/chrome-headless-shell-win*/chrome-headless-shell.exe",
+    )
+    return any(path.is_file() for root in roots for pattern in patterns for path in root.glob(pattern))
 
 
 def _verify_httpx(url: str) -> bool:
@@ -273,7 +300,7 @@ class DouyinBrowserEngine:
             from playwright.sync_api import sync_playwright  # noqa: F401
         except Exception:
             return False
-        return True
+        return _browser_installed()
 
     def version(self) -> str:
         try:

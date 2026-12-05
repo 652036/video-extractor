@@ -12,20 +12,35 @@ import okhttp3.Request
  * Falls back to NeedsAuth / WebView sniffer when Instagram gates content behind login.
  */
 object InstagramExtractor {
-    private val VIDEO_URL_RE = Regex(""""video_url"\s*:\s*"(https?:[^"]+)"""")
-    private val PLAYABLE_HD_RE = Regex(""""playable_url_quality_hd"\s*:\s*"(https?:[^"]+)"""")
-    private val PLAYABLE_RE = Regex(""""playable_url"\s*:\s*"(https?:[^"]+)"""")
-    private val CONTENT_URL_RE = Regex(""""contentUrl"\s*:\s*"(https?:[^"]+\.mp4[^"]*)"""")
+    private val MEDIA_FIELDS = listOf("playable_url_quality_hd", "video_url", "playable_url", "contentUrl")
+    private val ID_FIELDS = listOf("shortcode", "code")
     private val OG_VIDEO_RE = Regex("""<meta[^>]+property=["']og:video["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val OG_TITLE_RE = Regex("""<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
     private val OG_IMAGE_RE = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+    private val OG_URL_RE = Regex("""<meta[^>]+property=["']og:url["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
 
     fun parseHtml(html: String, pageUrl: String): ExtractResult? {
-        val rawDirect = PLAYABLE_HD_RE.find(html)?.groupValues?.getOrNull(1)
-            ?: VIDEO_URL_RE.find(html)?.groupValues?.getOrNull(1)
-            ?: PLAYABLE_RE.find(html)?.groupValues?.getOrNull(1)
-            ?: CONTENT_URL_RE.find(html)?.groupValues?.getOrNull(1)
-            ?: OG_VIDEO_RE.find(html)?.groupValues?.getOrNull(1)
+        val shortcode = UrlUtils.instagramShortcodeOf(pageUrl) ?: return null
+        if (TargetItemSelector.hasLoginWall(html)) {
+            return ExtractResult.NeedsAuth(
+                platform = "Instagram", pageUrl = pageUrl,
+                message = "Instagram 返回登录页面，可在内置浏览器中登录后重试",
+            )
+        }
+        if (TargetItemSelector.hasUnavailablePage(html)) return null
+        val metadataCode = OG_URL_RE.find(html)?.groupValues?.getOrNull(1)?.let(UrlUtils::instagramShortcodeOf)
+        if (metadataCode != null && metadataCode != shortcode) return null
+        val roots = TargetItemSelector.scriptObjects(html)
+        val matching = roots.firstNotNullOfOrNull { TargetItemSelector.find(it, shortcode, ID_FIELDS) }
+        val explicit = roots.flatMap { root ->
+            listOfNotNull(
+                root.optJSONObject("graphql")?.optJSONObject("shortcode_media"),
+                root.optJSONObject("data")?.optJSONObject("xdt_shortcode_media"),
+            )
+        }.filter { TargetItemSelector.matchesOrMissing(it, shortcode, ID_FIELDS) }.singleOrNull()
+        val media = matching ?: explicit
+        val rawDirect = media?.let { TargetItemSelector.mediaUrl(it, MEDIA_FIELDS, shortcode, ID_FIELDS) }
+            ?: if (metadataCode == shortcode) OG_VIDEO_RE.find(html)?.groupValues?.getOrNull(1) else null
 
         val direct = DouyinExtractor.normalizeUrl(rawDirect)
         if (direct != null) {
@@ -47,14 +62,6 @@ object InstagramExtractor {
             )
         }
 
-        val low = html.lowercase()
-        if (low.contains("/accounts/login/") || low.contains("login_required")) {
-            return ExtractResult.NeedsAuth(
-                platform = "Instagram",
-                pageUrl = pageUrl,
-                message = "Instagram 需要登录后查看，可点击「内置浏览器打开」在本机登录后直接嗅探",
-            )
-        }
         return null
     }
 
@@ -83,7 +90,12 @@ object InstagramExtractor {
             val res = try {
                 client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) null
-                    else parseHtml(resp.body?.string().orEmpty(), url)
+                    else {
+                        val finalUrl = resp.request.url.toString()
+                        val finalCode = UrlUtils.instagramShortcodeOf(finalUrl)
+                        if (shortcode != null && finalCode != null && shortcode != finalCode) null
+                        else parseHtml(resp.body?.string().orEmpty(), if (shortcode != null) url else finalUrl)
+                    }
                 }
             } catch (_: Exception) {
                 null
