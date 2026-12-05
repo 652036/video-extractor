@@ -90,7 +90,18 @@ jobs:
         if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANDROID_EVENT: ${{ github.event_name }}
           TARGET_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
         run: |
+          # Publishing a draft with its verified APK must not replace that package.
+          if [ "$ANDROID_EVENT" = release ]; then
+            assets=$(gh release view "$TARGET_TAG" --json assets --jq '.assets[].name')
+            if grep -Fxq video-extractor-android.apk <<< "$assets"; then
+              echo "The release already has a verified-by-uploader APK; leaving it unchanged."
+              exit 0
+            fi
+            gh release upload "$TARGET_TAG" app/build/outputs/apk/release/video-extractor-android.apk
+            exit 0
+          fi
           gh release upload "$TARGET_TAG" \
             app/build/outputs/apk/release/video-extractor-android.apk --clobber

@@ -3,6 +3,8 @@ package com.videoextractor.app.engine
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -16,6 +18,8 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.model.ExtractResult
@@ -121,6 +125,7 @@ object SniffHelper {
         UrlUtils.isXiaohongshu(pageUrl) -> XiaohongshuExtractor.parseHtml(html, pageUrl)
         UrlUtils.isInstagram(pageUrl) -> InstagramExtractor.parseHtml(html, pageUrl)
         UrlUtils.isFacebook(pageUrl) -> FacebookExtractor.parseHtml(html, pageUrl)
+        UrlUtils.isXTwitter(pageUrl) -> XWebCapture.parseHtml(html, pageUrl)
         else -> null
     }
 
@@ -257,12 +262,18 @@ class WebViewSniffer(private val appContext: Context) {
 
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun sniff(canonicalUrl: String, timeoutMs: Long = 18_000L): ExtractResult? {
-        val targetUrl = SniffHelper.buildSniffTargetUrl(canonicalUrl)
+        val isX = UrlUtils.isXTwitter(canonicalUrl)
+        val targetUrl = if (isX) {
+            val id = UrlUtils.tweetIdOf(canonicalUrl) ?: return null
+            val media = UrlUtils.tweetMediaIndexOf(canonicalUrl)?.let { "/video/$it" }.orEmpty()
+            "https://x.com/i/status/$id$media"
+        } else SniffHelper.buildSniffTargetUrl(canonicalUrl)
         if (!UrlUtils.isHttpsUrl(targetUrl)) return null
         UrlUtils.checkBlocked(targetUrl)?.let { return ExtractResult.Blocked(it) }
         val platform = UrlUtils.platformOf(canonicalUrl)
         val deferred = CompletableDeferred<ExtractResult?>()
         var webView: WebView? = null
+        val xHandler = if (isX) Handler(Looper.getMainLooper()) else null
 
         return try {
             withContext(Dispatchers.Main) {
@@ -380,7 +391,32 @@ class WebViewSniffer(private val appContext: Context) {
                         }
                     }
                 }
-                wv.addJavascriptInterface(bridge, "VEBridge")
+                // X capture is read back only from the trusted main frame, not the all-frame bridge.
+                val xDocumentStart = isX && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+                if (xDocumentStart) {
+                    WebViewCompat.addDocumentStartJavaScript(wv, XWebCapture.OBSERVE_JS, XWebCapture.origins)
+                }
+                if (!isX) wv.addJavascriptInterface(bridge, "VEBridge")
+
+                var xPollStarted = false
+                fun pollX() {
+                    if (deferred.isCompleted || !XWebCapture.isTargetPage(canonicalUrl, wv.url)) {
+                        xPollStarted = false
+                        return
+                    }
+                    wv.evaluateJavascript("window.__veXDrain ? window.__veXDrain() : ''") { raw ->
+                        if (deferred.isCompleted || !XWebCapture.isTargetPage(canonicalUrl, wv.url)) {
+                            xPollStarted = false
+                            return@evaluateJavascript
+                        }
+                        if (!raw.isNullOrBlank() && raw.length <= XWebCapture.MAX_RESPONSE * 6 + 2) {
+                            val payload = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull()
+                            val result = payload?.takeIf { it.isNotEmpty() }?.let { XWebCapture.parseResponse(it, canonicalUrl) }
+                            if (result != null) deferred.complete(ExtractionUrlPolicy.enforce(result))
+                        }
+                        if (!deferred.isCompleted) xHandler?.postDelayed({ pollX() }, 300)
+                    }
+                }
 
                 wv.webChromeClient = object : WebChromeClient() {
                     override fun onReceivedTitle(view: WebView?, title: String?) {
@@ -453,7 +489,10 @@ class WebViewSniffer(private val appContext: Context) {
                             )
                             return
                         }
-                        view?.evaluateJavascript(SniffHelper.HOOK_JS, null)
+                        if (!isX) view?.evaluateJavascript(SniffHelper.HOOK_JS, null)
+                        else if (!xDocumentStart && XWebCapture.isTargetPage(canonicalUrl, url)) {
+                            view?.evaluateJavascript(XWebCapture.OBSERVE_JS, null)
+                        }
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
@@ -464,13 +503,21 @@ class WebViewSniffer(private val appContext: Context) {
                         } catch (_: Throwable) {
                             // ignore
                         }
-                        view?.evaluateJavascript(SniffHelper.HOOK_JS, null)
+                        if (isX) {
+                            if (!XWebCapture.isTargetPage(canonicalUrl, url)) return
+                            if (!xDocumentStart) view?.evaluateJavascript(XWebCapture.OBSERVE_JS, null)
+                            if (!xPollStarted) {
+                                xPollStarted = true
+                                pollX()
+                            }
+                        } else view?.evaluateJavascript(SniffHelper.HOOK_JS, null)
                         if (SniffHelper.requiresStructuredTarget(canonicalUrl) && !deferred.isCompleted) {
                             val parseUrl = SniffHelper.structuredPageUrl(canonicalUrl, url.orEmpty())
                             view?.evaluateJavascript(
                                 "(function(){return document.documentElement ? document.documentElement.outerHTML.slice(0,1000000) : '';})()",
                             ) { raw ->
                                 if (deferred.isCompleted || raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
+                                if (isX && !XWebCapture.isTargetPage(canonicalUrl, view?.url)) return@evaluateJavascript
                                 val html = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull()
                                     ?: return@evaluateJavascript
                                 val parsed = runCatching { SniffHelper.parseStructuredHtml(html, parseUrl) }.getOrNull()
@@ -554,9 +601,11 @@ class WebViewSniffer(private val appContext: Context) {
         } finally {
             withContext(NonCancellable + Dispatchers.Main.immediate) {
                 runCatching {
+                    xHandler?.removeCallbacksAndMessages(null)
+                    deferred.cancel()
                     webView?.apply {
                         stopLoading()
-                        removeJavascriptInterface("VEBridge")
+                        if (!isX) removeJavascriptInterface("VEBridge")
                         loadUrl("about:blank")
                         destroy()
                     }
