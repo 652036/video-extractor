@@ -14,10 +14,11 @@ object KuaishouExtractor {
         """window\.(?:__APOLLO_STATE__|INIT_STATE|__INITIAL_STATE__)\s*=\s*(\{.*?\})\s*;?\s*</script>""",
         RegexOption.DOT_MATCHES_ALL,
     )
-    private val MP4_RE = Regex("""https?://[^\s"'<>\\]+?\.mp4(?:\?[^\s"'<>\\]*)?""", RegexOption.IGNORE_CASE)
     private val REJECT_WORDS = listOf("preview", "watermark", "logo", "avatar", "head", "gif")
+    private val PHOTO_ID_KEYS = listOf("photoId", "photo_id", "id")
 
     fun parseShareHtml(html: String, pageUrl: String): ExtractResult? {
+        val targetId = UrlUtils.kuaishouIdOf(pageUrl) ?: return null
         var title = "快手视频"
         var cover: String? = null
         val candidates = mutableListOf<String>()
@@ -25,15 +26,14 @@ object KuaishouExtractor {
         for (m in STATE_RE.findAll(html)) {
             try {
                 val root = JSONObject(m.groupValues[1])
-                walkState(root, candidates, onTitle = { if (title == "快手视频") title = it }, onCover = { if (cover == null) cover = it })
+                val photo = TargetItemSelector.find(root, targetId, PHOTO_ID_KEYS) {
+                    listOf("photoUrl", "playUrl", "mp4Url", "srcNoMark", "video", "caption").any(it::has)
+                } ?: explicitDetailPhoto(root)?.takeIf {
+                    TargetItemSelector.matchesOrMissing(it, targetId, PHOTO_ID_KEYS)
+                } ?: continue
+                walkState(photo, candidates, onTitle = { if (title == "快手视频") title = it }, onCover = { if (cover == null) cover = it }, targetId = targetId)
             } catch (_: Exception) {
                 // ignore malformed state block
-            }
-        }
-
-        if (candidates.isEmpty()) {
-            for (m in MP4_RE.findAll(html)) {
-                DouyinExtractor.normalizeUrl(m.value)?.let { candidates.add(it) }
             }
         }
 
@@ -53,6 +53,11 @@ object KuaishouExtractor {
             )
         )
     }
+
+    private fun explicitDetailPhoto(root: JSONObject): JSONObject? =
+        root.optJSONObject("photo")
+            ?: root.optJSONObject("visionVideoDetail")?.optJSONObject("photo")
+            ?: root.optJSONObject("data")?.optJSONObject("visionVideoDetail")?.optJSONObject("photo")
 
     fun rankMediaUrls(urls: List<String>): List<String> {
         return urls
@@ -78,11 +83,14 @@ object KuaishouExtractor {
         out: MutableList<String>,
         onTitle: (String) -> Unit,
         onCover: (String) -> Unit,
+        targetId: String,
         depth: Int = 0,
     ) {
         if (obj == null || depth > 10) return
         when (obj) {
             is JSONObject -> {
+                if ((obj.has("photoId") || obj.has("photo_id") || (obj.has("id") && obj.has("caption"))) &&
+                    !TargetItemSelector.matchesOrMissing(obj, targetId, PHOTO_ID_KEYS)) return
                 for (k in listOf("caption", "title", "desc")) {
                     val v = obj.optString(k).trim()
                     if (v.length >= 2) onTitle(v)
@@ -99,12 +107,14 @@ object KuaishouExtractor {
                 }
                 val keys = obj.keys()
                 while (keys.hasNext()) {
-                    walkState(obj.opt(keys.next()), out, onTitle, onCover, depth + 1)
+                    val key = keys.next()
+                    if (key in setOf("recommendations", "recommend", "related", "relatedVideos")) continue
+                    walkState(obj.opt(key), out, onTitle, onCover, targetId, depth + 1)
                 }
             }
             is JSONArray -> {
                 for (i in 0 until minOf(obj.length(), 30)) {
-                    walkState(obj.opt(i), out, onTitle, onCover, depth + 1)
+                    walkState(obj.opt(i), out, onTitle, onCover, targetId, depth + 1)
                 }
             }
         }

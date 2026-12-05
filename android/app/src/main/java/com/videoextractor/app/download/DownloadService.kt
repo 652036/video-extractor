@@ -83,6 +83,14 @@ class DownloadService : Service() {
         private val pendingQueue = ConcurrentHashMap<Long, ExtractedVideo>()
 
         fun start(context: Context, video: ExtractedVideo) {
+            video.downloadUnavailableReason?.let { reason ->
+                // Reject preview-only results before starting a foreground service or
+                // disturbing an existing download. The downloader checks this again.
+                if (DownloadBus.state.value !is DownloadState.Downloading) {
+                    DownloadBus.setActive(video, DownloadState.Failed(reason))
+                }
+                return
+            }
             val gen = DownloadBus.currentGen.incrementAndGet()
             pendingQueue[gen] = video
             DownloadBus.setActive(

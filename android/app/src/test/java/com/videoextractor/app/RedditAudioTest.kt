@@ -1,0 +1,77 @@
+package com.videoextractor.app
+
+import com.videoextractor.app.engine.RedditExtractor
+import com.videoextractor.app.model.ExtractResult
+import com.videoextractor.app.model.ExtractedVideo
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class RedditAudioTest {
+    private val fallback = "https://v.redd.it/example/DASH_720.mp4"
+    private val hls = "https://v.redd.it/example/HLSPlaylist.m3u8"
+
+    private fun video(media: String): ExtractedVideo {
+        val parsed = JSONObject(media)
+        val json = """[{"data":{"children":[{"data":{"title":"Original title","secure_media":{"reddit_video":$parsed}}}]}}]"""
+        val result = RedditExtractor.parseListingJson(json, "https://www.reddit.com/r/test/comments/abc/demo/")
+        assertTrue(result is ExtractResult.Success)
+        return (result as ExtractResult.Success).video
+    }
+
+    @Test
+    fun audioVideoPostPrefersHlsPreviewOverSilentFallback() {
+        val result = video("""{"has_audio":true,"fallback_url":"$fallback","hls_url":"$hls"}""")
+        assertEquals(hls, result.directUrl)
+        assertEquals("Original title", result.title)
+        assertTrue(result.isHls)
+        assertFalse(result.canDownload)
+        assertNotNull(result.downloadUnavailableReason)
+    }
+
+    @Test
+    fun missingAudioFlagNeverAssumesOriginalWasSilent() {
+        val result = video("""{"fallback_url":"$fallback"}""")
+        assertEquals(fallback, result.directUrl)
+        assertFalse(result.canDownload)
+        assertTrue(result.downloadUnavailableReason.orEmpty().contains("音轨"))
+        val withHls = video("""{"fallback_url":"$fallback","hls_url":"$hls"}""")
+        assertEquals(hls, withHls.directUrl)
+        assertFalse(withHls.canDownload)
+    }
+
+    @Test
+    fun knownMissingAudioIsPreviewOnlyEvenWhenUrlIsMp4() {
+        val result = video("""{"has_audio":true,"fallback_url":"$fallback"}""")
+        assertFalse(result.isHls)
+        assertFalse(result.canDownload)
+        assertTrue(result.downloadUnavailableReason.orEmpty().contains("缺少原帖音频"))
+    }
+
+    @Test
+    fun explicitlySilentSourceCanSaveItsCompleteVideoTrack() {
+        for (flags in listOf("\"has_audio\":false", "\"is_gif\":true")) {
+            val result = video("""{$flags,"fallback_url":"$fallback","hls_url":"$hls"}""")
+            assertEquals(fallback, result.directUrl)
+            assertTrue(result.canDownload)
+        }
+    }
+
+    @Test
+    fun conflictingAudioFlagDoesNotAllowASilentSave() {
+        val result = video("""{"has_audio":true,"is_gif":true,"fallback_url":"$fallback","hls_url":"$hls"}""")
+        assertEquals(hls, result.directUrl)
+        assertFalse(result.canDownload)
+    }
+
+    @Test
+    fun extensionlessHlsIsStillPreviewOnly() {
+        val result = video("""{"has_audio":true,"hls_url":"https://v.redd.it/example/manifest?token=demo"}""")
+        assertEquals("m3u8", result.ext)
+        assertTrue(result.isHls)
+        assertFalse(result.canDownload)
+    }
+}

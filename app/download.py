@@ -20,6 +20,7 @@ from .config import (
 from .cookies import httpx_cookie_jar
 from .engines.ytdlp import YtDlpEngine
 from .jobs import Job, STORE
+from .media_content import media_kind
 from .network import ensure_allowed_url, policy_client
 from .resources import ResourceBusy
 from .urls import ytdlp_url
@@ -132,6 +133,7 @@ def _http_download(
     tmp = dest.with_suffix(dest.suffix + ".part")
     try:
         headers = _dl_headers(url, page_url, extra_headers=extra_headers)
+        headers["Accept-Encoding"] = "identity"
         cookies = httpx.Cookies(httpx_cookie_jar())
 
         def apply_cookie_scope(request: httpx.Request) -> None:
@@ -150,10 +152,15 @@ def _http_download(
         ) as client:
             with client.stream("GET", url) as resp:
                 resp.raise_for_status()
+                if resp.status_code != 200:
+                    # A fresh full download must not silently publish a partial response.
+                    raise ValueError("视频服务器未返回完整文件")
                 declared = resp.headers.get("content-length")
                 if declared and declared.isdigit() and int(declared) > max_bytes:
                     raise DownloadLimitExceeded("文件过大")
                 written = 0
+                prefix = bytearray()
+                checked_media = False
                 with tmp.open("wb") as fh:
                     for chunk in resp.iter_bytes(1024 * 64):
                         if time.monotonic() > deadline:
@@ -161,7 +168,18 @@ def _http_download(
                         written += len(chunk)
                         if written > max_bytes:
                             raise DownloadLimitExceeded("文件过大")
+                        if not checked_media:
+                            prefix.extend(chunk[:4096 - len(prefix)])
+                            if len(prefix) >= 32:
+                                kind = media_kind(bytes(prefix), resp.headers.get("content-type", ""))
+                                if kind not in {"mp4", "webm", "flv", "ogg"}:
+                                    raise ValueError("下载地址未返回单个视频文件")
+                                checked_media = True
                         fh.write(chunk)
+                if not checked_media and media_kind(bytes(prefix), resp.headers.get("content-type", "")) not in {"mp4", "webm", "flv", "ogg"}:
+                    raise ValueError("下载内容为空或不是视频文件")
+                if declared and declared.isdigit() and written != int(declared):
+                    raise ValueError("视频文件下载不完整")
         tmp.replace(dest)
         return dest
     except (DownloadLimitExceeded, DownloadTimedOut):

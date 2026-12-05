@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import json
+import html as html_lib
 import re
 import time
 from typing import Any
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import unquote, urljoin
 
 import httpx
 
 from ..config import MOBILE_UA, SHARE_TIMEOUT, UA
-from ..cookies import current, httpx_cookie_dict
+from ..cookies import current, httpx_cookie_jar
 from ..network import ensure_allowed_url, policy_client
 from ..urls import aweme_id_of, expand_share_url, is_douyin, is_kuaishou, photo_id_of
 
@@ -125,6 +126,43 @@ def _walk_find(obj: Any, pred, _depth: int = 0) -> Any:
     return None
 
 
+def _target_detail(blobs: list[Any], target_id: str | None, id_keys: tuple[str, ...], detail_keys: set[str], pred) -> dict | None:
+    """Prefer the requested item; accept legacy ID-less data only in a unique detail node.
+
+    Recommendation/feed/ad objects and arbitrary play-address fragments are never a fallback.
+    """
+    exact: list[dict] = []
+    legacy: list[dict] = []
+    visited = 0
+
+    def walk(obj: Any, path: tuple[str, ...] = (), depth: int = 0, conflicting_parent: bool = False) -> None:
+        nonlocal visited
+        visited += 1
+        if depth > 14 or visited > 2000:
+            return
+        if isinstance(obj, dict):
+            ids = [str(obj[key]) for key in id_keys if obj.get(key) is not None]
+            if pred(obj):
+                if target_id and ids and all(value == target_id for value in ids):
+                    exact.append(obj)
+                elif target_id and not ids and not conflicting_parent and path and path[-1] in detail_keys and not any(
+                    any(word in part.lower() for word in ("recommend", "related", "feed", "advert")) for part in path
+                ):
+                    legacy.append(obj)
+            for key, value in obj.items():
+                conflict = conflicting_parent or bool(target_id and ids and any(value != target_id for value in ids))
+                walk(value, (*path, key), depth + 1, conflict)
+        elif isinstance(obj, list):
+            for value in obj[:40]:
+                walk(value, path, depth + 1, conflicting_parent)
+
+    for blob in blobs:
+        walk(blob)
+    if exact:
+        return exact[0]
+    return legacy[0] if len(legacy) == 1 else None
+
+
 def _first_http(value: Any) -> str | None:
     if isinstance(value, str) and value.startswith("http"):
         return value
@@ -146,6 +184,24 @@ def _dewatermark(url: str) -> str:
     if not url:
         return url
     return url.replace("playwm", "play").replace("play_wm", "play")
+
+
+def _douyin_canonical_id(text: str) -> str | None:
+    """An unresolved share page's first link may be a recommendation, not its target."""
+    candidates: set[str] = set()
+    for tag in re.findall(r"<(?:meta|link)\b[^>]*>", text or "", re.I):
+        attrs = dict((key.lower(), html_lib.unescape(value)) for key, _, value in
+                     re.findall(r'''([\w:-]+)\s*=\s*(["'])(.*?)\2''', tag, re.S))
+        value = None
+        if attrs.get("property", attrs.get("name", "")).lower() == "og:url":
+            value = attrs.get("content")
+        elif attrs.get("rel", "").lower() == "canonical":
+            value = attrs.get("href")
+        if value and is_douyin(value):
+            target = aweme_id_of(value)
+            if target:
+                candidates.add(target)
+    return next(iter(candidates)) if len(candidates) == 1 else None
 
 
 def _ok(url: str, *, title: str, direct: str, extractor_key: str, platform: str, thumb=None) -> dict:
@@ -172,17 +228,32 @@ class _Resp:
         self.status_code = status_code
 
 
+def _share_client(*, cookies: httpx.Cookies | None = None, **kwargs) -> httpx.Client:
+    scoped = cookies if cookies is not None else httpx.Cookies(httpx_cookie_jar(current()))
+
+    def apply_cookie_scope(request: httpx.Request) -> None:
+        # HTTPX rebuilds redirect cookies with its default policy. Reapply the
+        # original jar so host-only, path and Secure restrictions survive.
+        request.headers.pop("Cookie", None)
+        scoped.set_cookie_header(request)
+
+    hooks = dict(kwargs.pop("event_hooks", {}) or {})
+    hooks["request"] = [*hooks.get("request", []), apply_cookie_scope]
+    return policy_client(cookies=scoped.jar, event_hooks=hooks, **kwargs)
+
+
 def _fetch(url: str, headers: dict, timeout: float = 8.0, client: httpx.Client | None = None):
     extras = {"Accept-Encoding": "gzip, deflate"}
-    merged = {**extras, **headers}
-    cookies = httpx_cookie_dict(current()) or None
+    # Caller headers must never override the scoped jar, including curl fallback.
+    merged = {**extras, **{key: value for key, value in headers.items() if key.lower() != "cookie"}}
+    cookies = client.cookies if client is not None else httpx.Cookies(httpx_cookie_jar(current()))
     last_err = None
     try:
         if client is not None:
             resp = client.get(url, headers=merged, timeout=timeout)
             resp.raise_for_status()
             return resp
-        with policy_client(follow_redirects=True, timeout=timeout, headers=merged, cookies=cookies) as c:
+        with _share_client(follow_redirects=True, timeout=timeout, headers=merged, cookies=cookies) as c:
             resp = c.get(url)
             resp.raise_for_status()
             return resp
@@ -192,16 +263,19 @@ def _fetch(url: str, headers: dict, timeout: float = 8.0, client: httpx.Client |
         from curl_cffi import requests as cf
 
         current_url = url
-        request_cookies = cookies
         for _ in range(5):
             ensure_allowed_url(current_url)
+            cookie_request = httpx.Request("GET", current_url)
+            cookies.set_cookie_header(cookie_request)
+            request_headers = dict(merged)
+            if cookie_header := cookie_request.headers.get("Cookie"):
+                request_headers["Cookie"] = cookie_header
             r = cf.get(
                 current_url,
                 impersonate="chrome131",
                 timeout=timeout,
                 allow_redirects=False,
-                headers=merged,
-                cookies=request_cookies,
+                headers=request_headers,
             )
             if r.status_code in {301, 302, 303, 307, 308}:
                 location = r.headers.get("location")
@@ -209,14 +283,6 @@ def _fetch(url: str, headers: dict, timeout: float = 8.0, client: httpx.Client |
                     raise RuntimeError("redirect missing Location")
                 next_url = urljoin(str(r.url), location)
                 ensure_allowed_url(next_url)
-                old_authority = urlparse(current_url)
-                new_authority = urlparse(next_url)
-                if (old_authority.scheme, old_authority.hostname, old_authority.port) != (
-                    new_authority.scheme,
-                    new_authority.hostname,
-                    new_authority.port,
-                ):
-                    request_cookies = None
                 current_url = next_url
                 continue
             if r.status_code >= 400:
@@ -258,16 +324,17 @@ def _extract_douyin(url: str) -> dict:
         if u and u not in pages:
             pages.append(u)
 
-    cookies = httpx_cookie_dict(current()) or None
-    with policy_client(follow_redirects=True, cookies=cookies) as client:
+    with _share_client(follow_redirects=True) as client:
         if not aid:
             try:
                 remain = max(2.0, min(6.0, deadline - time.monotonic()))
                 resp = _fetch(url, DOUYIN_HEADER_SETS[0], timeout=remain, client=client)
-                aid = aweme_id_of(str(resp.url)) or aweme_id_of(resp.text[:8000])
+                aid = aweme_id_of(str(resp.url)) or _douyin_canonical_id(resp.text)
                 add(str(resp.url))
-                parsed = _parse_douyin_html(str(resp.url), resp.text)
+                page = f"https://www.douyin.com/video/{aid}" if aid else str(resp.url)
+                parsed = _parse_douyin_html(page, resp.text)
                 if parsed:
+                    parsed["resolved_url"] = page
                     return parsed
             except Exception as exc:
                 errors.append(f"短链展开失败: {str(exc)[:120]}")
@@ -291,14 +358,16 @@ def _extract_douyin(url: str) -> dict:
                 except Exception as exc:
                     errors.append(f"{page}: {str(exc)[:100]}")
                     continue
-                parsed = _parse_douyin_html(str(resp.url), resp.text)
+                target = f"https://www.douyin.com/video/{aid}" if aid else str(resp.url)
+                parsed = _parse_douyin_html(target, resp.text)
                 if parsed:
+                    parsed["resolved_url"] = target
                     return parsed
                 errors.append(f"{page}: HTML 无 play_addr")
             if time.monotonic() >= deadline - 0.5:
                 break
     err = "；".join(dict.fromkeys(errors))[:240] or "iesdouyin 分享页未嵌入视频 JSON"
-    return {"ok": False, "error": err}
+    return {"ok": False, "error": err, "resolved_url": f"https://www.douyin.com/video/{aid}" if aid else url}
 
 
 def _parse_douyin_html(page: str, text: str) -> dict | None:
@@ -310,32 +379,11 @@ def _parse_douyin_html(page: str, text: str) -> dict | None:
         data = _loads(m.group(1))
         if data:
             blobs.append(data)
-    item = None
-    for data in blobs:
-        item = _walk_find(
-            data,
-            lambda o: isinstance(o, dict)
-            and isinstance(o.get("video"), dict)
-            and (
-                "play_addr" in (o.get("video") or {})
-                or "download_addr" in (o.get("video") or {})
-                or "playAddr" in (o.get("video") or {})
-            ),
-        )
-        if item:
-            break
-        lst = _walk_find(data, lambda o: isinstance(o, dict) and o.get("item_list"))
-        if isinstance(lst, dict) and lst.get("item_list"):
-            item = lst["item_list"][0]
-            break
-    if not isinstance(item, dict):
-        # last: any play_addr object in the HTML JSON-ish text
-        play = _walk_find(
-            blobs[0] if blobs else None,
-            lambda o: isinstance(o, dict) and (o.get("url_list") or o.get("urlList")) and (o.get("uri") or o.get("url_key")),
-        )
-        if isinstance(play, dict):
-            item = {"video": {"play_addr": play}, "desc": "douyin"}
+    item = _target_detail(
+        blobs, aweme_id_of(page), ("aweme_id", "awemeId", "id"),
+        {"item_list", "aweme_detail", "awemeDetail", "itemStruct"},
+        lambda o: isinstance(o.get("video"), dict) or bool(o.get("images")),
+    )
     if not isinstance(item, dict):
         return None
     video = item.get("video") or {}
@@ -381,14 +429,15 @@ def _extract_kuaishou(url: str) -> dict:
         if u and u not in pages:
             pages.append(u)
 
-    cookies = httpx_cookie_dict(current()) or None
-    with policy_client(follow_redirects=True, cookies=cookies) as client:
+    with _share_client(follow_redirects=True) as client:
         if not pid and time.monotonic() < deadline - 1.0:
             try:
                 resp = _fetch(url, KUAISHOU_HEADER_SETS[0], timeout=min(6.0, deadline - time.monotonic()), client=client)
                 pid = photo_id_of(str(resp.url))
-                parsed = _parse_kuaishou_html(str(resp.url), resp.text)
+                target = f"https://www.kuaishou.com/short-video/{pid}" if pid else str(resp.url)
+                parsed = _parse_kuaishou_html(target, resp.text)
                 if parsed:
+                    parsed["resolved_url"] = target
                     return parsed
                 add(str(resp.url))
             except Exception as exc:
@@ -411,14 +460,16 @@ def _extract_kuaishou(url: str) -> dict:
                 except Exception as exc:
                     errors.append(f"{page}: {str(exc)[:120]}")
                     continue
-                parsed = _parse_kuaishou_html(str(resp.url), resp.text)
+                target = f"https://www.kuaishou.com/short-video/{pid}" if pid else str(resp.url)
+                parsed = _parse_kuaishou_html(target, resp.text)
                 if parsed:
+                    parsed["resolved_url"] = target
                     return parsed
                 errors.append(f"{page}: 无 CDN 地址")
             if time.monotonic() >= deadline - 0.5:
                 break
     err = "；".join(dict.fromkeys(errors))[:240] or "快手分享页未找到播放地址"
-    return {"ok": False, "error": err}
+    return {"ok": False, "error": err, "resolved_url": f"https://www.kuaishou.com/short-video/{pid}" if pid else expanded}
 
 
 def _url_from_adaptation_sets(sets: Any) -> str | None:
@@ -457,20 +508,12 @@ def _parse_kuaishou_html(page: str, text: str) -> dict | None:
         if data:
             blobs.append(data)
 
-    photo = None
-    for data in blobs:
-        photo = _walk_find(
-            data,
-            lambda o: isinstance(o, dict)
-            and (
-                o.get("__typename") == "VisionVideoDetailPhoto"
-                or o.get("mainMvUrls")
-                or o.get("photoUrl")
-                or o.get("photoH265Url")
-            ),
-        )
-        if photo:
-            break
+    photo = _target_detail(
+        blobs, photo_id_of(page), ("photoId", "photo_id", "id"),
+        {"photo", "photoDetail", "videoDetailPhoto"},
+        lambda o: bool(o.get("__typename") == "VisionVideoDetailPhoto" or o.get("mainMvUrls")
+                       or o.get("photoUrl") or o.get("photoH265Url") or o.get("videoResource")),
+    )
     title = "kuaishou"
     cover = None
     direct = None
@@ -498,16 +541,6 @@ def _parse_kuaishou_html(page: str, text: str) -> dict | None:
                     direct = _url_from_adaptation_sets((j.get(codec) or {}).get("adaptationSet"))
                 if direct:
                     break
-
-    if not direct:
-        m = VIDEO_SRC_RE.search(text)
-        if m and m.group(1).startswith("http"):
-            direct = m.group(1)
-
-    if not direct:
-        candidates = _media_urls(text)
-        if candidates:
-            direct = candidates[0]
 
     if not direct:
         return None

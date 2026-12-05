@@ -9,17 +9,21 @@ import com.videoextractor.app.download.DownloadBus
 import com.videoextractor.app.download.DownloadService
 import com.videoextractor.app.download.MediaDownloader
 import com.videoextractor.app.engine.ExtractionUrlPolicy
+import com.videoextractor.app.engine.MediaVerifier
 import com.videoextractor.app.engine.SniffHelper
 import com.videoextractor.app.engine.VideoExtractorEngine
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class ExtractorUiState(
     val inputText: String = "",
@@ -126,8 +130,14 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
         }
 
         parseJob = viewModelScope.launch {
-            val outcome = engine.extract(raw) { stage ->
-                _state.update { it.copy(stageMessage = stage) }
+            val outcome = try {
+                engine.extract(raw) { stage ->
+                    _state.update { it.copy(stageMessage = stage) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                ExtractResult.Failure("解析遇到网络或页面响应错误，请稍后重试")
             }
             val elapsed = (System.currentTimeMillis() - startMs) / 1000.0
             _state.update {
@@ -149,6 +159,10 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         val video = (_state.value.result as? ExtractResult.Success)?.video ?: return
+        video.downloadUnavailableReason?.let {
+            showToast(it)
+            return
+        }
         // Release ExoPlayer preview before downloading so it doesn't compete for bandwidth or CDN slots.
         _state.update { it.copy(previewEnabled = false) }
         DownloadService.start(getApplication<Application>().applicationContext, video)
@@ -205,6 +219,7 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun onInteractiveVideoCaptured(video: ExtractedVideo) {
+        parseJob?.cancel()
         try {
             CookieManager.getInstance().flush()
         } catch (_: Throwable) {
@@ -213,19 +228,18 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
         if (_state.value.downloadState !is DownloadState.Downloading) {
             DownloadBus.resetIfNotDownloading()
         }
-        val checked = ExtractionUrlPolicy.enforce(ExtractResult.Success(video))
-        if (checked !is ExtractResult.Success) {
-            _state.update { it.copy(interactiveBrowserUrl = null, result = checked) }
-            return
-        }
         _state.update {
             it.copy(
                 interactiveBrowserUrl = null,
-                isParsing = false,
-                stageMessage = "",
-                result = checked,
+                isParsing = true,
+                stageMessage = "正在检查捕获的视频地址…",
+                result = null,
                 previewEnabled = false,
             )
+        }
+        parseJob = viewModelScope.launch {
+            val checked = withContext(Dispatchers.IO) { MediaVerifier.verify(ExtractResult.Success(video)) }
+            _state.update { it.copy(isParsing = false, stageMessage = "", result = checked) }
         }
     }
 

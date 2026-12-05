@@ -94,7 +94,9 @@ winget install --id Gyan.FFmpeg -e
 | `GET` | `/api/engines` | 查看已启用引擎列表 |
 | `GET` | `/api/docs` | OpenAPI 接口文档 |
 
-解析成功返回 `ok`、`title`、`ext`、`filesize`、`thumbnail`、`extractor`、`platform`、`download_url`、`direct_url`、`preview_url`、`job`。需要登录时可能返回 `{ok:false, needs_cookie:true, hint:"..."}`。
+解析返回 `ok`、`title`、`ext`、`filesize`、`thumbnail`、`extractor`、`platform`、`download_url`、`direct_url`、`preview_url`、`job`，以及 `needs_merge`、`preview_available`、`media_verification` 和可选的 `media_warning`。`ok=true` 表示获得可处理的媒体或格式信息，不保证完整下载成功。
+
+`media_verification` 区分 `header`（读到媒体头）、`manifest`（仅播放清单）、`requires_merge`（需下载合并）和 `preview_unavailable`（元数据可用但预览地址不可用）。`preview_available=false` 时不启动无效预览。明确的登录限制可能返回 `{ok:false, needs_cookie:true, hint:"..."}`；原始原因会保留，客户端 OAuth、TLS 或一般网络错误不会统一建议提供 Cookie。
 
 超时设置：单引擎约 25 秒，普通链接整体约 30 秒；抖音 / 快手会优先并发 `share-page`、`webparser`、`lux`、`douyin-browser`，整体最长约 95 秒。
 

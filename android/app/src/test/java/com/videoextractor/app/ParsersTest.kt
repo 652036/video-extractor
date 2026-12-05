@@ -234,12 +234,12 @@ class ParsersTest {
 
     @Test
     fun instagramFacebookRedditAndVimeoParsers() {
-        val igHtml = """<html><meta property="og:title" content="IG Reel"/><script>{"video_url":"https:\/\/scontent.cdninstagram.com\/v\/reel.mp4"}</script></html>"""
+        val igHtml = """<html><meta property="og:title" content="IG Reel"/><script>{"shortcode":"C9AbCdEf123","video_url":"https:\/\/scontent.cdninstagram.com\/v\/reel.mp4"}</script></html>"""
         val igRes = InstagramExtractor.parseHtml(igHtml, "https://www.instagram.com/reel/C9AbCdEf123/")
         assertTrue(igRes is ExtractResult.Success)
         assertEquals("https://scontent.cdninstagram.com/v/reel.mp4", (igRes as ExtractResult.Success).video.directUrl)
 
-        val fbHtml = """<html><meta property="og:title" content="FB Clip"/><script>{"browser_native_hd_url":"https:\/\/video.fbcdn.net\/hd.mp4","browser_native_sd_url":"https:\/\/video.fbcdn.net\/sd.mp4"}</script></html>"""
+        val fbHtml = """<html><meta property="og:title" content="FB Clip"/><script>{"id":"123","browser_native_hd_url":"https:\/\/video.fbcdn.net\/hd.mp4","browser_native_sd_url":"https:\/\/video.fbcdn.net\/sd.mp4"}</script></html>"""
         val fbRes = FacebookExtractor.parseHtml(fbHtml, "https://www.facebook.com/watch/?v=123")
         assertTrue(fbRes is ExtractResult.Success)
         assertEquals("https://video.fbcdn.net/hd.mp4", (fbRes as ExtractResult.Success).video.directUrl)
