@@ -11,7 +11,6 @@ import org.json.JSONObject
 
 object DouyinExtractor {
     private val ROUTER_DATA_RE = Regex("""window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*;?\s*</script>""", RegexOption.DOT_MATCHES_ALL)
-    private val VIDEO_MP4_RE = Regex("""https?://[^\s"'<>\\]+?aweme/v1/play(?:wm)?/\?[^\s"'<>\\]+""", RegexOption.IGNORE_CASE)
 
     fun dewatermark(url: String): String {
         val normalized = normalizeUrl(url) ?: return url
@@ -56,7 +55,10 @@ object DouyinExtractor {
     fun parseRouterDataJson(jsonText: String, pageUrl: String): ExtractResult? {
         return try {
             val root = JSONObject(jsonText)
-            val item = findItemInfo(root) ?: return null
+            val targetId = UrlUtils.awemeIdOf(pageUrl) ?: return null
+            val item = TargetItemSelector.find(root, targetId, listOf("aweme_id", "awemeId")) {
+                it.has("video") || it.has("images") || it.has("aweme_type")
+            } ?: return null
             val title = item.optString("desc").ifBlank { "抖音视频" }.lines().first().take(120)
             val video = item.optJSONObject("video")
             val playAddr = video?.optJSONObject("play_addr")
@@ -93,53 +95,10 @@ object DouyinExtractor {
     }
 
     fun parseShareHtml(html: String, pageUrl: String): ExtractResult? {
-        val match = ROUTER_DATA_RE.find(html)
-        if (match != null) {
+        for (match in ROUTER_DATA_RE.findAll(html)) {
             parseRouterDataJson(match.groupValues[1], pageUrl)?.let { return it }
         }
-
-        val fallback = VIDEO_MP4_RE.find(html)?.value
-        if (fallback != null) {
-            return ExtractResult.Success(
-                ExtractedVideo(
-                    title = "抖音视频",
-                    directUrl = dewatermark(fallback),
-                    pageUrl = pageUrl,
-                    platform = "抖音",
-                    engine = "douyin-share",
-                    headers = mapOf(
-                        "User-Agent" to HttpClients.IPHONE_UA,
-                        "Referer" to "https://www.iesdouyin.com/",
-                    ),
-                )
-            )
-        }
-        return null
-    }
-
-    private fun findItemInfo(obj: Any?, depth: Int = 0): JSONObject? {
-        if (obj == null || depth > 8) return null
-        when (obj) {
-            is JSONObject -> {
-                if (obj.has("video") && (obj.has("aweme_id") || obj.has("desc"))) {
-                    return obj
-                }
-                obj.optJSONArray("item_list")?.let { arr ->
-                    if (arr.length() > 0) arr.optJSONObject(0)?.let { return it }
-                }
-                val keys = obj.keys()
-                while (keys.hasNext()) {
-                    val found = findItemInfo(obj.opt(keys.next()), depth + 1)
-                    if (found != null) return found
-                }
-            }
-            is JSONArray -> {
-                for (i in 0 until minOf(obj.length(), 15)) {
-                    val found = findItemInfo(obj.opt(i), depth + 1)
-                    if (found != null) return found
-                }
-            }
-        }
+        // A page-wide play URL can belong to an advertisement or a recommended item.
         return null
     }
 

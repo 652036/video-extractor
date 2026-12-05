@@ -6,6 +6,7 @@ import asyncio
 from collections import deque
 import multiprocessing
 import os
+import threading
 import time
 from types import SimpleNamespace
 
@@ -28,6 +29,19 @@ def _exit_without_result(exit_code):
 
 def _sleep_until_cancelled():
     time.sleep(30)
+
+
+def _return_with_lingering_thread():
+    started = threading.Event()
+
+    def slow_peer():
+        started.set()
+        time.sleep(30)
+
+    threading.Thread(target=slow_peer, daemon=False).start()
+    if not started.wait(1):
+        raise RuntimeError("synthetic slow peer did not start")
+    return {"ok": True, "worker_pid": os.getpid()}
 
 
 @pytest.mark.parametrize("value", [{"ok": True}, None, False])
@@ -71,6 +85,18 @@ def test_cancellation_terminates_child_and_releases_slot():
 
     asyncio.run(cancel_running_worker())
 
+    assert worker._limiter.active == 0
+    assert {child.pid for child in multiprocessing.active_children()} <= existing_children
+
+
+def test_spawn_returns_result_and_cleans_up_lingering_non_daemon_thread():
+    worker = ProcessWork(1)
+    existing_children = {child.pid for child in multiprocessing.active_children()}
+
+    result = asyncio.run(worker.run(_return_with_lingering_thread, timeout=5))
+
+    assert result["ok"] is True
+    assert result["worker_pid"] != os.getpid()
     assert worker._limiter.active == 0
     assert {child.pid for child in multiprocessing.active_children()} <= existing_children
 
@@ -129,15 +155,27 @@ def test_result_survives_eof_and_exit_poll_race(exit_after_poll):
     assert worker._limiter.active == 0
 
 
-def test_eof_with_result_does_not_bypass_process_deadline():
+def test_result_and_eof_return_after_terminating_a_still_running_helper(monkeypatch):
     worker = ProcessWork(1)
     context = _ScriptedContext()
     context.process.exitcode = None
+    context.process.pid = 123
+    context.process.is_alive = lambda: True
     worker._context = context
+    terminated = []
 
-    with pytest.raises(asyncio.TimeoutError):
-        asyncio.run(worker.run(_return_value, timeout=0.02))
+    async def terminate(process, group_ready):
+        assert process is context.process
+        assert group_ready is True
+        assert worker._limiter.active == 1
+        assert not context.closed
+        terminated.append(process.pid)
 
+    monkeypatch.setattr("app.resources._terminate_process", terminate)
+
+    assert asyncio.run(worker.run(_return_value, timeout=0.02)) == {"ok": True}
+
+    assert terminated == [123]
     assert not context.joined
     assert context.closed
     assert worker._limiter.active == 0

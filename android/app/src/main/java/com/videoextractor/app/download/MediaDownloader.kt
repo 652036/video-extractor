@@ -9,6 +9,7 @@ import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
 import com.videoextractor.app.core.HttpClients
+import com.videoextractor.app.core.MediaContent
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractedVideo
@@ -25,6 +26,7 @@ import okhttp3.Call
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -38,7 +40,7 @@ import kotlin.coroutines.coroutineContext
 
 /**
  * High-speed cancellable video downloader:
- * - Probes `Range: bytes=0-1` once to resolve 302 redirects (e.g. Douyin `/aweme/v1/play/` -> CDN)
+ * - Probes a bounded media prefix to resolve redirects (e.g. Douyin `/aweme/v1/play/` -> CDN)
  *   and detect total size + true HTTP 206 Range support.
  * - Uses 4–8 parallel HTTP/1.1 workers (independent TCP sockets, bypassing per-socket CDN pacing)
  *   pulling adaptive 512KB–2MB segments dynamically to eliminate slow-tail stalls.
@@ -49,6 +51,7 @@ object MediaDownloader {
     private const val IO_BUF_SIZE = 128 * 1024
     private const val COPY_BUF_SIZE = 256 * 1024
     private const val MIN_PARALLEL_BYTES = 512_000L
+    private const val MEDIA_PREFIX_BYTES = 4096
     // Keep aligned with the product limit used by app/config.py and app/download.py.
     internal const val MAX_DOWNLOAD_BYTES = 800L * 1024L * 1024L
     private const val CACHE_RESERVE_BYTES = 10L * 1024L * 1024L
@@ -58,12 +61,14 @@ object MediaDownloader {
     private val NON_RETRYABLE_HTTP = setOf(401, 403, 404, 410, 416)
 
     private class HttpStatusException(val code: Int, message: String) : IOException(message)
+    private class InvalidMediaException(message: String) : IOException(message)
 
     data class ProbeInfo(
         val resolvedUrl: String,
         val totalBytes: Long,
         val supportsRange: Boolean,
         val invalidContentType: String? = null,
+        val invalidMediaReason: String? = null,
     )
 
     fun chooseThreadCount(totalBytes: Long): Int = when {
@@ -125,6 +130,25 @@ object MediaDownloader {
         return actual.first == expectedStart && actual.second == expectedEnd && actual.third == expectedTotal
     }
 
+    internal fun isCompleteSingleResponse(code: Int, rangeHeader: String?, bodyLength: Long): Boolean {
+        if (code == 200) return true
+        if (code != 206) return false
+        val range = parseContentRange(rangeHeader) ?: return false
+        return range.first == 0L && range.second == range.third - 1L &&
+            (bodyLength < 0L || bodyLength == range.third)
+    }
+
+    internal fun mediaPrefixError(prefix: ByteArray, contentType: String?): String? =
+        if (MediaContent.isSingleFile(MediaContent.classify(prefix, contentType))) null
+        else "响应不是可直接保存的视频文件，可能是播放清单、错误页面或已失效的地址，请重新解析"
+
+    /** Peek without consuming bytes that the subsequent download still needs. */
+    private fun responsePrefix(body: ResponseBody): ByteArray {
+        val source = body.source()
+        source.request(MEDIA_PREFIX_BYTES.toLong())
+        return source.buffer.clone().readByteArray(minOf(source.buffer.size, MEDIA_PREFIX_BYTES.toLong()))
+    }
+
     /** Removes orphaned temp files in cacheDir older than [minAgeMs] (or all when 0). */
     fun cleanupStaleTempFiles(context: Context, minAgeMs: Long = 0L) {
         try {
@@ -144,32 +168,24 @@ object MediaDownloader {
         return low.startsWith("text/") || low.startsWith("application/json") || low.startsWith("application/xml")
     }
 
-    private fun mergeCookies(existing: String?, extra: String?): String? {
-        if (existing.isNullOrBlank()) return extra?.takeIf { it.isNotBlank() }
-        if (extra.isNullOrBlank()) return existing
-        val map = HttpClients.parseCookieHeader(extra)
-        map.putAll(HttpClients.parseCookieHeader(existing))
-        return map.entries.joinToString("; ") { "${it.key}=${it.value}" }.ifBlank { null }
-    }
-
-    private fun baseRequestBuilder(url: String, headers: Map<String, String>, cookieHeader: String?): Request.Builder {
+    internal fun baseRequestBuilder(url: String, headers: Map<String, String>, cookieHeader: String?): Request.Builder {
         val builder = Request.Builder().url(url)
         var hasUa = false
-        var existingCookie: String? = null
         for ((k, v) in headers) {
             when {
                 k.equals("User-Agent", ignoreCase = true) -> {
                     hasUa = true
                     builder.header(k, v)
                 }
-                k.equals("Cookie", ignoreCase = true) -> existingCookie = v
+                // Cookie strings attached to extraction metadata have no domain/path scope.
+                k.equals("Cookie", ignoreCase = true) -> Unit
                 else -> builder.header(k, v)
             }
         }
         if (!hasUa) {
             builder.header("User-Agent", HttpClients.MOBILE_UA)
         }
-        mergeCookies(existingCookie, cookieHeader)?.let { builder.header("Cookie", it) }
+        cookieHeader?.takeIf { it.isNotBlank() }?.let { builder.header("Cookie", it) }
         builder.header("Accept-Encoding", "identity")
         return builder
     }
@@ -200,7 +216,7 @@ object MediaDownloader {
     private suspend fun probe(video: ExtractedVideo, cookieHeader: String?): ProbeInfo {
         return try {
             val req = baseRequestBuilder(video.directUrl, video.headers, cookieHeader)
-                .header("Range", "bytes=0-1")
+                .header("Range", "bytes=0-${MEDIA_PREFIX_BYTES - 1}")
                 .get()
                 .build()
             executeCancellable(HttpClients.downloadH1, req) { resp ->
@@ -214,16 +230,27 @@ object MediaDownloader {
                         invalidContentType = ct,
                     )
                 }
+                if (resp.code == 200 || resp.code == 206) {
+                    val prefix = resp.body?.let(::responsePrefix) ?: byteArrayOf()
+                    mediaPrefixError(prefix, ct)?.let { reason ->
+                        return@executeCancellable ProbeInfo(
+                            resolvedUrl = finalUrl,
+                            totalBytes = -1L,
+                            supportsRange = false,
+                            invalidMediaReason = reason,
+                        )
+                    }
+                }
                 when (resp.code) {
                     206 -> {
                         val range = parseContentRange(resp.header("Content-Range"))
-                            ?.takeIf { it.first == 0L && it.second == 1L }
+                            ?.takeIf { it.first == 0L && it.second == minOf(MEDIA_PREFIX_BYTES - 1L, it.third - 1L) }
                         val total = range?.third ?: -1L
                         ProbeInfo(resolvedUrl = finalUrl, totalBytes = total, supportsRange = total > 0L)
                     }
                     200 -> {
                         val total = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                        // Server ignored Range: bytes=0-1 and returned 200 -> do NOT attempt parallel Range.
+                        // Server ignored Range and returned 200 -> do NOT attempt parallel Range.
                         ProbeInfo(resolvedUrl = finalUrl, totalBytes = total, supportsRange = false)
                     }
                     else -> ProbeInfo(resolvedUrl = finalUrl, totalBytes = -1L, supportsRange = false)
@@ -261,14 +288,20 @@ object MediaDownloader {
         video: ExtractedVideo,
         onProgress: (DownloadState.Downloading) -> Unit,
     ): DownloadState = withContext(Dispatchers.IO) {
-        if (video.isHls) {
-            return@withContext DownloadState.Failed("当前直链为 HLS (.m3u8) 流媒体，暂不支持直接保存单文件，请点击「复制直链」使用播放器打开")
+        video.downloadUnavailableReason?.let { reason ->
+            return@withContext DownloadState.Failed(reason)
         }
 
         val ext = video.ext.lowercase().ifBlank { "mp4" }
         val baseName = UrlUtils.sanitizeFilename(video.title)
         val displayName = "${baseName}_${System.currentTimeMillis() % 10000}.$ext"
-        val mimeType = if (ext == "webm") "video/webm" else "video/mp4"
+        val mimeType = when (ext) {
+            "webm" -> "video/webm"
+            "flv" -> "video/x-flv"
+            "ogg", "ogv" -> "video/ogg"
+            "mov" -> "video/quicktime"
+            else -> "video/mp4"
+        }
         val originCookie = HttpClients.webViewCookiesFor(video.directUrl)
 
         onProgress(DownloadState.Downloading(-1f, 0L, -1L, 0L, 1, "正在连接并探测多线程加速…"))
@@ -279,11 +312,11 @@ object MediaDownloader {
         if (probeInfo.invalidContentType != null) {
             return@withContext DownloadState.Failed("视频直链已失效或返回非视频内容（${probeInfo.invalidContentType}），请重新解析")
         }
+        probeInfo.invalidMediaReason?.let { return@withContext DownloadState.Failed(it) }
 
         val effectiveUrl = probeInfo.resolvedUrl
-        // Only send origin cookies to the redirected CDN if it shares the same site; otherwise only host-specific cookies.
+        // CookieManager re-evaluates domain, path and Secure attributes for this exact URL.
         val effectiveCookies = HttpClients.webViewCookiesFor(effectiveUrl)
-            ?: if (UrlUtils.sameSite(effectiveUrl, video.directUrl)) originCookie else null
 
         if (probeInfo.totalBytes > MAX_DOWNLOAD_BYTES) {
             return@withContext DownloadState.Failed("视频超过 800 MB 下载上限")
@@ -341,6 +374,8 @@ object MediaDownloader {
                 return@withContext saveTempFileToGallery(context, tmpFile, displayName, mimeType)
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (e: InvalidMediaException) {
+                return@withContext DownloadState.Failed(e.message ?: "下载内容不是有效视频")
             } catch (e: HttpStatusException) {
                 coroutineContext.ensureActive()
                 if (e.code == 403 || e.code == 410) {
@@ -424,6 +459,18 @@ object MediaDownloader {
                                             throw IOException("Range mismatch: expected bytes $offset-$end/$totalBytes")
                                         }
                                         val body = resp.body ?: throw IOException("Empty chunk body")
+                                        if (isBadMediaContentType(resp.header("Content-Type"))) {
+                                            throw InvalidMediaException("视频分段返回了错误页面，请重新解析")
+                                        }
+                                        val declaredBytes = body.contentLength()
+                                        if (declaredBytes >= 0L && declaredBytes != end - offset + 1L) {
+                                            throw InvalidMediaException("视频分段长度与请求不一致，已停止保存")
+                                        }
+                                        if (offset == 0L) {
+                                            mediaPrefixError(responsePrefix(body), resp.header("Content-Type"))?.let {
+                                                throw InvalidMediaException(it)
+                                            }
+                                        }
                                         body.byteStream().use { input ->
                                             while (offset <= end) {
                                                 coroutineContext.ensureActive()
@@ -465,6 +512,9 @@ object MediaDownloader {
                                                     }
                                                 }
                                             }
+                                            if (offset > end && declaredBytes < 0L && input.read() != -1) {
+                                                throw InvalidMediaException("视频分段返回了多余内容，已停止保存")
+                                            }
                                         }
                                     }
                                     if (offset <= end) {
@@ -472,6 +522,8 @@ object MediaDownloader {
                                     }
                                 } catch (ce: CancellationException) {
                                     throw ce
+                                } catch (e: InvalidMediaException) {
+                                    throw e
                                 } catch (e: HttpStatusException) {
                                     if (e.code in NON_RETRYABLE_HTTP) throw e
                                     attempt++
@@ -514,9 +566,18 @@ object MediaDownloader {
                     return@executeCancellable DownloadState.Failed("视频直链已失效（返回 $ct），请重新解析")
                 }
                 val body = resp.body ?: return@executeCancellable DownloadState.Failed("响应体为空")
-                val total = body.contentLength()
+                val declaredLength = body.contentLength()
+                if (!isCompleteSingleResponse(resp.code, resp.header("Content-Range"), declaredLength)) {
+                    return@executeCancellable DownloadState.Failed("服务器只返回了部分视频内容，已停止保存，请重新解析")
+                }
+                val total = if (resp.code == 206) {
+                    parseContentRange(resp.header("Content-Range"))?.third ?: declaredLength
+                } else declaredLength
                 if (total > MAX_DOWNLOAD_BYTES) {
                     return@executeCancellable DownloadState.Failed("视频超过 800 MB 下载上限")
+                }
+                mediaPrefixError(responsePrefix(body), ct)?.let {
+                    return@executeCancellable DownloadState.Failed(it)
                 }
                 val outTarget = openOutputStream(context, displayName, mimeType)
                     ?: return@executeCancellable DownloadState.Failed("无法创建系统相册视频文件（请检查存储权限）")
@@ -561,7 +622,7 @@ object MediaDownloader {
                             }
                         }
                         os.flush()
-                        if (readTotal <= 0L || (total > 0L && readTotal < total)) {
+                        if (readTotal <= 0L || (total >= 0L && readTotal != total)) {
                             return@executeCancellable DownloadState.Failed("下载中断（已收 $readTotal / $total 字节），已自动清理残余文件")
                         }
                     }
@@ -591,6 +652,21 @@ object MediaDownloader {
         var target: OutputTarget? = null
         var completed = false
         return try {
+            coroutineContext.ensureActive()
+            if (srcFile.length() !in 1L..MAX_DOWNLOAD_BYTES) {
+                return DownloadState.Failed("下载文件为空或超过大小上限")
+            }
+            val prefix = FileInputStream(srcFile).use { input ->
+                val bytes = ByteArray(MEDIA_PREFIX_BYTES)
+                var count = 0
+                while (count < bytes.size) {
+                    val read = input.read(bytes, count, bytes.size - count)
+                    if (read <= 0) break
+                    count += read
+                }
+                bytes.copyOf(count)
+            }
+            mediaPrefixError(prefix, null)?.let { return DownloadState.Failed(it) }
             val outTarget = openOutputStream(context, displayName, mimeType)
                 ?: return DownloadState.Failed("无法创建系统相册视频文件（请检查存储权限）")
             target = outTarget
@@ -625,7 +701,9 @@ object MediaDownloader {
             val doneValues = ContentValues().apply {
                 put(MediaStore.Video.Media.IS_PENDING, 0)
             }
-            context.contentResolver.update(target.uri, doneValues, null, null)
+            if (context.contentResolver.update(target.uri, doneValues, null, null) != 1) {
+                throw IOException("系统相册未能完成文件发布")
+            }
         } else {
             target.legacyFile?.let { file ->
                 MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf(mimeType), null)

@@ -1,0 +1,92 @@
+package com.videoextractor.app
+
+import com.videoextractor.app.core.MediaContent
+import com.videoextractor.app.core.MediaContent.MediaKind
+import com.videoextractor.app.core.PolicyRedirectInterceptor
+import com.videoextractor.app.engine.MediaVerifier
+import com.videoextractor.app.engine.SniffHelper
+import com.videoextractor.app.model.ExtractResult
+import com.videoextractor.app.model.ExtractedVideo
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.MediaType.Companion.toMediaType
+import org.junit.Assert.*
+import org.junit.Test
+import org.json.JSONObject
+import java.net.ProtocolException
+
+class MediaVerificationTest {
+    private val mp4 = byteArrayOf(0, 0, 0, 24) + "ftypisom".toByteArray() + ByteArray(12)
+    private fun video(page: String = "https://example.com/post/1", engine: String = "test") = ExtractedVideo(
+        "test", "https://cdn.example.com/video.mp4", page, "test", engine,
+    )
+    private fun client(code: Int, body: ByteArray, range: String? = null): OkHttpClient =
+        OkHttpClient.Builder().addInterceptor { chain ->
+            assertEquals("bytes=0-4095", chain.request().header("Range"))
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(code).message("synthetic").body(body.toResponseBody("video/mp4".toMediaType()))
+                .apply { if (range != null) header("Content-Range", range) }.build()
+        }.build()
+
+    @Test fun responseLabelDoesNotTurnHtmlOrFragmentIntoVideo() {
+        assertEquals(MediaKind.MP4, MediaContent.classify(mp4, "video/mp4"))
+        assertEquals(MediaKind.UNKNOWN, MediaContent.classify("<html>Denied</html>".toByteArray(), "video/mp4"))
+        assertEquals(MediaKind.UNKNOWN, MediaContent.classify("{\"error\":403}".toByteArray(), "video/mp4"))
+        assertEquals(MediaKind.UNKNOWN, MediaContent.classify(byteArrayOf(0, 0, 0, 24) + "stypmsdh".toByteArray() + ByteArray(12), "video/mp4"))
+        assertEquals(MediaKind.HLS, MediaContent.classify("#EXTM3U\n".toByteArray(), "application/octet-stream"))
+    }
+
+    @Test fun forbiddenOrIncorrectRangeDoesNotBecomeSuccess() {
+        assertTrue(MediaVerifier.verify(ExtractResult.Success(video()), client(403, mp4)) is ExtractResult.Failure)
+        assertTrue(MediaVerifier.verify(ExtractResult.Success(video()), client(200, "<html>login</html>".toByteArray())) is ExtractResult.Failure)
+        assertTrue(MediaVerifier.verify(ExtractResult.Success(video()), client(206, mp4, "bytes 100-123/1000")) is ExtractResult.Failure)
+    }
+
+    @Test fun goodMediaAndHiddenHlsHaveDifferentDownloadCapabilities() {
+        val good = MediaVerifier.verify(ExtractResult.Success(video()), client(206, mp4, "bytes 0-23/24")) as ExtractResult.Success
+        assertTrue(good.video.canDownload)
+        val hls = MediaVerifier.verify(ExtractResult.Success(video()), client(200, "#EXTM3U\n#EXT-X-VERSION:3\n".toByteArray())) as ExtractResult.Success
+        assertTrue(hls.video.isHls)
+        assertFalse(hls.video.canDownload)
+    }
+
+    @Test fun sniffedRedditAndBilibiliTracksCannotBypassPlatformCompletenessChecks() {
+        for (page in listOf("https://www.reddit.com/comments/abc123", "https://www.bilibili.com/video/BV1xx411c7mD/")) {
+            val checked = MediaVerifier.verify(ExtractResult.Success(video(page, "webview-sniff")), client(200, mp4)) as ExtractResult.Success
+            assertFalse(checked.video.canDownload)
+        }
+        val api = MediaVerifier.verify(ExtractResult.Success(video("https://www.bilibili.com/video/BV1xx411c7mD/", "bilibili-api")), client(200, mp4)) as ExtractResult.Success
+        assertTrue(api.video.canDownload)
+    }
+
+    @Test fun redirectDoesNotCarryPrivateCookieToAnotherPathOrDowngradeHttps() {
+        val original = Request.Builder().url("https://media.example.com/private/start")
+            .header("Cookie", "sid=fake-private").build()
+        fun response(location: String) = Response.Builder().request(original).protocol(Protocol.HTTP_1_1)
+            .code(302).message("redirect").header("Location", location).build()
+        val interceptor = PolicyRedirectInterceptor()
+        assertNull(interceptor.redirectRequest(response("https://media.example.com/public/video.mp4"))!!.header("Cookie"))
+        assertThrows(ProtocolException::class.java) { interceptor.redirectRequest(response("http://media.example.com/video.mp4")) }
+    }
+
+    @Test fun automaticWebViewRequiresTargetEvidenceForRecommendationPlatforms() {
+        assertTrue(SniffHelper.requiresStructuredTarget("https://www.kuaishou.com/short-video/3xright12"))
+        assertTrue(SniffHelper.requiresStructuredTarget("https://www.instagram.com/reel/C9AbCdEf123/"))
+        assertTrue(SniffHelper.requiresStructuredTarget("https://x.com/user/status/1850000000000000001/video/2"))
+        assertTrue(SniffHelper.requiresStructuredTarget("https://t.co/unresolved"))
+        assertFalse(SniffHelper.requiresStructuredTarget("https://example.com/video.mp4"))
+        val requested = "https://www.douyin.com/video/7321000000000000001"
+        assertEquals(requested, SniffHelper.structuredPageUrl(requested, "https://www.douyin.com/video/7321000000000000002"))
+        assertEquals(requested, SniffHelper.structuredPageUrl("https://v.douyin.com/example/", requested))
+    }
+
+    @Test fun automaticMtopRequiresTheRequestedXianyuItem() {
+        val payload = JSONObject("""{"data":{"itemDO":{"itemId":"123456789","title":"target","videoPlayInfo":{"playUrl":"https://cloud.video.taobao.com/video.mp4"}}}}""")
+        assertTrue(SniffHelper.parseXianyuDetailForTarget(payload, "https://www.goofish.com/item?id=123456789") is ExtractResult.Success)
+        assertNull(SniffHelper.parseXianyuDetailForTarget(payload, "https://www.goofish.com/item?id=987654321"))
+        assertNull(SniffHelper.parseXianyuDetailForTarget(payload, "https://www.facebook.com/reel/123456789"))
+    }
+}

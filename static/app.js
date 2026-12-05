@@ -148,7 +148,12 @@ $("parse").onclick = async () => {
       return;
     }
     status.className = "status ok";
-    status.textContent = `解析成功（${elapsed}s）`;
+    const verificationText = data.media_verification === "header"
+      ? "已取得视频地址并读取媒体头；完整内容以下载结果为准"
+      : data.media_verification === "manifest"
+        ? "已取得播放清单，下载时需处理分片"
+        : "已取得格式信息，尚未验证完整下载";
+    status.textContent = `${verificationText}（${elapsed}s）`;
     $("title").textContent = data.title || "未命名";
     $("platform").textContent = data.platform || "未知平台";
     $("engine").textContent = data.extractor || "";
@@ -169,7 +174,7 @@ $("parse").onclick = async () => {
         $("thumb").hidden = false;
       }
       hint.hidden = false;
-      hint.textContent = "该格式暂不支持在线预览，仍可直接下载原片";
+      hint.textContent = "当前候选地址无法预览，可尝试下载；下载是否成功以实际结果为准";
     };
     if (data.thumbnail) {
       preview.poster = data.thumbnail;
@@ -179,8 +184,15 @@ $("parse").onclick = async () => {
       preview.removeAttribute("poster");
       $("thumb").hidden = true;
     }
-    preview.src = data.preview_url || ("/api/preview?job=" + data.job);
-    preview.hidden = false;
+    if (data.preview_available === false) {
+      preview.hidden = true;
+      if (data.thumbnail) $("thumb").hidden = false;
+      hint.hidden = false;
+      hint.textContent = (data.media_warning || "当前格式没有可用的单文件预览") + "；下载时会重新提取或合并媒体。";
+    } else {
+      preview.src = data.preview_url || ("/api/preview?job=" + data.job);
+      preview.hidden = false;
+    }
     result.hidden = false;
   } catch (err) {
     status.className = "status err";

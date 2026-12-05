@@ -260,6 +260,8 @@ async def _parse_core(url_text: str, opts: CookieOpts, uploaded_path: str | None
             "uploaded_cookiefile": uploaded_path,
             "preview_direct_url": result.get("preview_direct_url"),
             "http_headers": result.get("http_headers") or {},
+            "preview_available": result.get("preview_available"),
+            "media_verification": result.get("media_verification"),
         },
     )
     return {
@@ -272,7 +274,11 @@ async def _parse_core(url_text: str, opts: CookieOpts, uploaded_path: str | None
         "platform": job.platform,
         "download_url": f"/api/download?job={job.id}",
         "direct_url": job.direct_url,
-        "preview_url": f"/api/preview?job={job.id}",
+        "preview_url": f"/api/preview?job={job.id}" if result.get("preview_available") is not False else None,
+        "preview_available": result.get("preview_available"),
+        "media_verification": result.get("media_verification", "unverified"),
+        "media_warning": result.get("media_warning"),
+        "needs_merge": job.needs_merge,
         "job": job.id,
     }
 

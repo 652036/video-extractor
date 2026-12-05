@@ -68,12 +68,12 @@ class YtDlpEngine:
         except yt_dlp.utils.DownloadError as exc:
             msg = str(exc)
             if looks_like_login_error(msg):
-                return {"ok": False, "error": "needs cookie", "needs_cookie": True}
+                return {"ok": False, "error": _short_err(msg), "needs_cookie": True}
             return {"ok": False, "error": _short_err(msg)}
         except Exception as exc:
             msg = str(exc)
             if looks_like_login_error(msg):
-                return {"ok": False, "error": "needs cookie", "needs_cookie": True}
+                return {"ok": False, "error": _short_err(msg), "needs_cookie": True}
             return {"ok": False, "error": _short_err(msg)}
 
         if not info:

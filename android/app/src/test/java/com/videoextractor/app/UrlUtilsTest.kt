@@ -167,4 +167,47 @@ class UrlUtilsTest {
         assertFalse(UrlUtils.sameSite("https://www.douyin.com/video/1", "https://v5-dy.zjcdn.com/video.mp4"))
         assertTrue(UrlUtils.isXianyu("https://m.tb.cn/h.jKTfz9p?tk=D3k36h8HJSG"))
     }
+
+    @Test
+    fun sharePathsUseHostAndPathNotQueryText() {
+        for (url in listOf(
+            "https://www.facebook.com/share/v/1AQTkKfH1u/",
+            "https://m.facebook.com/share/r/1DBzWMsx1W/",
+            "https://www.instagram.com/share/reel/_69O6RoGd",
+            "https://www.tiktok.com/t/ZExample/",
+            "https://www.reddit.com/r/videos/s/Example",
+            "https://t.co/OkSqT2fjWJ",
+        )) assertTrue(url, UrlUtils.isShareLinkUrl(url))
+        assertFalse(UrlUtils.isShareLinkUrl("https://notfacebook.com/share/v/Example"))
+        assertFalse(UrlUtils.isShareLinkUrl("https://www.tiktok.com/@user/video/7321000000000000001?next=/t/Example"))
+        assertNull(UrlUtils.instagramShortcodeOf("https://www.instagram.com/share/reel/_69O6RoGd"))
+    }
+
+    @Test
+    fun additionalVideoFormatsPreserveTargetIds() {
+        val id = "7321000000000000001"
+        assertEquals(id, UrlUtils.awemeIdOf("https://www.douyin.com/?aweme_id=$id"))
+        assertEquals("https://www.douyin.com/note/$id", UrlUtils.normalizeCanonicalUrl("https://www.iesdouyin.com/share/note/$id/"))
+        assertEquals("3xabc123", UrlUtils.kuaishouIdOf("https://m.gifshow.com/fw/photo/3xabc123"))
+        assertEquals("3xabc123", UrlUtils.kuaishouIdOf("https://www.kwai.com/photo/3xabc123"))
+        assertEquals("3xabc123", UrlUtils.kuaishouIdOf("https://www.kuaishou.com/f/3xabc123"))
+        assertEquals(id, UrlUtils.tiktokVideoIdOf("https://www.tiktok.com/embed/v2/$id"))
+        assertEquals(id, UrlUtils.tiktokVideoIdOf("https://www.tiktok.com/player/v1/$id?music_info=1"))
+        assertNull(UrlUtils.tiktokVideoIdOf("https://www.tiktok.com/t/Example/?next=/embed/v2/$id"))
+        assertEquals("123456789", UrlUtils.facebookVideoIdOf("https://www.facebook.com/video.php?v=123456789"))
+        assertEquals("123456789", UrlUtils.facebookVideoIdOf("https://www.facebook.com/user/videos/title/123456789/"))
+        assertEquals("C9AbCdEf123", UrlUtils.instagramShortcodeOf("https://www.instagram.com/p/C9AbCdEf123/embed/captioned/"))
+        assertEquals(2, UrlUtils.tweetMediaIndexOf("https://x.com/user/status/1850000000000000001/video/2?s=20"))
+        assertEquals("dQw4w9WgXcQ", UrlUtils.youtubeVideoIdOf("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ"))
+        assertEquals("76979871", UrlUtils.vimeoIdOf("https://vimeo.com/showcase/123456/video/76979871"))
+    }
+
+    @Test
+    fun shareTextPreservesBalancedQueryBracketsAndRejectsEmbeddedIds() {
+        assertEquals("https://example.com/watch?ids=[1]", UrlUtils.extractUrl("看看 https://example.com/watch?ids=[1]"))
+        assertEquals("https://example.com/watch?id=1", UrlUtils.extractUrl("(https://example.com/watch?id=1)"))
+        assertNull(UrlUtils.awemeIdOf("https://www.douyin.com/?next=/video/7321000000000000001"))
+        assertNull(UrlUtils.tweetIdOf("https://x.com/?next=/status/1850000000000000001"))
+        assertNull(UrlUtils.awemeIdOf("https://www.douyin.com/video/7321000000000000001999999999"))
+    }
 }
