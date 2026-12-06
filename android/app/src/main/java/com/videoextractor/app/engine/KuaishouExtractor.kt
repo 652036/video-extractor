@@ -122,21 +122,36 @@ object KuaishouExtractor {
 
     fun extract(url: String, client: OkHttpClient = HttpClients.default): ExtractResult? {
         if (!UrlUtils.isKuaishou(url)) return null
-        val target = UrlUtils.kuaishouIdOf(url)?.let { "https://www.kuaishou.com/short-video/$it" } ?: url
-        val reqBuilder = Request.Builder()
-            .url(target)
-            .header("User-Agent", HttpClients.MOBILE_UA)
-            .header("Accept", "text/html,application/xhtml+xml")
-            .header("Referer", "https://www.kuaishou.com/")
-        HttpClients.webViewCookiesFor(target)?.let { reqBuilder.header("Cookie", it) }
-
-        return try {
-            client.newCall(reqBuilder.build()).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                parseShareHtml(resp.body?.string().orEmpty(), url)
+        val photoId = UrlUtils.kuaishouIdOf(url)
+        val targets = buildList {
+            if (photoId != null) {
+                add("https://www.kuaishou.com/short-video/$photoId")
+                if (url != "https://www.kuaishou.com/short-video/$photoId") add(url)
+                val shareTarget = "https://v.m.chenzhongtech.com/fw/photo/$photoId"
+                if (shareTarget !in this) add(shareTarget)
+            } else {
+                add(url)
             }
-        } catch (_: Exception) {
-            null
         }
+
+        for (target in targets) {
+            val reqBuilder = Request.Builder()
+                .url(target)
+                .header("User-Agent", HttpClients.MOBILE_UA)
+                .header("Accept", "text/html,application/xhtml+xml")
+                .header("Referer", "https://www.kuaishou.com/")
+            HttpClients.webViewCookiesFor(target)?.let { reqBuilder.header("Cookie", it) }
+
+            val hit = try {
+                client.newCall(reqBuilder.build()).execute().use { resp ->
+                    if (!resp.isSuccessful) null
+                    else parseShareHtml(resp.body?.string().orEmpty(), url)
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (hit != null) return hit
+        }
+        return null
     }
 }
