@@ -92,21 +92,30 @@ object RedditExtractor {
 
     fun extract(url: String, client: OkHttpClient = HttpClients.default): ExtractResult? {
         if (!UrlUtils.isReddit(url)) return null
-        val cleanBase = url.substringBefore('?').trimEnd('/')
-        val jsonUrl = if (cleanBase.endsWith(".json")) cleanBase else "$cleanBase.json"
-        val req = Request.Builder()
-            .url(jsonUrl)
-            .header("User-Agent", "android:com.videoextractor.app:v1.0.0")
-            .header("Accept", "application/json")
-            .build()
-
-        return try {
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return null
-                parseListingJson(resp.body?.string().orEmpty(), url)
-            }
-        } catch (_: Exception) {
-            null
+        val cleanBase = url.substringBefore('#').substringBefore('?').trimEnd('/')
+        val primary = if (cleanBase.endsWith(".json")) cleanBase else "$cleanBase.json"
+        val targets = buildList {
+            add(primary)
+            val altOld = primary.replace(Regex("^https://(?:www|m|sh|new|np)\\.reddit\\.com/"), "https://old.reddit.com/")
+            if (altOld != primary) add(altOld)
         }
+        for (jsonUrl in targets) {
+            val req = Request.Builder()
+                .url(jsonUrl)
+                .header("User-Agent", "android:com.videoextractor.app:v1.0.0")
+                .header("Accept", "application/json")
+                .build()
+
+            val hit = try {
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) null
+                    else parseListingJson(resp.body?.string().orEmpty(), url)
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (hit != null) return hit
+        }
+        return null
     }
 }

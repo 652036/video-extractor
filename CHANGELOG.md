@@ -4,6 +4,20 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)规范。
 
+## [1.2.5] - 2026-12-07
+
+### 修复
+
+- **修复 Android 端 URL 提取正则截断问题**：移除 `UrlUtils.URL_RE` 作用在 `\u0080-\uFFFF` 排除集上的 `RegexOption.IGNORE_CASE`（Android ICU 正则会隐式启用 `UNICODE_CASE`，将 `U+017F (ſ)` / `U+212A (K)` 折叠为 ASCII `s`/`k`，导致快手、TikTok、小红书、Instagram、X、Reddit 等含 `s`/`k` 的链接在首个 `s`/`k` 处被截断），改为仅对协议头不区分大小写。
+- **补齐 12 大平台多格式分享链接与口令兼容（Android）**：
+  - 支持常见受支持平台裸域名（无 `https://` 前缀）与更多中文尾部标点剥离；对小红书、抖音、闲鱼、B站等 App 默认分享口令生成的已知第一方 `http://` 短链自动安全升级为 HTTPS（仍拒绝未知第三方明文 HTTP）。
+  - **国内平台**：抖音新增 `z.douyin.com`、`.html` 路径兼容；快手新增 `kuaishouapp.com` / `v.kuaishouapp.com/s/`、`/profile/`、`/u/`、`/long-video/`，并在直连提取中多入口回退 `v.m.chenzhongtech.com`；小红书支持从 `/404/sec_...` 重定向的 `originalUrl` 恢复完整 `noteId` 与 `xsec_token`，并规范化 `/user/profile/` 与 `/notes/`、`/board/` 路径；闲鱼新增 `idlefish.com`、全系 `*.taobao.com` 闲鱼参数、`?item_id=` 与 `share.detail.<id>`；B站新增 `bili2233.cn`、`acg.tv`、大小写 `bv`/`BV`、`?bvid=` / `?aid=` 及 `player.bilibili.com?page=` 分 P 兼容。
+  - **海外平台**：YouTube 新增 `/e/`、`/watch/<id>`、`youtu.be/shorts/` 与 `/attribution_link` 解包；TikTok 新增 `tiktokv.com`、`m.tiktok.com/v/<id>.html`、`/share/video/`、`/i18n/share/video/`、`/embed/v3/`、无用户名 `/@/video/<id>` 及标准页回退；X (Twitter) 新增 `fixupx.com`、`fixvx.com`；Instagram 新增 `/<username>/reel|p|tv/`、`/share/<token>`、`/share/p/<token>` 与 `instagr.am` 规范化；Facebook 新增 `fb.com`、`/reels/`、`/share/<token>` 及 `/plugins/video.php?href=` 解包；Reddit 新增 `/u/`、`/user/.../s/`、`v.redd.it`，修复 `#fragment` 拼接 `.json` 问题并支持 `old.reddit.com` 回退；Vimeo 新增 `/album/`、`/review/`、`/ondemand/` 及各路径 unlisted hash 解析。
+
+### 验证
+
+- 新增 `PlatformUrlFormatsTest` 离线单元测试，覆盖 Android ICU `UNICODE_CASE` 回归与 12 个平台 80+ 链接/口令变体；并在 Android 14 模拟器上完成 18 种多格式分享实测。
+
 ## [1.2.4] - 2026-12-06
 
 ### 修复

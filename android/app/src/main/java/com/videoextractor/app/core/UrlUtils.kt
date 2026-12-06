@@ -12,23 +12,28 @@ import java.net.URI
  * - Expands short links hop-by-hop without falling into cookieless login/captcha redirects.
  */
 object UrlUtils {
-    private val URL_RE = Regex("""https?://[^\s<>"'\u0080-\uFFFF]+""", RegexOption.IGNORE_CASE)
-    private const val TRAILING_PUNCT = ".,;:!?'\">」』】）》，。！？；："
+    // Avoid RegexOption.IGNORE_CASE on \u0080-\uFFFF: Android ICU implies UNICODE_CASE,
+    // which folds U+017F (ſ) -> s/S and U+212A (K) -> k/K and truncates URLs at 's'/'k'.
+    private val URL_RE = Regex("""[hH][tT][tT][pP][sS]?://[^\s<>"'\u0080-\uFFFF]+""")
+    private val BARE_PLATFORM_URL_RE = Regex(
+        """(?<![A-Za-z0-9@:/._-])(?:[A-Za-z0-9-]+\.)*(?:douyin\.com|iesdouyin\.com|kuaishou\.com|kuaishouapp\.com|chenzhongtech\.com|gifshow\.com|kwai\.com|xiaohongshu\.com|xhslink\.com|goofish\.com|idlefish\.com|2\.taobao\.com|m\.tb\.cn|bilibili\.com|b23\.tv|bili2233\.cn|acg\.tv|youtube\.com|youtu\.be|youtube-nocookie\.com|tiktok\.com|tiktokv\.com|x\.com|twitter\.com|fxtwitter\.com|vxtwitter\.com|fixupx\.com|fixvx\.com|t\.co|instagram\.com|instagr\.am|facebook\.com|fb\.watch|fb\.com|reddit\.com|redd\.it|vimeo\.com)/[^\s<>"'\u0080-\uFFFF]+"""
+    )
+    private const val TRAILING_PUNCT = ".,;:!?'\">」』】）》，。！？；：、～》〕〉”’"
 
-    private val DOUYIN_ID_RE = Regex("/(?:video|note|slides|share/video|share/note|share/slides)/(\\d{10,25})(?=/|$)")
-    private val KUAISHOU_ID_RE = Regex("/(?:short-video|photo|fw/photo|f)/([A-Za-z0-9_-]{6,32})(?=/|$)")
-    private val XIANYU_ID_RE = Regex("(?:[?&]id=|/item/)(\\d{6,20})")
-    private val XHS_ID_RE = Regex("/(?:explore|discovery/item|item|user/profile/[A-Za-z0-9]+)/([A-Za-z0-9]{16,32})")
-    private val BV_ID_RE = Regex("\\b(BV[0-9A-Za-z]{10})\\b")
+    private val DOUYIN_ID_RE = Regex("/(?:video|note|slides|share/video|share/note|share/slides)/(\\d{10,25})(?=/|\\.html|$)")
+    private val KUAISHOU_ID_RE = Regex("/(?:short-video|long-video|fw/long-video|photo|fw/photo|f|profile/[^/]+|u/[^/]+)/([A-Za-z0-9_-]{6,32})(?=/|$)")
+    private val XIANYU_ID_RE = Regex("(?:[?&](?:id|itemId|item_id)=|/item/|share\\.detail\\.)(\\d{6,20})")
+    private val XHS_ID_RE = Regex("/(?:explore|discovery/item|item|notes|user/profile/[A-Za-z0-9_-]+|board/[A-Za-z0-9_-]+)/([A-Za-z0-9]{16,32})(?=/|$)")
+    private val BV_ID_RE = Regex("\\b([bB][vV][0-9A-Za-z]{10})\\b")
     private val AV_ID_RE = Regex("\\bav(\\d{3,15})\\b", RegexOption.IGNORE_CASE)
-    private val YT_ID_RE = Regex("^/(?:shorts/|embed/|live/|v/)([A-Za-z0-9_-]{11})(?=/|$)")
+    private val YT_ID_RE = Regex("^/(?:shorts/|embed/|live/|watch/|v/|e/)([A-Za-z0-9_-]{11})(?=/|$)")
     private val TWEET_ID_RE = Regex("/status(?:es)?/(\\d{5,25})(?=/|$)")
     private val TWEET_MEDIA_RE = Regex("/status(?:es)?/\\d{5,25}/video/(\\d+)(?=/|$)")
-    private val IG_CODE_RE = Regex("^/(?:p|reel|reels|tv)/([A-Za-z0-9_-]{5,24})(?=/|$)")
-    private val TIKTOK_ID_RE = Regex("^/(?:@[^/]+/(?:video|photo)/|embed/(?:v2/)?|player/v1/)(\\d{10,25})(?=/|$)")
-    private val FACEBOOK_ID_RE = Regex("/(?:reel|videos)/(?:[^/]+/)?(\\d{1,25})(?=/|$)")
-    private val VIMEO_ID_RE = Regex("^/(?:video/|channels/[^/]+/|groups/[^/]+/videos/|manage/videos/|showcase/\\d+/video/)?(\\d{5,15})(?=/|$)")
-    private val VIMEO_HASH_RE = Regex("^/\\d{5,15}/([A-Za-z0-9]{6,20})(?=/|$)")
+    private val IG_CODE_RE = Regex("^/(?:(?!share/)[^/]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]{5,24})(?=/|$)")
+    private val TIKTOK_ID_RE = Regex("^/(?:@[^/]*/(?:video|photo)/|v/|share/video/|i18n/share/video/|embed/(?:v[23]/)?|player/v1/)(\\d{10,25})(?:\\.html)?(?=/|$)")
+    private val FACEBOOK_ID_RE = Regex("/(?:reels?|videos)/(?:[^/]+/)?(\\d{1,25})(?=/|$)")
+    private val VIMEO_ID_RE = Regex("^/(?:video/|channels/[^/]+/|groups/[^/]+/videos/|manage/videos/|showcase/\\d+/video/|album/\\d+/video/|[^/]+/review/|ondemand/[^/]+/)?(\\d{5,15})(?=/|$)")
+    private val VIMEO_HASH_RE = Regex("^/(?:video/|channels/[^/]+/|[^/]+/review/)?\\d{5,15}/([A-Za-z0-9]{6,20})(?=/|$)")
     private val TB_JS_URL_RE = Regex(
         """(?:var\s+url|location\.href|targetUrl)\s*=\s*['"](https?://[^'"]+)['"]|location\.replace\(\s*['"](https?://[^'"]+)['"]\s*\)""",
         RegexOption.IGNORE_CASE,
@@ -36,10 +41,14 @@ object UrlUtils {
 
     val SHORT_LINK_HOSTS = setOf(
         "v.douyin.com",
+        "z.douyin.com",
         "v.kuaishou.com",
         "c.kuaishou.com",
+        "v.kuaishouapp.com",
         "chenzhongtech.com",
         "b23.tv",
+        "bili2233.cn",
+        "acg.tv",
         "xhslink.com",
         "t.cn",
         "dwz.cn",
@@ -49,8 +58,49 @@ object UrlUtils {
         "t.co",
         "fb.watch",
         "redd.it",
+        "v.redd.it",
         "instagr.am",
         "v.ixigua.com",
+    )
+
+    private val KNOWN_HTTPS_UPGRADE_HOSTS = setOf(
+        "douyin.com",
+        "iesdouyin.com",
+        "kuaishou.com",
+        "kuaishouapp.com",
+        "chenzhongtech.com",
+        "gifshow.com",
+        "kwai.com",
+        "xiaohongshu.com",
+        "xhslink.com",
+        "goofish.com",
+        "idlefish.com",
+        "2.taobao.com",
+        "m.tb.cn",
+        "bilibili.com",
+        "b23.tv",
+        "bili2233.cn",
+        "acg.tv",
+        "youtube.com",
+        "youtube-nocookie.com",
+        "youtu.be",
+        "tiktok.com",
+        "tiktokv.com",
+        "x.com",
+        "twitter.com",
+        "fxtwitter.com",
+        "vxtwitter.com",
+        "fixupx.com",
+        "fixvx.com",
+        "t.co",
+        "instagram.com",
+        "instagr.am",
+        "facebook.com",
+        "fb.watch",
+        "fb.com",
+        "reddit.com",
+        "redd.it",
+        "vimeo.com",
     )
 
     private val LOGIN_REDIRECT_HINTS = listOf(
@@ -90,15 +140,20 @@ object UrlUtils {
         "douyin.com" to "抖音",
         "iesdouyin.com" to "抖音",
         "tiktok.com" to "TikTok",
+        "tiktokv.com" to "TikTok",
         "bilibili.com" to "B站",
         "b23.tv" to "B站",
+        "bili2233.cn" to "B站",
+        "acg.tv" to "B站",
         "kuaishou.com" to "快手",
+        "kuaishouapp.com" to "快手",
         "chenzhongtech.com" to "快手",
         "gifshow.com" to "快手",
         "kwai.com" to "快手",
         "xiaohongshu.com" to "小红书",
         "xhslink.com" to "小红书",
         "goofish.com" to "闲鱼",
+        "idlefish.com" to "闲鱼",
         "2.taobao.com" to "闲鱼",
         "m.tb.cn" to "闲鱼",
         "weibo.com" to "微博",
@@ -112,10 +167,13 @@ object UrlUtils {
         "x.com" to "X",
         "fxtwitter.com" to "X",
         "vxtwitter.com" to "X",
+        "fixupx.com" to "X",
+        "fixvx.com" to "X",
         "instagram.com" to "Instagram",
         "instagr.am" to "Instagram",
         "facebook.com" to "Facebook",
         "fb.watch" to "Facebook",
+        "fb.com" to "Facebook",
         "reddit.com" to "Reddit",
         "redd.it" to "Reddit",
         "vimeo.com" to "Vimeo",
@@ -123,14 +181,29 @@ object UrlUtils {
 
     fun extractUrl(rawText: String?): String? {
         if (rawText.isNullOrBlank()) return null
-        val match = URL_RE.find(rawText.trim()) ?: return null
-        var candidate = match.value.trimEnd { it in TRAILING_PUNCT }
+        val trimmed = rawText.trim()
+        val rawCandidate = URL_RE.find(trimmed)?.value
+            ?: BARE_PLATFORM_URL_RE.find(trimmed)?.value?.let { "https://$it" }
+            ?: return null
+        var candidate = rawCandidate.trimEnd { it in TRAILING_PUNCT }
         for ((close, open) in listOf(')' to '(', ']' to '[', '}' to '{')) {
             while (candidate.endsWith(close) && candidate.count { it == close } > candidate.count { it == open }) {
                 candidate = candidate.dropLast(1)
             }
         }
         return candidate.ifBlank { null }
+    }
+
+    /**
+     * Real mobile share texts from platforms like Xiaohongshu (`http://xhslink.com/o/...`)
+     * emit `http://`. Upgrade only recognized first-party platform/short-link hosts so
+     * arbitrary cleartext HTTP URLs remain rejected.
+     */
+    fun upgradeKnownPlatformHttp(url: String): String {
+        if (!url.startsWith("http://", ignoreCase = true)) return url
+        val host = hostnameOf(url)
+        val known = KNOWN_HTTPS_UPGRADE_HOSTS.any { hostMatches(host, it) } || isXianyu(url)
+        return if (known) "https://" + url.substring(7) else url
     }
 
     fun isHttpsUrl(url: String?): Boolean {
@@ -203,16 +276,21 @@ object UrlUtils {
 
     fun isKuaishou(url: String): Boolean {
         val host = hostnameOf(url)
-        return hostMatches(host, "kuaishou.com") || hostMatches(host, "chenzhongtech.com") ||
-            hostMatches(host, "gifshow.com") || hostMatches(host, "kwai.com")
+        return hostMatches(host, "kuaishou.com") || hostMatches(host, "kuaishouapp.com") ||
+            hostMatches(host, "chenzhongtech.com") || hostMatches(host, "gifshow.com") ||
+            hostMatches(host, "kwai.com")
     }
 
     fun isXianyu(url: String): Boolean {
         val host = hostnameOf(url)
+        val lowered = url.lowercase()
         return hostMatches(host, "goofish.com") ||
+            hostMatches(host, "idlefish.com") ||
             hostMatches(host, "2.taobao.com") ||
             hostMatches(host, "m.tb.cn") ||
-            (hostMatches(host, "market.m.taobao.com") && url.contains("idleFish", ignoreCase = true))
+            (hostMatches(host, "taobao.com") && (
+                "idlefish" in lowered || "xianyu" in lowered || "goofish" in lowered
+            ))
     }
 
     fun isXiaohongshu(url: String): Boolean {
@@ -222,7 +300,8 @@ object UrlUtils {
 
     fun isBilibili(url: String): Boolean {
         val host = hostnameOf(url)
-        return hostMatches(host, "bilibili.com") || hostMatches(host, "b23.tv")
+        return hostMatches(host, "bilibili.com") || hostMatches(host, "b23.tv") ||
+            hostMatches(host, "bili2233.cn") || hostMatches(host, "acg.tv")
     }
 
     fun isYouTube(url: String): Boolean {
@@ -232,7 +311,7 @@ object UrlUtils {
 
     fun isTikTok(url: String): Boolean {
         val host = hostnameOf(url)
-        return hostMatches(host, "tiktok.com")
+        return hostMatches(host, "tiktok.com") || hostMatches(host, "tiktokv.com")
     }
 
     fun isXTwitter(url: String): Boolean {
@@ -240,7 +319,9 @@ object UrlUtils {
         return hostMatches(host, "x.com") ||
             hostMatches(host, "twitter.com") ||
             hostMatches(host, "fxtwitter.com") ||
-            hostMatches(host, "vxtwitter.com")
+            hostMatches(host, "vxtwitter.com") ||
+            hostMatches(host, "fixupx.com") ||
+            hostMatches(host, "fixvx.com")
     }
 
     fun isInstagram(url: String): Boolean {
@@ -250,7 +331,7 @@ object UrlUtils {
 
     fun isFacebook(url: String): Boolean {
         val host = hostnameOf(url)
-        return hostMatches(host, "facebook.com") || hostMatches(host, "fb.watch")
+        return hostMatches(host, "facebook.com") || hostMatches(host, "fb.watch") || hostMatches(host, "fb.com")
     }
 
     fun isReddit(url: String): Boolean {
@@ -281,8 +362,9 @@ object UrlUtils {
 
     fun xianyuItemIdOf(url: String): String? {
         if (!isXianyu(url)) return null
-        queryParam(url, "id")?.takeIf { it.all(Char::isDigit) && it.length in 6..20 }?.let { return it }
-        queryParam(url, "itemId")?.takeIf { it.all(Char::isDigit) && it.length in 6..20 }?.let { return it }
+        for (key in listOf("id", "itemId", "item_id")) {
+            queryParam(url, key)?.takeIf { it.all(Char::isDigit) && it.length in 6..20 }?.let { return it }
+        }
         return XIANYU_ID_RE.find(url)?.groupValues?.getOrNull(1)
     }
 
@@ -293,21 +375,37 @@ object UrlUtils {
 
     fun bilibiliBvidOf(url: String): String? {
         if (!isBilibili(url)) return null
-        return BV_ID_RE.find(url)?.groupValues?.getOrNull(1)
+        queryParam(url, "bvid")?.takeIf { it.matches(Regex("[bB][vV][0-9A-Za-z]{10}")) }?.let {
+            return "BV" + it.substring(2)
+        }
+        val match = BV_ID_RE.find(url)?.groupValues?.getOrNull(1) ?: return null
+        return "BV" + match.substring(2)
     }
 
     fun bilibiliAidOf(url: String): String? {
         if (!isBilibili(url)) return null
+        queryParam(url, "aid")?.takeIf { it.all(Char::isDigit) && it.length in 3..15 }?.let { return it }
         return AV_ID_RE.find(url)?.groupValues?.getOrNull(1)
     }
 
     fun youtubeVideoIdOf(url: String): String? {
         if (!isYouTube(url)) return null
         queryParam(url, "v")?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }?.let { return it }
-        if (hostMatches(hostnameOf(url), "youtu.be")) {
-            return Regex("^/([A-Za-z0-9_-]{11})(?=/|$)").find(pathOf(url))?.groupValues?.getOrNull(1)
+        val path = pathOf(url)
+        if (path == "/attribution_link") {
+            val nested = queryParam(url, "u")
+            if (!nested.isNullOrBlank()) {
+                val resolved = "https://www.youtube.com".toHttpUrlOrNull()?.resolve(nested)?.toString()
+                if (resolved != null && isYouTube(resolved)) {
+                    queryParam(resolved, "v")?.takeIf { it.matches(Regex("[A-Za-z0-9_-]{11}")) }?.let { return it }
+                    YT_ID_RE.find(pathOf(resolved))?.groupValues?.getOrNull(1)?.let { return it }
+                }
+            }
         }
-        return YT_ID_RE.find(pathOf(url))?.groupValues?.getOrNull(1)
+        if (hostMatches(hostnameOf(url), "youtu.be")) {
+            Regex("^/(?:shorts/)?([A-Za-z0-9_-]{11})(?=/|$)").find(path)?.groupValues?.getOrNull(1)?.let { return it }
+        }
+        return YT_ID_RE.find(path)?.groupValues?.getOrNull(1)
     }
 
     fun tiktokVideoIdOf(url: String): String? {
@@ -333,6 +431,12 @@ object UrlUtils {
 
     fun facebookVideoIdOf(url: String): String? {
         if (!isFacebook(url)) return null
+        if (pathOf(url) == "/plugins/video.php") {
+            val href = queryParam(url, "href")
+            if (!href.isNullOrBlank() && isHttpsUrl(href) && isFacebook(href) && pathOf(href) != "/plugins/video.php") {
+                return facebookVideoIdOf(href)
+            }
+        }
         queryParam(url, "v")?.takeIf { it.matches(Regex("[0-9]{1,25}")) }?.let { return it }
         return FACEBOOK_ID_RE.find(pathOf(url))?.groupValues?.getOrNull(1)
     }
@@ -366,6 +470,29 @@ object UrlUtils {
             }
             return "https://www.douyin.com/$kind/$it"
         }
+        if (isFacebook(url) && pathOf(url) == "/plugins/video.php") {
+            val href = queryParam(url, "href")
+            if (!href.isNullOrBlank() && isHttpsUrl(href) && isFacebook(href) && checkBlocked(href) == null) {
+                return href
+            }
+        }
+        if (isXiaohongshu(url) && pathOf(url).startsWith("/user/profile/")) {
+            val noteId = xhsNoteIdOf(url)
+            val parsed = url.toHttpUrlOrNull()
+            if (noteId != null && parsed != null) {
+                return parsed.newBuilder()
+                    .scheme("https")
+                    .host("www.xiaohongshu.com")
+                    .encodedPath("/explore/$noteId")
+                    .build()
+                    .toString()
+            }
+        }
+        if (hostMatches(hostnameOf(url), "instagr.am") && instagramShortcodeOf(url) != null) {
+            url.toHttpUrlOrNull()?.let { parsed ->
+                return parsed.newBuilder().scheme("https").host("www.instagram.com").build().toString()
+            }
+        }
         return url
     }
 
@@ -373,11 +500,29 @@ object UrlUtils {
         val host = hostnameOf(url)
         if (SHORT_LINK_HOSTS.any { hostMatches(host, it) }) return true
         val path = pathOf(url)
-        if (hostMatches(host, "tiktok.com") && path.startsWith("/t/")) return true
-        if (hostMatches(host, "reddit.com") && Regex("^/r/[^/]+/s/[^/]+").containsMatchIn(path)) return true
-        if (hostMatches(host, "facebook.com") && Regex("^/share/(?:v|r)/[^/]+").containsMatchIn(path)) return true
-        if (hostMatches(host, "instagram.com") && path.startsWith("/share/reel/")) return true
+        if ((hostMatches(host, "tiktok.com") || hostMatches(host, "tiktokv.com")) && path.startsWith("/t/")) return true
+        if ((hostMatches(host, "kuaishou.com") || hostMatches(host, "kuaishouapp.com")) && path.startsWith("/s/")) return true
+        if (hostMatches(host, "reddit.com") && Regex("^/(?:r|u|user)/[^/]+/s/[^/]+").containsMatchIn(path)) return true
+        if ((hostMatches(host, "facebook.com") || hostMatches(host, "fb.com")) &&
+            Regex("^/share/(?:(?:v|r|p)/)?[A-Za-z0-9_-]+(?:/|$)").containsMatchIn(path)
+        ) return true
+        if (hostMatches(host, "instagram.com") &&
+            Regex("^/share/(?:(?:reel|p)/)?[A-Za-z0-9_-]+(?:/|$)").containsMatchIn(path)
+        ) return true
         return false
+    }
+
+    /**
+     * Xiaohongshu's `xhslink.com` short links often redirect anonymous requests to
+     * `/404/sec_...?originalUrl=http%3A%2F%2Fwww.xiaohongshu.com%2Fdiscovery%2Fitem%2F...%26xsec_token%3D...`.
+     * Unwrapping `originalUrl` (only within xiaohongshu.com) recovers both the note ID and `xsec_token`.
+     */
+    internal fun recoverXhsOriginalUrl(redirectUrl: String): String? {
+        if (!hostMatches(hostnameOf(redirectUrl), "xiaohongshu.com")) return null
+        val orig = queryParam(redirectUrl, "originalUrl") ?: return null
+        val upgraded = upgradeKnownPlatformHttp(orig.trim())
+        if (!isHttpsUrl(upgraded) || !hostMatches(hostnameOf(upgraded), "xiaohongshu.com")) return null
+        return if (xhsNoteIdOf(upgraded) != null) upgraded else null
     }
 
     fun expandShareUrl(url: String, client: OkHttpClient = HttpClients.default): String {
@@ -403,7 +548,10 @@ object UrlUtils {
             if (next == current) break
             // Stop before cookieless login/captcha walls so we preserve noteId/xsec_token/shortcode
             val lowNext = next.lowercase()
-            if (LOGIN_REDIRECT_HINTS.any { lowNext.contains(it) }) break
+            if (LOGIN_REDIRECT_HINTS.any { lowNext.contains(it) }) {
+                recoverXhsOriginalUrl(next)?.let { current = it }
+                break
+            }
             current = next
         }
         return normalizeCanonicalUrl(current)
