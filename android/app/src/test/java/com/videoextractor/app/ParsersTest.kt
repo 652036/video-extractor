@@ -15,6 +15,10 @@ import com.videoextractor.app.engine.XianyuExtractor
 import com.videoextractor.app.engine.XiaohongshuExtractor
 import com.videoextractor.app.engine.YouTubeExtractor
 import com.videoextractor.app.model.ExtractResult
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -346,5 +350,112 @@ class ParsersTest {
         assertFalse(SniffHelper.looksLikeMediaUrl("https://rr1.googlevideo.com/videoplayback?mime=audio/mp4&itag=140"))
         assertFalse(SniffHelper.looksLikeMediaUrl("https://cdn.example.com/chunk.mp4?bytestart=0&byteend=999"))
         assertTrue(SniffHelper.looksLikeMediaUrl("https://rr1.googlevideo.com/videoplayback?itag=22&mime=video/mp4"))
+    }
+
+    @Test
+    fun douyinExtractBootstrapsGuestTtwidAndFallsBackToShareSetCookie() {
+        val awemeId = "7715717300212616458"
+        val stubHtml = """<html><script>window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"itemId":"$awemeId","serverToken":""}}};</script></html>"""
+        val fullHtml = """
+            <html><script>window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":[{
+              "aweme_id":"$awemeId",
+              "desc":"谁杀了人？",
+              "video":{"play_addr":{"uri":"v0d00fg10000dc9rnl7og65r5abav8tg","url_list":["https://aweme.snssdk.com/aweme/v1/playwm/?video_id=v0d00fg10000dc9rnl7og65r5abav8tg&ratio=720p&line=0"]}}
+            }]}}}};console.log("ok");</script></html>
+        """.trimIndent()
+
+        // Case A: guest ttwid registered via ttwid.bytedance.com succeeds on first share request.
+        val seenA = mutableListOf<Pair<String, String?>>()
+        val clientA = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            val cookie = req.header("Cookie")
+            seenA.add(url to cookie)
+            when (url) {
+                DouyinExtractor.TTWID_REGISTER_URL -> {
+                    assertNull(cookie)
+                    Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .header("Set-Cookie", "ttwid=guest-token-1; Path=/; Secure; HttpOnly")
+                        .body("""{"status_code":0}""".toResponseBody()).build()
+                }
+                "https://www.iesdouyin.com/share/video/$awemeId/" -> {
+                    val body = if (cookie == "ttwid=guest-token-1") fullHtml else stubHtml
+                    Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                        .body(body.toResponseBody()).build()
+                }
+                else -> error("Unexpected request: $url")
+            }
+        }.build()
+
+        val resA = DouyinExtractor.extract("https://www.douyin.com/video/$awemeId", clientA)
+        assertTrue(resA is ExtractResult.Success)
+        val vidA = (resA as ExtractResult.Success).video
+        assertEquals("谁杀了人？", vidA.title)
+        assertEquals(
+            "https://aweme.snssdk.com/aweme/v1/play/?video_id=v0d00fg10000dc9rnl7og65r5abav8tg&ratio=720p&line=0",
+            vidA.directUrl,
+        )
+        assertEquals(
+            listOf(
+                DouyinExtractor.TTWID_REGISTER_URL to null,
+                "https://www.iesdouyin.com/share/video/$awemeId/" to "ttwid=guest-token-1",
+            ),
+            seenA,
+        )
+
+        // Case B: if ttwid register fails, Set-Cookie: ttwid from first share response triggers immediate retry.
+        val shareCookiesB = mutableListOf<String?>()
+        val clientB = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            when (url) {
+                DouyinExtractor.TTWID_REGISTER_URL -> {
+                    Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(503).message("Unavailable")
+                        .body("".toResponseBody()).build()
+                }
+                "https://www.iesdouyin.com/share/video/$awemeId/" -> {
+                    val cookie = req.header("Cookie")
+                    shareCookiesB.add(cookie)
+                    if (cookie == "ttwid=share-token-2") {
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                            .body(fullHtml.toResponseBody()).build()
+                    } else {
+                        Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                            .header("Set-Cookie", "ttwid=share-token-2; Domain=.iesdouyin.com; Path=/")
+                            .body(stubHtml.toResponseBody()).build()
+                    }
+                }
+                else -> error("Unexpected request: $url")
+            }
+        }.build()
+
+        val resB = DouyinExtractor.extract("https://www.douyin.com/video/$awemeId", clientB)
+        assertTrue(resB is ExtractResult.Success)
+        assertEquals(listOf(null, "ttwid=share-token-2"), shareCookiesB)
+    }
+
+    @Test
+    fun douyinDewatermarkRewritesMDouyinHostAndFallsBackToPlayAddrUri() {
+        assertEquals(
+            "https://aweme.snssdk.com/aweme/v1/play/?video_id=v0d00&ratio=720p&line=0",
+            DouyinExtractor.dewatermark("https://m.douyin.com/aweme/v1/playwm/?video_id=v0d00&ratio=720p&line=0"),
+        )
+        assertEquals(
+            "https://aweme.snssdk.com/aweme/v1/play/?video_id=v0d00&ratio=720p&line=0",
+            DouyinExtractor.dewatermark("https://aweme.snssdk.com/aweme/v1/play_wm/?video_id=v0d00&ratio=720p&line=0"),
+        )
+        val uriOnlyJson = """{
+            "loaderData": {"video_(id)/page": {"videoInfoRes": {"item_list": [{
+                "aweme_id": "7715717300212616458",
+                "desc": "仅 URI 回退",
+                "video": {"play_addr": {"uri": "v0d00fg10000dc9rnl7og65r5abav8tg", "url_list": []}}
+            }]}}}
+        }"""
+        val res = DouyinExtractor.parseRouterDataJson(uriOnlyJson, "https://www.douyin.com/video/7715717300212616458")
+        assertTrue(res is ExtractResult.Success)
+        assertEquals(
+            "https://aweme.snssdk.com/aweme/v1/play/?video_id=v0d00fg10000dc9rnl7og65r5abav8tg&ratio=1080p&line=0",
+            (res as ExtractResult.Success).video.directUrl,
+        )
     }
 }

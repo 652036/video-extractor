@@ -151,3 +151,94 @@ def test_both_transports_stop_before_a_blocked_redirect(monkeypatch, synthetic_c
         sharepage._fetch(CHAIN[0], {})
     assert httpx_seen == [CHAIN[0]]
     assert curl_seen == [CHAIN[0]]
+
+
+_DOUYIN_ID = "7715717300212616458"
+_DOUYIN_STUB_HTML = (
+    '<html><script>window._ROUTER_DATA = {"loaderData":{"video_(id)/page":'
+    '{"itemId":"7715717300212616458","serverToken":""}}};</script></html>'
+)
+_DOUYIN_FULL_HTML = (
+    '<html><script>window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":[{'
+    '"aweme_id":"7715717300212616458","desc":"谁杀了人？",'
+    '"video":{"play_addr":{"uri":"v0d00fg10000dc9rnl7og65r5abav8tg",'
+    '"url_list":["https://aweme.snssdk.com/aweme/v1/playwm/?video_id=v0d00fg10000dc9rnl7og65r5abav8tg&ratio=720p&line=0"]}}'
+    '}]}}}}; </script></html>'
+)
+
+
+def test_douyin_registers_guest_ttwid_without_sending_user_cookies(monkeypatch, synthetic_cookies):
+    calls = []
+
+    def respond(request):
+        url = str(request.url)
+        cookies = _cookie_values(request.headers)
+        calls.append((request.method, url, cookies))
+        if url == sharepage.TTWID_REGISTER_URL:
+            assert cookies == {}
+            return httpx.Response(
+                200,
+                json={"status_code": 0},
+                headers={"Set-Cookie": "ttwid=guest-ttwid-123; Path=/; Secure; HttpOnly"},
+            )
+        if url == f"https://www.iesdouyin.com/share/video/{_DOUYIN_ID}/":
+            assert cookies == {"ttwid": "guest-ttwid-123"}
+            return httpx.Response(200, text=_DOUYIN_FULL_HTML)
+        raise AssertionError(f"unexpected request: {url}")
+
+    _install_httpx(monkeypatch, respond)
+    with cookie_scope(synthetic_cookies):
+        res = sharepage._extract_douyin(f"https://www.douyin.com/video/{_DOUYIN_ID}")
+    assert res["ok"] is True
+    assert res["title"] == "谁杀了人？"
+    assert res["direct_url"] == "https://aweme.snssdk.com/aweme/v1/play/?video_id=v0d00fg10000dc9rnl7og65r5abav8tg&ratio=720p&line=0"
+    assert [url for _, url, _ in calls] == [
+        sharepage.TTWID_REGISTER_URL,
+        f"https://www.iesdouyin.com/share/video/{_DOUYIN_ID}/",
+    ]
+
+
+def test_douyin_retries_with_share_page_set_cookie_when_register_fails(monkeypatch):
+    share_hits = []
+
+    def respond(request):
+        url = str(request.url)
+        cookies = _cookie_values(request.headers)
+        if url == sharepage.TTWID_REGISTER_URL:
+            return httpx.Response(503, text="unavailable")
+        if url == f"https://www.iesdouyin.com/share/video/{_DOUYIN_ID}/":
+            share_hits.append(cookies)
+            if cookies.get("ttwid") == "share-ttwid-456":
+                return httpx.Response(200, text=_DOUYIN_FULL_HTML)
+            return httpx.Response(
+                200,
+                text=_DOUYIN_STUB_HTML,
+                headers={"Set-Cookie": "ttwid=share-ttwid-456; Domain=.iesdouyin.com; Path=/; HttpOnly"},
+            )
+        raise AssertionError(f"unexpected request: {url}")
+
+    _install_httpx(monkeypatch, respond)
+    with cookie_scope(CookieOpts()):
+        res = sharepage._extract_douyin(f"https://www.douyin.com/video/{_DOUYIN_ID}")
+    assert res["ok"] is True
+    assert share_hits == [{}, {"ttwid": "share-ttwid-456"}]
+
+
+def test_douyin_dewatermark_and_browser_static_asset_filter():
+    from app.engines import douyin_browser
+
+    assert (
+        sharepage._dewatermark("https://m.douyin.com/aweme/v1/playwm/?video_id=v0d00&ratio=720p&line=0")
+        == "https://aweme.snssdk.com/aweme/v1/play/?video_id=v0d00&ratio=720p&line=0"
+    )
+    assert (
+        sharepage._dewatermark("https://aweme.snssdk.com/aweme/v1/playwm/?video_id=v0d00&ratio=720p&line=0")
+        == "https://aweme.snssdk.com/aweme/v1/play/?video_id=v0d00&ratio=720p&line=0"
+    )
+    assert not douyin_browser._looks_video(
+        "https://lf-douyin-mobile.bytecdn.com/obj/growth-douyin-share/growth/douyin_ug/static/js/video.76ad7346.js"
+    )
+    assert douyin_browser._looks_video(
+        "https://v5-dy-ov-experiment.zjcdn.com/abc/video/tos/cn/xyz?mime_type=video_mp4"
+    )
+

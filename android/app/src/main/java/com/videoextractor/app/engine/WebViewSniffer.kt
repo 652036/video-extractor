@@ -306,6 +306,7 @@ class WebViewSniffer(private val appContext: Context) {
                 webView = wv
 
                 var pageTitle: String? = null
+                var douyinShareReloaded = false
 
                 fun completeVideo(
                     rawUrl: String,
@@ -527,6 +528,7 @@ class WebViewSniffer(private val appContext: Context) {
                             }
                         }
                         if (UrlUtils.isDouyin(canonicalUrl) && !deferred.isCompleted) {
+                            val currentUrl = url.orEmpty()
                             view?.evaluateJavascript(
                                 "(function(){try{return window._ROUTER_DATA?JSON.stringify(window._ROUTER_DATA):'';}catch(e){return '';}})()",
                             ) { raw ->
@@ -543,6 +545,15 @@ class WebViewSniffer(private val appContext: Context) {
                                         ))
                                     } else if (parsed is ExtractResult.NoVideo && !deferred.isCompleted) {
                                         deferred.complete(parsed)
+                                    } else if (
+                                        !douyinShareReloaded &&
+                                        currentUrl.contains("/share/") &&
+                                        !unescaped.contains("videoInfoRes")
+                                    ) {
+                                        // First visit to m.douyin.com / iesdouyin.com sets ttwid without videoInfoRes.
+                                        douyinShareReloaded = true
+                                        runCatching { CookieManager.getInstance().flush() }
+                                        view?.reload()
                                     }
                                 } catch (_: Exception) {
                                     // ignore

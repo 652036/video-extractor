@@ -4,17 +4,45 @@ import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 
 object DouyinExtractor {
     private val ROUTER_DATA_RE = Regex("""window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*;?\s*</script>""", RegexOption.DOT_MATCHES_ALL)
+    private val TTWID_VALUE_RE = Regex("""^[^\s;\r\n]+$""")
+    internal const val TTWID_REGISTER_URL = "https://ttwid.bytedance.com/ttwid/union/register/"
+    private const val TTWID_REGISTER_BODY =
+        """{"region":"cn","aid":6383,"needFid":false,"service":"www.douyin.com","migrate_info":{"ticket":"","source":"node"},"cbUrlProtocol":"https","union":true}"""
+    private const val TTWID_TTL_MS = 30L * 60L * 1000L
+
+    @Volatile
+    private var cachedGuestTtwid: Pair<String, Long>? = null
+
+    internal fun clearCachedTtwid() {
+        cachedGuestTtwid = null
+    }
 
     fun dewatermark(url: String): String {
         val normalized = normalizeUrl(url) ?: return url
-        return normalized.replace("/playwm/", "/play/")
+        val cleaned = normalized
+            .replace("/playwm/", "/play/")
+            .replace("/play_wm/", "/play/")
+            .replace("/playwm?", "/play?")
+            .replace("/play_wm?", "/play?")
+        val httpUrl = cleaned.toHttpUrlOrNull() ?: return cleaned
+        // m.douyin.com returns HTTP 404 on /aweme/v1/play/; aweme.snssdk.com serves the watermark-free redirect.
+        if (httpUrl.host.equals("m.douyin.com", ignoreCase = true) &&
+            httpUrl.encodedPath.contains("/aweme/v1/play", ignoreCase = true)
+        ) {
+            return httpUrl.newBuilder().host("aweme.snssdk.com").build().toString()
+        }
+        return cleaned
     }
 
     fun normalizeUrl(raw: String?): String? {
@@ -31,6 +59,68 @@ object DouyinExtractor {
             u.startsWith("//") -> "https:$u"
             else -> null
         }
+    }
+
+    internal fun extractTtwidFromSetCookies(setCookies: List<String>): String? {
+        for (raw in setCookies) {
+            val first = raw.substringBefore(';').trim()
+            val eq = first.indexOf('=')
+            if (eq <= 0) continue
+            val name = first.substring(0, eq).trim()
+            val value = first.substring(eq + 1).trim()
+            if (name == "ttwid" && value.isNotEmpty() && TTWID_VALUE_RE.matches(value)) {
+                return value
+            }
+        }
+        return null
+    }
+
+    internal fun fetchGuestTtwid(client: OkHttpClient): String? {
+        return try {
+            // Strictly anonymous registration: never attach user WebView cookies.
+            val req = Request.Builder()
+                .url(TTWID_REGISTER_URL)
+                .header(HttpClients.NO_POLICY_REDIRECT_HEADER, "1")
+                .header("User-Agent", HttpClients.IPHONE_UA)
+                .header("Accept", "application/json, text/plain, */*")
+                .post(TTWID_REGISTER_BODY.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) null
+                else extractTtwidFromSetCookies(resp.headers("Set-Cookie"))
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun cachedOrFetchGuestTtwid(client: OkHttpClient, forceRefresh: Boolean = false): String? {
+        val useCache = client === HttpClients.default
+        val now = System.currentTimeMillis()
+        if (useCache && !forceRefresh) {
+            cachedGuestTtwid?.let { (token, expiresAt) ->
+                if (expiresAt > now) return token
+            }
+        }
+        val fresh = fetchGuestTtwid(client) ?: return null
+        if (useCache) {
+            cachedGuestTtwid = fresh to (now + TTWID_TTL_MS)
+        }
+        return fresh
+    }
+
+    private fun buildShareCookieHeader(
+        webViewCookies: String?,
+        guestTtwid: String?,
+        overrideTtwid: String? = null,
+    ): String? {
+        val parsed = HttpClients.parseCookieHeader(webViewCookies)
+        when {
+            !overrideTtwid.isNullOrBlank() -> parsed["ttwid"] = overrideTtwid
+            parsed["ttwid"].isNullOrBlank() && !guestTtwid.isNullOrBlank() -> parsed["ttwid"] = guestTtwid
+        }
+        if (parsed.isEmpty()) return null
+        return parsed.entries.joinToString("; ") { (k, v) -> "$k=$v" }
     }
 
     private fun bestBitRateUrl(video: JSONObject?): String? {
@@ -54,7 +144,14 @@ object DouyinExtractor {
 
     fun parseRouterDataJson(jsonText: String, pageUrl: String): ExtractResult? {
         return try {
-            val root = JSONObject(jsonText)
+            parseRouterDataObject(JSONObject(jsonText), pageUrl)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun parseRouterDataObject(root: JSONObject, pageUrl: String): ExtractResult? {
+        return try {
             val targetId = UrlUtils.awemeIdOf(pageUrl) ?: return null
             val item = TargetItemSelector.find(root, targetId, listOf("aweme_id", "awemeId")) {
                 it.has("video") || it.has("images") || it.has("aweme_type")
@@ -65,7 +162,11 @@ object DouyinExtractor {
             val urlList = playAddr?.optJSONArray("url_list")
             val rawDirect = bestBitRateUrl(video)
                 ?: firstHttp(urlList)
-                ?: video?.optString("vid")?.takeIf { it.isNotBlank() }?.let {
+                ?: playAddr?.optString("uri")?.takeIf { it.isNotBlank() && it != "null" }?.let { uri ->
+                    if (uri.startsWith("http://") || uri.startsWith("https://") || uri.startsWith("//")) uri
+                    else "https://aweme.snssdk.com/aweme/v1/play/?video_id=$uri&ratio=1080p&line=0"
+                }
+                ?: video?.optString("vid")?.takeIf { it.isNotBlank() && it != "null" }?.let {
                     "https://aweme.snssdk.com/aweme/v1/play/?video_id=$it&ratio=1080p&line=0"
                 }
             val cover = firstHttp(video?.optJSONObject("cover")?.optJSONArray("url_list"))
@@ -98,6 +199,24 @@ object DouyinExtractor {
         for (match in ROUTER_DATA_RE.findAll(html)) {
             parseRouterDataJson(match.groupValues[1], pageUrl)?.let { return it }
         }
+        val marker = "window._ROUTER_DATA"
+        var pos = html.indexOf(marker)
+        while (pos >= 0) {
+            val eq = html.indexOf('=', pos + marker.length)
+            if (eq < 0) break
+            val brace = html.indexOf('{', eq + 1)
+            if (brace < 0) break
+            val sliceEnd = minOf(html.length, brace + 500_000)
+            val parsedObj = try {
+                JSONTokener(html.substring(brace, sliceEnd)).nextValue() as? JSONObject
+            } catch (_: Exception) {
+                null
+            }
+            if (parsedObj != null) {
+                parseRouterDataObject(parsedObj, pageUrl)?.let { return it }
+            }
+            pos = html.indexOf(marker, brace + 1)
+        }
         // A page-wide play URL can belong to an advertisement or a recommended item.
         return null
     }
@@ -113,29 +232,82 @@ object DouyinExtractor {
 
     fun extract(url: String, client: OkHttpClient = HttpClients.default): ExtractResult? {
         val awemeId = UrlUtils.awemeIdOf(url) ?: return null
-        val targets = listOf(
-            "https://m.douyin.com/share/video/$awemeId",
-            "https://www.iesdouyin.com/share/video/$awemeId/",
-        )
-        for (shareUrl in targets) {
+        val isNote = url.contains("/note/") || url.contains("/slides/")
+        val targets = if (isNote) {
+            listOf(
+                "https://www.iesdouyin.com/share/note/$awemeId",
+                "https://www.iesdouyin.com/share/video/$awemeId/",
+                "https://m.douyin.com/share/video/$awemeId",
+            )
+        } else {
+            listOf(
+                "https://www.iesdouyin.com/share/video/$awemeId/",
+                "https://m.douyin.com/share/video/$awemeId",
+                "https://www.iesdouyin.com/share/note/$awemeId",
+            )
+        }
+
+        var guestTtwid: String? = null
+        var triedRegister = false
+        var refreshedCached = false
+
+        fun fetchShare(shareUrl: String, cookieHeader: String?): Pair<ExtractResult?, String?> {
             val reqBuilder = Request.Builder()
                 .url(shareUrl)
                 .header("User-Agent", HttpClients.IPHONE_UA)
                 .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 .header("Accept-Language", "zh-CN,zh;q=0.9")
-            val cookies = HttpClients.webViewCookiesFor(shareUrl)
-                ?: HttpClients.webViewCookiesFor("https://www.douyin.com/")
-            cookies?.let { reqBuilder.header("Cookie", it) }
+            cookieHeader?.let { reqBuilder.header("Cookie", it) }
 
-            val hit = try {
+            return try {
                 client.newCall(reqBuilder.build()).execute().use { resp ->
-                    if (!resp.isSuccessful) null
-                    else parseShareHtml(resp.body?.string().orEmpty(), url)
+                    val setTtwid = extractTtwidFromSetCookies(resp.headers("Set-Cookie"))
+                    val parsed = if (resp.isSuccessful) {
+                        parseShareHtml(resp.body?.string().orEmpty(), url)
+                    } else null
+                    parsed to setTtwid
                 }
             } catch (_: Exception) {
-                null
+                null to null
             }
+        }
+
+        for (shareUrl in targets) {
+            val webViewCookies = HttpClients.webViewCookiesFor(shareUrl)
+            val webViewTtwid = HttpClients.parseCookieHeader(webViewCookies)["ttwid"]?.takeIf { it.isNotBlank() }
+            val usedCached = webViewTtwid == null && guestTtwid == null &&
+                client === HttpClients.default && cachedGuestTtwid != null
+            if (webViewTtwid == null && !triedRegister) {
+                triedRegister = true
+                guestTtwid = cachedOrFetchGuestTtwid(client)
+            }
+            val sentTtwid = webViewTtwid ?: guestTtwid
+            val initialCookie = buildShareCookieHeader(webViewCookies, guestTtwid)
+
+            val (hit, responseTtwid) = fetchShare(shareUrl, initialCookie)
             if (hit != null) return hit
+
+            // Fallback 1: if ttwid registration failed or was stale, use Set-Cookie: ttwid returned by the share page.
+            if (!responseTtwid.isNullOrBlank() && responseTtwid != sentTtwid) {
+                guestTtwid = responseTtwid
+                if (client === HttpClients.default) {
+                    cachedGuestTtwid = responseTtwid to (System.currentTimeMillis() + TTWID_TTL_MS)
+                }
+                val retryCookie = buildShareCookieHeader(webViewCookies, guestTtwid, overrideTtwid = responseTtwid)
+                val (retryHit, _) = fetchShare(shareUrl, retryCookie)
+                if (retryHit != null) return retryHit
+            } else if ((usedCached || webViewTtwid != null) && !refreshedCached) {
+                // Fallback 2: refresh an expired cached or stale WebView ttwid once.
+                refreshedCached = true
+                triedRegister = true
+                val fresh = cachedOrFetchGuestTtwid(client, forceRefresh = true)
+                if (!fresh.isNullOrBlank() && fresh != sentTtwid) {
+                    guestTtwid = fresh
+                    val retryCookie = buildShareCookieHeader(webViewCookies, guestTtwid, overrideTtwid = fresh)
+                    val (retryHit, _) = fetchShare(shareUrl, retryCookie)
+                    if (retryHit != null) return retryHit
+                }
+            }
         }
         return null
     }

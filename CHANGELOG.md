@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) where tagged.
 
+## [1.2.4] - 2026-12-06
+
+### Fixed
+
+- **Douyin share-page guest `ttwid` bootstrap (Android & Web)**: register an anonymous guest `ttwid` cookie (never sending user cookies) scoped strictly to Douyin share hosts so `iesdouyin.com` / `m.douyin.com` reliably hydrate `videoInfoRes` on the first request, with immediate `Set-Cookie: ttwid` retry and stale-cookie refresh fallbacks.
+- **Douyin dewatermark 404 fix & fallbacks**: rewrite `m.douyin.com/aweme/v1/playwm/` to `aweme.snssdk.com/aweme/v1/play/` (avoiding HTTP 404 on `m.douyin.com`), add `play_addr.uri` / `bit_rate` fallbacks, filter static `.js`/`.css`/image assets from `douyin-browser` candidates, and reload Douyin `/share/` pages once in WebView / headless browser if the initial load omitted `videoInfoRes`.
+
+### Validation
+
+- Added offline regression tests for anonymous `ttwid` registration, `Set-Cookie` retry fallback, `m.douyin.com` dewatermark rewriting, `play_addr.uri` fallback, and browser static-asset filtering across Python (`pytest`) and Android (`testDebugUnitTest`).
+
 ## [1.2.3] - 2026-12-05
 
 ### Fixed
