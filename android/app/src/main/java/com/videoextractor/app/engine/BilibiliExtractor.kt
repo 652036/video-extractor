@@ -25,14 +25,18 @@ object BilibiliExtractor {
             get() = "https://www.bilibili.com/video/$bvid/" + (pageIndex?.let { "?p=$it" } ?: "")
     }
 
-    /** A present but invalid p value must never turn into an implicit request for part one. */
+    /** A present but invalid p (or player.bilibili.com page) value must never turn into an implicit request for part one. */
     internal fun requestedPageIndex(url: String): Int? {
-        val values = url.toHttpUrlOrNull()?.queryParameterValues("p").orEmpty()
+        val httpUrl = url.toHttpUrlOrNull()
+        val pValues = httpUrl?.queryParameterValues("p").orEmpty()
+        val usePlayerPage = pValues.isEmpty() && UrlUtils.hostMatches(UrlUtils.hostnameOf(url), "player.bilibili.com")
+        val values = if (usePlayerPage) httpUrl?.queryParameterValues("page").orEmpty() else pValues
+        val paramName = if (usePlayerPage) "page" else "p"
         if (values.isEmpty()) return null
-        require(values.size == 1) { "B站链接包含多个 p 参数，请保留一个有效分P编号" }
+        require(values.size == 1) { "B站链接包含多个 $paramName 参数，请保留一个有效分P编号" }
         val raw = values.single()
         val pageIndex = raw?.takeIf { it.matches(Regex("[0-9]+")) }?.toIntOrNull()
-        require(pageIndex != null && pageIndex >= 1) { "B站 p 参数必须是大于等于 1 的整数" }
+        require(pageIndex != null && pageIndex >= 1) { "B站 $paramName 参数必须是大于等于 1 的整数" }
         return pageIndex
     }
 

@@ -180,7 +180,7 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun openInteractiveBrowser(targetUrl: String? = null) {
         val url = targetUrl ?: run {
-            val extracted = UrlUtils.extractUrl(_state.value.inputText)
+            val extracted = UrlUtils.extractUrl(_state.value.inputText)?.let(UrlUtils::upgradeKnownPlatformHttp)
             if (extracted == null) {
                 null
             } else {
