@@ -1,83 +1,82 @@
-# Changelog
+# 更新日志
 
-All notable changes to this project will be documented in this file.
+本项目的所有重要变更都将记录在此文件中。
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) where tagged.
+格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)规范。
 
 ## [1.2.4] - 2026-12-06
 
-### Fixed
+### 修复
 
-- **Douyin share-page guest `ttwid` bootstrap (Android & Web)**: register an anonymous guest `ttwid` cookie (never sending user cookies) scoped strictly to Douyin share hosts so `iesdouyin.com` / `m.douyin.com` reliably hydrate `videoInfoRes` on the first request, with immediate `Set-Cookie: ttwid` retry and stale-cookie refresh fallbacks.
-- **Douyin dewatermark 404 fix & fallbacks**: rewrite `m.douyin.com/aweme/v1/playwm/` to `aweme.snssdk.com/aweme/v1/play/` (avoiding HTTP 404 on `m.douyin.com`), add `play_addr.uri` / `bit_rate` fallbacks, filter static `.js`/`.css`/image assets from `douyin-browser` candidates, and reload Douyin `/share/` pages once in WebView / headless browser if the initial load omitted `videoInfoRes`.
+- **抖音分享页匿名 `ttwid` 预获取（Android & Web）**：在直连 `iesdouyin.com` / `m.douyin.com` 分享页前预获取匿名游客 `ttwid`（严格限定在抖音分享域名作用域，绝不发送任何用户 Cookie），让首轮请求即可稳定拿到 `videoInfoRes`；同时支持注册失败时依据分享页 `Set-Cookie: ttwid` 立即重试，以及旧缓存或过期 WebView Cookie 自动刷新回退。
+- **抖音去水印 404 修复与多级回退**：修复 `m.douyin.com/aweme/v1/playwm/` 去水印后返回 HTTP 404 的问题，自动改写主机为 `aweme.snssdk.com/aweme/v1/play/`；补充 `play_addr.uri`、`bit_rate` 与 `JSONTokener` 解析回退；过滤 `douyin-browser` 候选中的 `.js`/`.css`/图片等静态资源；当 WebView 或无头浏览器首次加载抖音 `/share/` 页缺少 `videoInfoRes` 时自动重载一次。
 
-### Validation
+### 验证
 
-- Added offline regression tests for anonymous `ttwid` registration, `Set-Cookie` retry fallback, `m.douyin.com` dewatermark rewriting, `play_addr.uri` fallback, and browser static-asset filtering across Python (`pytest`) and Android (`testDebugUnitTest`).
+- 新增 Python（`pytest`）与 Android（`testDebugUnitTest`）离线回归测试，覆盖匿名 `ttwid` 注册、`Set-Cookie` 重试回退、`m.douyin.com` 去水印主机改写、`play_addr.uri` 回退及浏览器静态资源过滤。
 
 ## [1.2.3] - 2026-12-05
 
-### Fixed
+### 修复
 
-- Preserve both Android and Web/API. Expand common Facebook/Instagram/TikTok share formats and other first-party content URLs without losing signed parameters or allowing arbitrary redirectors into opaque engines.
-- Match structured Douyin/Kuaishou/TikTok/Xiaohongshu/Instagram/Facebook data to the requested item; preserve X video attachment selection and stop accepting unrelated page advertisements as media. Automatic Android WebView fallback uses structured target data on these recommendation-heavy platforms.
-- Reuse a share parser's verified expansion when scheduling remaining Web engines. Normalize ordinary Vimeo video pages to the same-ID player entry, preserving privacy hashes.
-- Check bounded media bytes before accepting direct candidates; HTTP errors, HTML/JSON disguised as video and partial range responses no longer count as usable direct results. Web merge metadata, unavailable previews and readable manifests are reported separately from completed downloads.
-- Keep original authentication errors instead of replacing every failure with a Cookie prompt. Report the Douyin browser engine unavailable when its browser executable is absent.
-- Android preserves Bilibili part selection and refuses invalid parts, multi-segment or separate-track results instead of silently saving the first segment. Reddit tracks with missing or uncertain audio and HLS/DASH are explicitly preview-only; saving remains available for supported complete single-file candidates.
-- Recheck media type, response lengths and storage publication before reporting a saved file. Re-evaluate Android Cookie scope for redirect targets and each playback resource; reject HTTPS downgrades.
+- 同时保留 Android 与 Web / API 双端。支持展开常见的 Facebook / Instagram / TikTok 分享链接及其他第一方内容链接，保留签名参数，不把任意跳转链接直接送入不透明第三方引擎。
+- 抖音、快手、TikTok、小红书、Instagram、Facebook 均按目标作品 ID 精确匹配结构化数据；保留 X（Twitter）多附件视频索引选择，不再把页面推荐流或广告误判为目标视频。Android 后台 WebView 兜底在这些推荐流平台也仅接受与目标帖子匹配的结构化数据。
+- Web 端复用分享页解析已验证的展开结果来调度后续引擎；将普通 Vimeo 视频页规范化到同 ID 播放器入口并保留隐私哈希参数。
+- 接受直链候选前限量探测媒体文件头，拒绝 HTTP 错误、伪装成视频的 HTML/JSON 响应以及异常分段范围。Web 端将合并流元数据、不可预览与可读播放清单与完整直链明确区分。
+- 保留原始登录/鉴权错误提示，不再把所有失败都统一替换为 Cookie 提示；未安装浏览器可执行文件时正确将 `douyin-browser` 标记为不可用。
+- Android 端保留 B 站分 P 选择，遇到无效分 P、多段 `durl` 或分离音视频轨道时明确拦截，不再静默保存第一集、第一段或静音视频；Reddit 缺少或无法确认音轨的视频以及 HLS/DASH 明确标记为仅预览/复制。
+- 保存文件前再次校验实际媒体类型、响应字节数与相册发布结果；对重定向目标和每个播放资源重新计算 Android Cookie 作用域，拒绝 HTTPS 降级。
 
-### Validation
+### 验证
 
-- Added offline regression cases for route selection, safe short-link recovery, target identity, media response checks, Cookie scope and download completeness. These checks do not certify every platform's current availability, full decoding or watermark status.
+- 新增路由选择、安全短链还原、目标作品身份校验、媒体响应检查、Cookie 作用域与下载完整性的离线回归测试。注：离线测试不代表所有平台当前线上可用性、整片解码或无水印状态。
 
 ## [1.2.2]
 
-### Fixed
+### 修复
 
-- **Release APK WebView bridge (R8 full-mode)**: kept `@JavascriptInterface` annotations and public `SnifferJsBridge` class in `proguard-rules.pro` so release builds never strip `VEBridge.onEvent`.
-- **WebView thread-safety & Douyin WAF redirect**: captured `User-Agent` on the Main thread (fixing background-thread `WebView.getSettings()` crashes on `targetSdk 35`); started Douyin background sniffing at `https://www.douyin.com/video/{id}` so Douyin completes its JS WAF check and redirects to `m.douyin.com/share/video/{id}` with `play_addr` in `window._ROUTER_DATA`; blocked non-HTTP(S) deep-link schemes (`snssdk1128://`, `aweme://`, `intent://`); added `onRenderProcessGone`, JS dialog handlers, and `NonCancellable` WebView cleanup.
-- **URL extraction & short-link expansion**: stopped `URL_RE` at non-ASCII characters so adjacent Chinese share text is never glued onto URLs; switched host/query parsing to OkHttp `HttpUrl`; made short-link expansion hop-by-hop stopping before login/captcha walls; added `sameSite()`, Vimeo privacy hash, Douyin `/share/note/` & `/share/slides/`, and Xiaohongshu `/user/profile/{uid}/{noteId}` support.
-- **Downloader & Foreground Service hardening**: inverted `RandomAccessFile` / `coroutineScope` lifetime to prevent `FileChannel` close races; restricted Range probing to HTTP 206 with `Content-Range` offset validation and cross-host cookie isolation; added `StatFs` free-space check, EMA speed smoothing, and `MediaScannerConnection` for API < 29; eliminated FGS 5-second ANR paths, added Android 15 `onTimeout`, guarded `file://` URIs against `FileUriExposedException`, and added monotonic job generation tracking to prevent multi-download cancellation races.
-- **Extractors & UI reliability**: fixed `\u0026`/`\u003D` unescaping and highest-bitrate H.264 selection in Douyin, `mtsVid`-only items and punish HTML detection in Xianyu, image-only `NoVideo` detection across Douyin/Xiaohongshu/TikTok/Reddit/X, Bilibili `?p=N` multi-part support, YouTube progressive-before-HLS fallback, clipboard empty-item crash guard, API 24–28 `WRITE_EXTERNAL_STORAGE` runtime permission, `MainActivity` share-intent rotation guard, and ExoPlayer lifecycle pause + error overlay.
+- **Release APK WebView 桥接（R8 Full Mode）**：在 `proguard-rules.pro` 中保留 `@JavascriptInterface` 注解及公开 `SnifferJsBridge` 类，避免 Release 混淆裁剪 `VEBridge.onEvent`。
+- **WebView 线程安全与抖音 WAF 跳转**：在主线程读取 `User-Agent`（修复 `targetSdk 35` 后台线程调用 `WebView.getSettings()` 崩溃）；抖音后台嗅探从 `https://www.douyin.com/video/{id}` 入口进入以通过 JS WAF 并跳转到 `m.douyin.com/share/video/{id}` 获取 `window._ROUTER_DATA` 中的 `play_addr`；拦截非 HTTP(S) 唤端协议（`snssdk1128://`、`aweme://`、`intent://`）；补充 `onRenderProcessGone`、JS 弹窗拦截与 `NonCancellable` WebView 清理。
+- **链接提取与短链展开**：`URL_RE` 遇到非 ASCII 字符即停止匹配，避免把紧邻中文分享口令粘到网址末尾；改用 OkHttp `HttpUrl` 解析主机和参数；短链改为逐跳展开并在登录墙/验证码前停止；新增 `sameSite()`、Vimeo 隐私哈希、抖音 `/share/note/` 与 `/share/slides/` 及小红书 `/user/profile/{uid}/{noteId}` 支持。
+- **下载器与前台服务加固**：调整 `RandomAccessFile` 与 `coroutineScope` 生命周期避免 `FileChannel` 关闭竞态；Range 探测限定 HTTP 206 并校验 `Content-Range` 偏移量与跨站 Cookie 隔离；新增 `StatFs` 剩余空间检查、EMA 速度平滑、API < 29 的 `MediaScannerConnection` 通知；消除前台服务 5 秒 ANR 路径、支持 Android 15 `onTimeout`、防护 `file://` URI `FileUriExposedException` 并加入单调任务代际编号防止取消竞态。
+- **各平台解析与 UI 稳定性**：修复抖音 `\u0026`/`\u003D` 反转义与最高码率 H.264 优选、闲鱼仅含 `mtsVid` 商品与风控页识别、抖音/小红书/TikTok/Reddit/X 纯图文 `NoVideo` 识别、B 站 `?p=N` 分 P 支持、YouTube 渐进式 MP4 优先于 HLS、空剪贴板保护、API 24–28 存储权限、`MainActivity` 旋转重复触发保护以及 ExoPlayer 生命周期暂停与错误提示。
 
 ## [1.2.1]
 
-### Fixed
+### 修复
 
-- **Douyin download speed (5x–6x faster)**: added dedicated HTTP/1.1 multi-socket download client (`downloadH1`) to bypass per-TCP-connection CDN throttling caused by HTTP/2 multiplexing, reused the resolved 302 CDN URL once during probe (`Range: bytes=0-1`), and switched to an adaptive work-stealing segment queue (4–8 workers for files ≥ 512 KB).
-- **Douyin first-try auto extraction**: added `douyinvod.com`, `zjcdn.com`, and `/video/tos/` CDN recognition, hydrated `window._ROUTER_DATA` capture, muted `<video>` play nudge, `performance.getEntriesByType('resource')` scanning, and real mobile viewport layout in background `WebViewSniffer` so Douyin no longer requires opening the interactive browser.
+- **抖音下载提速（实测 5～6 倍）**：新增独立 HTTP/1.1 多连接下载客户端（`downloadH1`），绕过 HTTP/2 复用导致的抖音 CDN 单连接限速；在 Range 探测阶段一次性解析 302 最终 CDN 地址并复用到所有并发线程；改为自适应工作窃取分片队列（512 KB ～ 2 MB，≥ 512 KB 启用 4～8 线程）。
+- **抖音首次自动提取成功率提升**：`SniffHelper.looksLikeMediaUrl()` 新增 `douyinvod.com`、`zjcdn.com` 与 `/video/tos/` 识别；后台 `WebViewSniffer` 升级为真实移动端视口（`390×844`），直接提取水合后的 `window._ROUTER_DATA`、静音触发 `<video>.play()` 并扫描 `performance.getEntriesByType('resource')`，无需手动打开内置浏览器。
 
 ## [1.2.0]
 
-### Added
+### 新增
 
-- Android multi-threaded HTTP Range parallel downloader (3–6 concurrent threads via `FileChannel` + 256 KB buffered `MediaStore` writes) with live download speed (`MB/s`) display.
-- Android Foreground Service (`DownloadService`, `dataSync`) for background/screen-off downloads with live notification progress bar, Cancel action, and tap-to-play completion notification.
-- On-demand ExoPlayer preview (shows cover thumbnail first and releases player before download to avoid CDN bandwidth/connection contention).
+- Android 多线程 HTTP Range 并发下载器（3～6 线程 `FileChannel` 并发写入 + 256 KB 缓冲写入 `MediaStore`），支持实时下载速度（`MB/s`）显示。
+- Android 前台服务（`DownloadService`，`dataSync`）支持切后台与锁屏继续下载，通知栏实时展示进度、支持一键取消与下载完成点击播放。
+- 按需启动 ExoPlayer 在线预览（默认先展示封面图，开始下载时自动释放播放器避免与下载争抢带宽和连接数）。
 
-### Fixed
+### 修复
 
-- Instant socket cancellation (`Call.cancel()`) and guaranteed cleanup of partial `.tmp` cache files and incomplete `MediaStore` entries when cancelling or clearing an active download.
+- 取消下载或清空输入时立即中断底层连接（`Call.cancel()`），并确保清理残留 `.tmp` 缓存文件与未完成的 `MediaStore` 相册条目。
 
 ## [1.1.0]
 
-### Added
+### 新增
 
-- Standalone Android APK (`android/`, Kotlin + Jetpack Compose + OkHttp + Media3 ExoPlayer + WebView sniffer) running fully on-device without a backend server (~2.2 MB Release APK).
-- On-device native extractors for Douyin, Kuaishou, Xianyu (`m.tb.cn` + H5/PC MTOP), Xiaohongshu, Bilibili, YouTube, TikTok, X (Twitter), Instagram, Facebook, Reddit, Vimeo, and generic HTML/direct media.
-- System Share menu (`ACTION_SEND`) integration, in-app ExoPlayer preview, MediaStore gallery download (`Movies/VideoExtractor`), and interactive local WebView login/sniffer dialog.
-- Android JUnit test suite (16 tests) and GitHub Actions workflow (`.github/workflows/android.yml`) building and publishing `video-extractor-android.apk`.
+- 独立 Android 客户端（`android/`，Kotlin + Jetpack Compose + OkHttp + Media3 ExoPlayer + WebView 嗅探），纯手机本地运行、无需外部服务端（Release APK 约 2.2 MB）。
+- 内置抖音、快手、闲鱼（`m.tb.cn` + H5/PC MTOP）、小红书、B 站、YouTube、TikTok、X (Twitter)、Instagram、Facebook、Reddit、Vimeo 及通用 HTML/直链媒体提取器。
+- 支持系统分享菜单（`ACTION_SEND`）直达、应用内 ExoPlayer 预览、保存至系统相册 `Movies/VideoExtractor`，以及本地 Cookie 交互式 WebView 登录/嗅探弹窗。
+- 新增 Android JUnit 单元测试与 GitHub Actions 自动构建发布工作流（`.github/workflows/android.yml`），产出 `video-extractor-android.apk`。
 
 ## [1.0.0]
 
-### Added
+### 新增
 
-- Multi-engine public UGC video extractor (`share-page`, `douyin-browser`, `xianyu`, `yt-dlp`, `videofetch`, `you-get`, `webparser`, `lux`) with FastAPI Web UI and JSON API on port 8787.
-- Xianyu (闲鱼 / `goofish.com` / `2.taobao.com` / `m.tb.cn`) extractor supporting `m.tb.cn` JS redirect expansion, H5 guest MTOP API (`mtop.taobao.idle.awesome.detail`), PC MTOP + UD/HD video query (`mtop.idle.cloud.video.query`) with scoped local cookies, and headless Chrome passive capture fallback.
-- Share URL integrity handling: preserves percent-encoded paths and signed query parameters, enforces strict domain-label host boundaries, and normalizes trailing DNS root dots.
-- Optional local Netscape `cookies.txt` and `--cookies-from-browser` support (`VIDEO_EXTRACTOR_COOKIES` / `VIDEO_EXTRACTOR_COOKIES_FROM_BROWSER`).
-- Explicit VIP / DRM host block list and refusal of WeChat Channels login/MITM capture.
-- Cross-platform startup scripts (`start.sh`, `start.ps1`, `start.bat`) with automatic `lux` binary bootstrap.
-- Offline unit, URL integrity, and FastAPI endpoint test suites (`tests/test_core.py`, `tests/test_url_integrity.py`, `tests/test_xianyu.py`) executed in CI.
+- 多引擎公开 UGC 视频提取服务（`share-page`、`douyin-browser`、`xianyu`、`yt-dlp`、`videofetch`、`you-get`、`webparser`、`lux`），提供 FastAPI Web 界面与 JSON API（默认端口 `8787`）。
+- 闲鱼（`goofish.com` / `2.taobao.com` / `m.tb.cn`）提取器：支持 `m.tb.cn` JS 重定向还原、H5 游客 MTOP 接口（`mtop.taobao.idle.awesome.detail`）、配合本地 Cookie 的 PC MTOP 与高清视频接口（`mtop.idle.cloud.video.query`），以及无头 Chrome 被动捕获兜底。
+- 分享链接完整性处理：保留百分号编码路径与签名查询参数，严格校验域名标签边界并规范化末尾 DNS 根点。
+- 支持可选本机 Netscape `cookies.txt` 与 `--cookies-from-browser`（`VIDEO_EXTRACTOR_COOKIES` / `VIDEO_EXTRACTOR_COOKIES_FROM_BROWSER`）。
+- 内置会员 / DRM 平台拦截清单，拒绝微信视频号登录抓取或 MITM。
+- 提供跨平台一键启动脚本（`start.sh`、`start.ps1`、`start.bat`）。
+- 新增离线单元测试、URL 完整性测试与 FastAPI 接口测试套件（`tests/`）并接入 CI。

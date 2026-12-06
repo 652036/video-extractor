@@ -1,28 +1,28 @@
-# Security Policy
+# 安全政策
 
-## Supported versions
+## 支持的版本
 
-Report issues against the latest `main` branch.
+请针对最新 `main` 分支反馈安全问题。
 
-## Reporting a vulnerability
+## 报告安全漏洞
 
-Open a GitHub issue titled `[security] …` with:
+请提交标题以 `[security] …` 开头的 GitHub Issue，并包含以下信息：
 
-- Affected endpoint or engine
-- Impact summary
-- Reproduction steps that do **not** require sharing real cookies or session tokens
+- 受影响的接口或解析引擎
+- 影响范围概述
+- **无需**泄露真实 Cookie 或会话令牌即可复现的步骤
 
-If the report must stay private, describe the issue at a high level in the ticket and ask maintainers for a private channel.
+如果该漏洞需要私密披露，请在 Issue 中仅做高层概述，并联系维护者通过私密渠道进一步沟通。
 
-## Out of scope
+## 不在受理范围内
 
-- Requests to crack VIP / DRM / membership platforms
-- Asking us to harvest or proxy someone else’s cookies
-- WeChat Channels login/MITM tooling
-- Social-engineering or phishing recipes
+- 要求破解会员 / DRM / 版权收费平台
+- 要求收集、窃取或代理他人 Cookie
+- 微信视频号登录抓取或 MITM 工具
+- 社会工程学或钓鱼相关方案
 
-This project will not add those capabilities.
+本项目不会引入上述功能。
 
-## Cookie handling
+## Cookie 处理说明
 
-Optional Netscape cookies and `--cookies-from-browser` are **user-supplied, local last resorts**. The service never fetches login state from third-party sites on your behalf. Do not paste cookie files into public issues.
+可选的 Netscape `cookies.txt` 与 `--cookies-from-browser` 仅作为**用户自备的本机最后手段**。本服务不会代你从任何第三方站点抓取登录态，请勿在公开 Issue 中粘贴 Cookie 文件。
