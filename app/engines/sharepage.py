@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from http.cookiejar import Cookie
 import json
 import html as html_lib
 import re
 import time
 from typing import Any
-from urllib.parse import unquote, urljoin
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 import httpx
 
@@ -183,7 +184,14 @@ def _first_http(value: Any) -> str | None:
 def _dewatermark(url: str) -> str:
     if not url:
         return url
-    return url.replace("playwm", "play").replace("play_wm", "play")
+    cleaned = url.replace("playwm", "play").replace("play_wm", "play")
+    try:
+        parts = urlsplit(cleaned)
+        if (parts.hostname or "").lower() == "m.douyin.com" and "/aweme/v1/play" in parts.path.lower():
+            cleaned = urlunsplit((parts.scheme or "https", "aweme.snssdk.com", parts.path, parts.query, parts.fragment))
+    except ValueError:
+        pass
+    return cleaned
 
 
 def _douyin_canonical_id(text: str) -> str | None:
@@ -314,6 +322,81 @@ class SharePageEngine:
         return {"ok": False, "error": "share-page 仅处理抖音/快手"}
 
 
+TTWID_REGISTER_URL = "https://ttwid.bytedance.com/ttwid/union/register/"
+TTWID_REGISTER_PAYLOAD = {
+    "region": "cn",
+    "aid": 6383,
+    "needFid": False,
+    "service": "www.douyin.com",
+    "migrate_info": {"ticket": "", "source": "node"},
+    "cbUrlProtocol": "https",
+    "union": True,
+}
+_TTWID_VALUE_RE = re.compile(r"^[^\s;\r\n]+$")
+
+
+def _extract_ttwid_from_set_cookies(values: list[str]) -> str | None:
+    for raw in values:
+        first = (raw or "").split(";", 1)[0].strip()
+        name, sep, value = first.partition("=")
+        if sep and name.strip() == "ttwid":
+            val = value.strip()
+            if val and _TTWID_VALUE_RE.fullmatch(val):
+                return val
+    return None
+
+
+def _has_ttwid_for(cookies: httpx.Cookies, url: str) -> bool:
+    req = httpx.Request("GET", url)
+    cookies.set_cookie_header(req)
+    header = req.headers.get("Cookie") or ""
+    for part in header.split(";"):
+        name, sep, value = part.strip().partition("=")
+        if sep and name.strip() == "ttwid" and value.strip():
+            return True
+    return False
+
+
+def _set_scoped_ttwid(cookies: httpx.Cookies, value: str, domain: str) -> None:
+    cookies.jar.set_cookie(Cookie(
+        version=0, name="ttwid", value=value, port=None, port_specified=False,
+        domain=domain, domain_specified=True, domain_initial_dot=domain.startswith("."),
+        path="/", path_specified=True, secure=True, expires=None, discard=True,
+        comment=None, comment_url=None, rest={},
+    ))
+
+
+def _fetch_douyin_ttwid(timeout: float = 4.0) -> str | None:
+    try:
+        # Anonymous guest token only: never send user cookies to ttwid registration.
+        with policy_client(follow_redirects=False, timeout=timeout) as c:
+            resp = c.post(
+                TTWID_REGISTER_URL,
+                json=TTWID_REGISTER_PAYLOAD,
+                headers={"User-Agent": IPHONE_UA, "Content-Type": "application/json"},
+            )
+            if resp.status_code >= 400:
+                return None
+            return _extract_ttwid_from_set_cookies(resp.headers.get_list("set-cookie"))
+    except Exception:
+        return None
+
+
+def _ensure_douyin_ttwid(client: httpx.Client, timeout: float = 4.0) -> None:
+    probes = (
+        ("https://www.iesdouyin.com/share/video/", ".iesdouyin.com"),
+        ("https://m.douyin.com/share/video/", ".douyin.com"),
+    )
+    missing = [domain for probe_url, domain in probes if not _has_ttwid_for(client.cookies, probe_url)]
+    if not missing:
+        return
+    ttwid = _fetch_douyin_ttwid(timeout=timeout)
+    if not ttwid:
+        return
+    for domain in missing:
+        _set_scoped_ttwid(client.cookies, ttwid, domain)
+
+
 def _extract_douyin(url: str) -> dict:
     errors: list[str] = []
     deadline = time.monotonic() + SHARE_TIMEOUT
@@ -325,6 +408,9 @@ def _extract_douyin(url: str) -> dict:
             pages.append(u)
 
     with _share_client(follow_redirects=True) as client:
+        # Douyin share pages omit videoInfoRes from window._ROUTER_DATA unless a
+        # ttwid cookie is present. Register an anonymous guest ttwid up front.
+        _ensure_douyin_ttwid(client, timeout=min(4.0, max(1.0, deadline - time.monotonic())))
         if not aid:
             try:
                 remain = max(2.0, min(6.0, deadline - time.monotonic()))
@@ -353,6 +439,7 @@ def _extract_douyin(url: str) -> dict:
                     break
                 if not is_douyin(page) and "iesdouyin.com" not in page:
                     continue
+                had_ttwid = _has_ttwid_for(client.cookies, page)
                 try:
                     resp = _fetch(page, headers, timeout=min(5.0, remain), client=client)
                 except Exception as exc:
@@ -363,6 +450,20 @@ def _extract_douyin(url: str) -> dict:
                 if parsed:
                     parsed["resolved_url"] = target
                     return parsed
+                # Fallback if ttwid registration failed but the share page itself set ttwid:
+                # retry once immediately so SSR hydrates videoInfoRes.
+                if not had_ttwid and _has_ttwid_for(client.cookies, page):
+                    retry_remain = deadline - time.monotonic()
+                    if retry_remain > 1.0:
+                        try:
+                            resp = _fetch(page, headers, timeout=min(5.0, retry_remain), client=client)
+                            parsed = _parse_douyin_html(target, resp.text)
+                            if parsed:
+                                parsed["resolved_url"] = target
+                                return parsed
+                        except Exception as exc:
+                            errors.append(f"{page}: {str(exc)[:100]}")
+                            continue
                 errors.append(f"{page}: HTML 无 play_addr")
             if time.monotonic() >= deadline - 0.5:
                 break
@@ -399,6 +500,23 @@ def _parse_douyin_html(page: str, text: str) -> dict | None:
     direct = None
     if url_list:
         direct = _dewatermark(_first_http(url_list) or "")
+    if not direct and isinstance(video.get("bit_rate"), list):
+        best_score = (-1, -1)
+        for br in video["bit_rate"]:
+            if not isinstance(br, dict):
+                continue
+            br_play = br.get("play_addr") or br.get("playAddr") or {}
+            cand = _first_http(br_play.get("url_list") or br_play.get("urlList")) if isinstance(br_play, dict) else None
+            if not cand:
+                continue
+            is_h264 = 1 if br.get("is_h265", 0) == 0 else 0
+            try:
+                rate = int(br.get("bit_rate") or 0)
+            except Exception:
+                rate = 0
+            if (is_h264, rate) > best_score:
+                best_score = (is_h264, rate)
+                direct = _dewatermark(cand)
     if not direct and uri:
         if str(uri).startswith("http"):
             direct = _dewatermark(str(uri))

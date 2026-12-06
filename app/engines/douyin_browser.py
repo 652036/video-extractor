@@ -76,8 +76,12 @@ def _looks_video(url: str, content_type: str = "") -> bool:
     low = url.lower()
     if low.startswith(("blob:", "data:", "javascript:")):
         return False
-    host = (urlparse(url).hostname or "").lower()
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
     if any(h in host for h in REJECT_HOSTS):
+        return False
+    path = (parsed.path or "").lower()
+    if path.endswith((".js", ".css", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".woff", ".woff2", ".ico", ".json", ".html")):
         return False
     if "/aweme/v1/web/" in low or "/web/aweme/detail" in low:
         return False
@@ -443,6 +447,7 @@ def _extract_locked(url: str) -> dict:
                             log.info("douyin-browser mobile goto fail %s: %s", mt, exc)
                             continue
                         page_url = mpage.url or page_url
+                        reloaded_share = False
                         mobile_until = min(deadline, time.monotonic() + 5.0)
                         while time.monotonic() < mobile_until:
                             t = _title_of(mpage)
@@ -451,6 +456,32 @@ def _extract_locked(url: str) -> dict:
                             hit = check_html(mpage)
                             if hit:
                                 return hit
+                            if (
+                                not reloaded_share
+                                and "/share/" in (mpage.url or "")
+                                and (deadline - time.monotonic()) > 2.5
+                            ):
+                                try:
+                                    has_router_only = mpage.evaluate(
+                                        """() => {
+                                            const rd = window._ROUTER_DATA && window._ROUTER_DATA.loaderData;
+                                            if (!rd) return false;
+                                            return JSON.stringify(rd).indexOf('videoInfoRes') === -1;
+                                        }"""
+                                    )
+                                except Exception:
+                                    has_router_only = False
+                                if has_router_only:
+                                    reloaded_share = True
+                                    try:
+                                        mpage.reload(
+                                            wait_until="domcontentloaded",
+                                            timeout=int(max(3.0, min(8.0, deadline - time.monotonic())) * 1000),
+                                        )
+                                        mobile_until = min(deadline, time.monotonic() + 4.0)
+                                        continue
+                                    except Exception:
+                                        pass
                             for name in _collect_perf(mpage):
                                 add(name)
                             hit = try_candidates(mpage)
