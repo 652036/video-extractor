@@ -182,13 +182,17 @@ fun InteractiveWebViewDialog(
                             }
                             WebView(ctx).apply {
                                 settings.javaScriptEnabled = true
+                                settings.allowFileAccess = false
+                                settings.allowContentAccess = false
+                                settings.javaScriptCanOpenWindowsAutomatically = false
+                                settings.setGeolocationEnabled(false)
                                 settings.domStorageEnabled = true
                                 settings.useWideViewPort = true
                                 settings.loadWithOverviewMode = true
                                 settings.mediaPlaybackRequiresUserGesture = false
                                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                 settings.userAgentString = uaString
-                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                                CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
 
                                 val platform = UrlUtils.platformOf(initialUrl)
 
@@ -299,6 +303,7 @@ fun InteractiveWebViewDialog(
 
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                         super.onPageStarted(view, url, favicon)
+                                        scopedBridge.onNavigationStarted()
                                         if (!UrlUtils.isHttpsUrl(url) || UrlUtils.checkBlocked(url.orEmpty()) != null) {
                                             view?.stopLoading()
                                             return

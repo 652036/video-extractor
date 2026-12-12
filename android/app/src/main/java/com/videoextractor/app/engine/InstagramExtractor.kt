@@ -68,7 +68,6 @@ object InstagramExtractor {
     fun extract(url: String, client: OkHttpClient = HttpClients.default): ExtractResult? {
         if (!UrlUtils.isInstagram(url)) return null
         val shortcode = UrlUtils.instagramShortcodeOf(url)
-        val cookies = HttpClients.webViewCookiesFor("https://www.instagram.com/")
 
         val targets = buildList {
             if (shortcode != null) {
@@ -79,6 +78,7 @@ object InstagramExtractor {
 
         var lastAuth: ExtractResult.NeedsAuth? = null
         for (target in targets) {
+            val cookies = HttpClients.webViewCookiesFor(target)
             val req = Request.Builder()
                 .url(target)
                 .header("User-Agent", HttpClients.DESKTOP_UA)

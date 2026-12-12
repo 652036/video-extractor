@@ -17,6 +17,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.videoextractor.app.core.HttpClients
@@ -152,7 +153,8 @@ object SniffHelper {
         }
     }
 
-    private fun exactHttpsOrigin(url: String): String? {
+    internal fun exactHttpsOrigin(url: String?): String? {
+        if (url == null) return null
         if (!UrlUtils.isHttpsUrl(url) || UrlUtils.checkBlocked(url) != null) return null
         val uri = runCatching { URI(url) }.getOrNull() ?: return null
         if (!uri.scheme.equals("https", ignoreCase = true) || uri.userInfo != null) return null
@@ -162,7 +164,7 @@ object SniffHelper {
     }
 
     fun allowedBridgeOrigins(url: String): Set<String> {
-        if (!UrlUtils.isHttpsUrl(url) || UrlUtils.checkBlocked(url) != null) return emptySet()
+        val targetOrigin = exactHttpsOrigin(url) ?: return emptySet()
         return when {
             UrlUtils.isDouyin(url) -> originRulesForDomains("douyin.com", "iesdouyin.com")
             UrlUtils.isXianyu(url) -> originRulesForDomains("goofish.com", "idlefish.com") +
@@ -181,7 +183,7 @@ object SniffHelper {
             UrlUtils.isFacebook(url) -> originRulesForDomains("facebook.com", "fb.com") + setOf("https://fb.watch")
             UrlUtils.isReddit(url) -> originRulesForDomains("reddit.com") + setOf("https://redd.it")
             UrlUtils.isVimeo(url) -> originRulesForDomains("vimeo.com")
-            else -> exactHttpsOrigin(url)?.let(::setOf) ?: emptySet()
+            else -> setOf(targetOrigin)
         }
     }
 
@@ -213,8 +215,8 @@ object SniffHelper {
 
     private fun parseBridgeMessageObject(obj: JSONObject?): Pair<String, String>? {
         if (obj == null) return null
-        val type = if (obj.isNull("type")) "" else obj.optString("type").trim()
-        val value = if (obj.isNull("value")) "" else obj.optString("value")
+        val type = (obj.opt("type") as? String)?.trim() ?: return null
+        val value = obj.opt("value") as? String ?: return null
         if (type !in ALLOWED_BRIDGE_EVENTS || value.isEmpty() || value.length > MAX_BRIDGE_PAYLOAD) return null
         return type to value
     }
@@ -384,7 +386,8 @@ internal class ScopedWebViewBridge(
     private val allowedOrigins = SniffHelper.allowedBridgeOrigins(targetUrl)
     private var active = true
     private var messageListenerAttached = false
-    private var documentStartAttached = false
+    private var documentStartScript: ScriptHandler? = null
+    private var navigationGeneration = 0L
     private var pollHandler: Handler? = null
     private var polling = false
 
@@ -392,8 +395,7 @@ internal class ScopedWebViewBridge(
         if (allowedOrigins.isEmpty()) return
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             runCatching {
-                WebViewCompat.addDocumentStartJavaScript(webView, SniffHelper.HOOK_JS, allowedOrigins)
-                documentStartAttached = true
+                documentStartScript = WebViewCompat.addDocumentStartJavaScript(webView, SniffHelper.HOOK_JS, allowedOrigins)
             }
         }
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
@@ -402,9 +404,11 @@ internal class ScopedWebViewBridge(
                     webView,
                     SniffHelper.BRIDGE_CHANNEL_NAME,
                     allowedOrigins,
-                ) { _, message, sourceOrigin, isMainFrame, _ ->
+                ) { view, message, sourceOrigin, isMainFrame, _ ->
                     if (!active || !isMainFrame) return@addWebMessageListener
-                    if (!SniffHelper.isTrustedBridgeOrigin(targetUrl, sourceOrigin.toString())) {
+                    if (!SniffHelper.isTrustedBridgeOrigin(targetUrl, view.url) ||
+                        SniffHelper.exactHttpsOrigin(view.url) != SniffHelper.exactHttpsOrigin(sourceOrigin.toString())
+                    ) {
                         return@addWebMessageListener
                     }
                     val parsed = SniffHelper.parseBridgeMessage(message.data) ?: return@addWebMessageListener
@@ -418,24 +422,42 @@ internal class ScopedWebViewBridge(
         }
     }
 
+    fun onNavigationStarted() {
+        navigationGeneration++
+        polling = false
+        pollHandler?.removeCallbacksAndMessages(null)
+    }
+
     fun injectIfTrusted(view: WebView?, url: String?) {
         if (!active || view == null || !SniffHelper.isTrustedBridgeOrigin(targetUrl, url)) return
-        if (!documentStartAttached) {
-            view.evaluateJavascript(SniffHelper.HOOK_JS, null)
+        val origin = SniffHelper.exactHttpsOrigin(url) ?: return
+        if (documentStartScript == null) {
+            val originLiteral = JSONObject.quote(origin)
+            view.evaluateJavascript(
+                "if (window.location.origin === $originLiteral) { ${SniffHelper.HOOK_JS} }",
+                null,
+            )
         }
         if (!messageListenerAttached && !polling) {
             polling = true
-            poll(view)
+            poll(view, navigationGeneration)
         }
     }
 
-    private fun poll(view: WebView) {
-        if (!active || !SniffHelper.isTrustedBridgeOrigin(targetUrl, view.url)) {
+    private fun poll(view: WebView, generation: Long) {
+        if (generation != navigationGeneration) return
+        val url = view.url
+        val origin = SniffHelper.exactHttpsOrigin(url)
+        if (!active || origin == null || !SniffHelper.isTrustedBridgeOrigin(targetUrl, url)) {
             polling = false
             return
         }
-        view.evaluateJavascript("window.__veDrainEvents ? window.__veDrainEvents() : ''") { raw ->
-            if (!active || !SniffHelper.isTrustedBridgeOrigin(targetUrl, view.url)) {
+        val originLiteral = JSONObject.quote(origin)
+        view.evaluateJavascript(
+            "window.location.origin === $originLiteral && window.__veDrainEvents ? window.__veDrainEvents() : ''",
+        ) { raw ->
+            if (generation != navigationGeneration) return@evaluateJavascript
+            if (!active || view.url != url) {
                 polling = false
                 return@evaluateJavascript
             }
@@ -444,13 +466,15 @@ internal class ScopedWebViewBridge(
                 onEvent(type, value)
             }
             if (active) {
-                pollHandler?.postDelayed({ poll(view) }, 300)
+                pollHandler?.postDelayed({ poll(view, generation) }, 300)
             }
         }
     }
 
     fun detach(webView: WebView?) {
         active = false
+        runCatching { documentStartScript?.remove() }
+        documentStartScript = null
         polling = false
         pollHandler?.removeCallbacksAndMessages(null)
         pollHandler = null
@@ -495,13 +519,17 @@ class WebViewSniffer(private val appContext: Context) {
 
                 val wv = WebView(appContext).apply {
                     settings.javaScriptEnabled = true
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    settings.javaScriptCanOpenWindowsAutomatically = false
+                    settings.setGeolocationEnabled(false)
                     settings.domStorageEnabled = true
                     settings.useWideViewPort = true
                     settings.loadWithOverviewMode = true
                     settings.mediaPlaybackRequiresUserGesture = false
                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     settings.userAgentString = uaString
-                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
                     measure(
                         View.MeasureSpec.makeMeasureSpec(widthPx, View.MeasureSpec.EXACTLY),
                         View.MeasureSpec.makeMeasureSpec(heightPx, View.MeasureSpec.EXACTLY),
@@ -678,6 +706,7 @@ class WebViewSniffer(private val appContext: Context) {
 
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         super.onPageStarted(view, url, favicon)
+                        scopedBridge?.onNavigationStarted()
                         if (!UrlUtils.isHttpsUrl(url)) {
                             view?.stopLoading()
                             if (!deferred.isCompleted) deferred.complete(null)
