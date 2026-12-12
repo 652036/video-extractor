@@ -2,6 +2,8 @@
 
 纯手机本地运行的 Android 视频提取应用（Kotlin + Jetpack Compose + OkHttp + 内置 WebView 嗅探 + Media3 ExoPlayer），**不依赖外部服务器**。
 
+解析、下载和媒体预览的 HTTP 客户端直接连接公开地址，并校验实际使用的 DNS 结果和每次重定向。依赖 Android 系统 HTTP 代理的网络可能无法使用这些功能。内置浏览器可拦截回调中可见的非公开地址和不安全链接，Chromium 自行解析 DNS 并管理网络连接。
+
 ## 特性
 
 - **纯本地直接提取**：使用手机自身网络 IP，避免云服务器机房 IP 触发平台风控

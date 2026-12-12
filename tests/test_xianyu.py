@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
+from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
+import sys
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
+import httpx
 
 from app.cookies import CookieOpts, cookies_for_domains
-from app.engines.xianyu import XianyuEngine, parse_video_query, parse_xianyu_detail
+from app.engines import xianyu
+from app.engines.xianyu import (
+    XianyuEngine,
+    _build_playwright_cookies,
+    _extract_via_mtop,
+    parse_video_query,
+    parse_xianyu_detail,
+)
 from app.main import app
+from app.network import policy_client
 from app.urls import (
     expand_share_url,
     extract_tb_js_redirect,
@@ -211,3 +223,263 @@ def test_xianyu_end_to_end_parse_endpoint(monkeypatch):
         assert body["extractor"] == "xianyu"
         assert body["direct_url"].endswith("/demo.mp4")
         assert body["thumbnail"] == "https://img.alicdn.com/cover.jpg"
+
+
+def test_cookies_for_domains_preserves_security_flags_and_filters_expired(tmp_path: Path):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text(
+        "# Netscape HTTP Cookie File\n"
+        "#HttpOnly_goofish.com\tFALSE\t/\tTRUE\t4102444800\thostonly_sec\tINERT_HOSTONLY_MARKER\n"
+        ".goofish.com\tTRUE\t/\tFALSE\t1\texpired_tok\tINERT_EXPIRED_MARKER\n"
+        ".goofish.com\tTRUE\t/\tTRUE\t4102444800\tsecure_dom\tINERT_SECURE_MARKER\n"
+        ".goofish.com\tTRUE\t/\tFALSE\t0\tsession_zero\tINERT_SESSION_ZERO\n"
+        ".goofish.com\tTRUE\t/\tFALSE\t\tsession_blank\tINERT_SESSION_BLANK\n"
+        ".unrelated.test\tTRUE\t/\tFALSE\t4102444800\tunrelated\tINERT_UNRELATED\n",
+        encoding="utf-8",
+    )
+    loaded = cookies_for_domains(("goofish.com", "taobao.com"), CookieOpts(cookiefile=str(cookie_file)))
+    by_name = {c["name"]: c for c in loaded}
+
+    assert "expired_tok" not in by_name
+    assert "unrelated" not in by_name
+    assert by_name["hostonly_sec"] == {
+        "name": "hostonly_sec",
+        "value": "INERT_HOSTONLY_MARKER",
+        "domain": "goofish.com",
+        "path": "/",
+        "hostOnly": True,
+        "secure": True,
+        "httpOnly": True,
+        "expires": 4102444800,
+    }
+    assert by_name["secure_dom"] == {
+        "name": "secure_dom",
+        "value": "INERT_SECURE_MARKER",
+        "domain": ".goofish.com",
+        "path": "/",
+        "hostOnly": False,
+        "secure": True,
+        "httpOnly": False,
+        "expires": 4102444800,
+    }
+    assert by_name["session_zero"]["expires"] is None
+    assert by_name["session_blank"]["expires"] is None
+
+
+def test_cookies_for_domains_browser_jar_filters_expired_and_preserves_flags(monkeypatch):
+    jar = CookieJar()
+    jar.set_cookie(Cookie(
+        0, "hostonly_sec", "INERT_HOSTONLY_MARKER", None, False,
+        "goofish.com", False, False, "/", True, True, 4102444800, False, None, None, {"HttpOnly": None},
+    ))
+    jar.set_cookie(Cookie(
+        0, "expired_tok", "INERT_EXPIRED_MARKER", None, False,
+        ".goofish.com", True, True, "/", True, False, 1, False, None, None, {},
+    ))
+    jar.set_cookie(Cookie(
+        0, "secure_dom", "INERT_SECURE_MARKER", None, False,
+        ".taobao.com", True, True, "/item", True, True, None, True, None, None, {},
+    ))
+    jar.set_cookie(Cookie(
+        0, "other_dom", "INERT_OTHER", None, False,
+        ".other.test", True, True, "/", True, False, 4102444800, False, None, None, {},
+    ))
+
+    stub_ytdlp_cookies = SimpleNamespace(extract_cookies_from_browser=lambda *a, **kw: jar)
+    monkeypatch.setitem(sys.modules, "yt_dlp.cookies", stub_ytdlp_cookies)
+
+    loaded = cookies_for_domains(("goofish.com", "taobao.com"), CookieOpts(cookies_from_browser="chrome"))
+    by_name = {c["name"]: c for c in loaded}
+
+    assert set(by_name) == {"hostonly_sec", "secure_dom"}
+    assert by_name["hostonly_sec"]["hostOnly"] is True
+    assert by_name["hostonly_sec"]["secure"] is True
+    assert by_name["hostonly_sec"]["httpOnly"] is True
+    assert by_name["hostonly_sec"]["domain"] == "goofish.com"
+    assert by_name["hostonly_sec"]["expires"] == 4102444800
+
+    assert by_name["secure_dom"]["hostOnly"] is False
+    assert by_name["secure_dom"]["secure"] is True
+    assert by_name["secure_dom"]["httpOnly"] is False
+    assert by_name["secure_dom"]["domain"] == ".taobao.com"
+    assert by_name["secure_dom"]["path"] == "/item"
+    assert by_name["secure_dom"]["expires"] is None
+
+
+def test_xianyu_mtop_enforces_cookie_scope_across_redirects_via_api_parse(tmp_path: Path, monkeypatch):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text(
+        "# Netscape HTTP Cookie File\n"
+        "#HttpOnly_goofish.com\tFALSE\t/\tTRUE\t4102444800\thostonly_sec\tINERT_HOSTONLY_MARKER\n"
+        ".goofish.com\tTRUE\t/\tFALSE\t1\texpired_tok\tINERT_EXPIRED_MARKER\n"
+        ".goofish.com\tTRUE\t/\tTRUE\t4102444800\tsecure_dom\tINERT_SECURE_MARKER\n"
+        ".unrelated.test\tTRUE\t/\tFALSE\t4102444800\tunrelated\tINERT_UNRELATED_MARKER\n",
+        encoding="utf-8",
+    )
+
+    seen: list[tuple[str, str]] = []
+    detail_payload = {
+        "api": "mtop.taobao.idle.pc.detail",
+        "ret": ["SUCCESS::调用成功"],
+        "data": {
+            "itemDO": {
+                "itemId": "1101224115545",
+                "title": "闲鱼作用域测试商品",
+                "videoPlayInfo": {
+                    "playUrl": "https://cloud.video.taobao.com/play/u/1/p/1/e/6/t/1/scoped.mp4",
+                },
+            }
+        },
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen.append((url, request.headers.get("cookie", "")))
+        if url.startswith("https://h5api.m.goofish.com/"):
+            return httpx.Response(302, headers={"Location": "http://h5api.m.goofish.com/downgraded"})
+        if url == "http://h5api.m.goofish.com/downgraded":
+            return httpx.Response(200, json=detail_payload)
+        raise AssertionError(f"unexpected request: {url}")
+
+    monkeypatch.setattr(
+        xianyu,
+        "policy_client",
+        lambda **kwargs: policy_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    monkeypatch.setattr("app.extract._ENGINES", [XianyuEngine()])
+
+    async def run_inline(engine, url: str, _timeout: float):
+        return engine.extract(url)
+
+    async def expand_inline(url: str):
+        return url
+
+    monkeypatch.setattr("app.extract._expand_share", expand_inline)
+    monkeypatch.setattr("app.extract._run_engine", run_inline)
+
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/parse",
+            json={
+                "url": "https://www.goofish.com/item?id=1101224115545",
+                "cookies_path": str(cookie_file),
+            },
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["ok"] is True
+        assert body["direct_url"].endswith("/scoped.mp4")
+
+    https_reqs = [hdr for u, hdr in seen if u.startswith("https://h5api.m.goofish.com/")]
+    http_reqs = [hdr for u, hdr in seen if u == "http://h5api.m.goofish.com/downgraded"]
+    assert https_reqs and http_reqs
+
+    for hdr in https_reqs:
+        assert "INERT_SECURE_MARKER" in hdr
+        assert "INERT_HOSTONLY_MARKER" not in hdr
+        assert "INERT_EXPIRED_MARKER" not in hdr
+        assert "INERT_UNRELATED_MARKER" not in hdr
+
+    for hdr in http_reqs:
+        assert "INERT_SECURE_MARKER" not in hdr
+        assert "INERT_HOSTONLY_MARKER" not in hdr
+        assert "INERT_EXPIRED_MARKER" not in hdr
+        assert "INERT_UNRELATED_MARKER" not in hdr
+
+
+def test_xianyu_mtop_drops_malformed_dict_cookies_without_unscoped_fallback(monkeypatch):
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("cookie", ""))
+        return httpx.Response(200, json={
+            "ret": ["SUCCESS::调用成功"],
+            "data": {
+                "itemDO": {
+                    "itemId": "1101224115545",
+                    "title": "ok",
+                    "videoPlayInfo": {"playUrl": "https://cloud.video.taobao.com/play/u/1/p/1/e/6/t/1/ok.mp4"},
+                }
+            },
+        })
+
+    monkeypatch.setattr(
+        xianyu,
+        "policy_client",
+        lambda **kwargs: policy_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+
+    res = _extract_via_mtop(
+        "1101224115545",
+        "https://www.goofish.com/item?id=1101224115545",
+        [
+            {"name": "no_domain", "value": "BAD_NODOMAIN", "domain": "", "path": "/"},
+            {"name": "bad_path", "value": "BAD_PATH", "domain": ".goofish.com", "path": "relative"},
+            {"name": "good_tok", "value": "GOOD_VAL", "domain": ".goofish.com", "path": "/", "hostOnly": False},
+        ],
+    )
+    assert res is not None and res["ok"] is True
+    assert seen
+    assert "GOOD_VAL" in seen[0]
+    assert "BAD_NODOMAIN" not in seen[0]
+    assert "BAD_PATH" not in seen[0]
+
+
+def test_build_playwright_cookies_preserves_security_flags_and_host_only():
+    pw = _build_playwright_cookies([
+        {
+            "name": "hostonly_sec",
+            "value": "INERT_HOSTONLY_MARKER",
+            "domain": "goofish.com",
+            "path": "/",
+            "hostOnly": True,
+            "secure": True,
+            "httpOnly": True,
+            "expires": 4102444800,
+        },
+        {
+            "name": "dom_session",
+            "value": "INERT_SESSION",
+            "domain": ".goofish.com",
+            "path": "/item",
+            "hostOnly": False,
+            "secure": False,
+            "httpOnly": False,
+            "expires": None,
+        },
+        {
+            "name": "expired_tok",
+            "value": "INERT_EXPIRED",
+            "domain": ".goofish.com",
+            "path": "/",
+            "hostOnly": False,
+            "secure": False,
+            "httpOnly": False,
+            "expires": 1,
+        },
+        {
+            "name": "malformed",
+            "value": "BAD",
+            "domain": "",
+            "path": "/",
+        },
+    ])
+    assert pw == [
+        {
+            "name": "hostonly_sec",
+            "value": "INERT_HOSTONLY_MARKER",
+            "domain": "goofish.com",
+            "path": "/",
+            "secure": True,
+            "httpOnly": True,
+            "expires": 4102444800,
+        },
+        {
+            "name": "dom_session",
+            "value": "INERT_SESSION",
+            "domain": ".goofish.com",
+            "path": "/item",
+            "secure": False,
+            "httpOnly": False,
+        },
+    ]

@@ -9,6 +9,7 @@ import okhttp3.Response
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ProtocolException
+import java.net.Proxy
 import java.util.concurrent.TimeUnit
 
 object HttpClients {
@@ -28,6 +29,7 @@ object HttpClients {
 
     val default: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
             .dns(PublicOnlyDns())
             .addInterceptor(PolicyRedirectInterceptor())
             .followRedirects(false)
@@ -44,6 +46,7 @@ object HttpClients {
             maxRequestsPerHost = 16
         }
         OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
             .dns(PublicOnlyDns())
             .dispatcher(dispatcher)
             .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
@@ -67,6 +70,7 @@ object HttpClients {
             maxRequestsPerHost = 16
         }
         OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
             .dns(PublicOnlyDns())
             .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
             .dispatcher(dispatcher)
@@ -82,11 +86,9 @@ object HttpClients {
     @Volatile
     internal var cookieProviderOverride: ((String) -> String?)? = null
 
-    /** Safely reads cookies stored in local Android WebView CookieManager for a public HTTPS URL. */
+    /** Safely reads cookies stored in local Android WebView CookieManager for a URL. */
     fun webViewCookiesFor(url: String): String? {
-        if (!UrlUtils.isHttpsUrl(url) || UrlUtils.isNonPublicUrl(url) || UrlUtils.checkBlocked(url) != null) {
-            return null
-        }
+        if (!UrlUtils.isHttpsUrl(url) || UrlUtils.checkBlocked(url) != null) return null
         cookieProviderOverride?.let { provider ->
             return provider(url)?.takeIf { it.isNotBlank() }
         }
@@ -136,7 +138,7 @@ internal class PolicyRedirectInterceptor : Interceptor {
         request = request.newBuilder().removeHeader(HttpClients.NO_POLICY_REDIRECT_HEADER).build()
 
         repeat(MAX_REDIRECTS + 1) { hop ->
-            if (!request.url.isHttps) throw ProtocolException("仅支持 HTTPS 请求")
+            if (!UrlUtils.isHttpsUrl(request.url.toString())) throw ProtocolException("仅支持无用户凭据的 HTTPS 请求")
             if (UrlUtils.isNonPublicHost(request.url.host)) throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
             UrlUtils.checkBlocked(request.url.toString())?.let { throw BlockedUrlException(it) }
             val response = chain.proceed(request)
@@ -159,7 +161,7 @@ internal class PolicyRedirectInterceptor : Interceptor {
         if (response.code !in REDIRECT_CODES) return null
         val location = response.header("Location") ?: return null
         val nextUrl = response.request.url.resolve(location) ?: return null
-        if (!nextUrl.isHttps) throw ProtocolException("链接跳转到了不安全的 HTTP 地址")
+        if (!UrlUtils.isHttpsUrl(nextUrl.toString())) throw ProtocolException("链接跳转到了不安全的地址")
         if (UrlUtils.isNonPublicHost(nextUrl.host)) throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
 
         UrlUtils.checkBlocked(nextUrl.toString())?.let { throw BlockedUrlException(it) }

@@ -144,6 +144,16 @@ object XianyuExtractor {
         return walkMediaUrl(data)
     }
 
+    private fun extractItemId(itemDo: JSONObject): String {
+        for (key in listOf("itemId", "id")) {
+            if (!itemDo.isNull(key)) {
+                val value = itemDo.optString(key).trim()
+                if (value.isNotEmpty()) return value
+            }
+        }
+        return ""
+    }
+
     fun parseDetailPayload(payload: JSONObject, pageUrl: String): ParsedDetail {
         if (isAuthOrRisk(payload)) {
             return ParsedDetail(
@@ -159,6 +169,11 @@ object XianyuExtractor {
             ?: data.optJSONObject("itemDo")
             ?: data.optJSONObject("item")
             ?: return ParsedDetail(null)
+
+        val expectedItemId = UrlUtils.xianyuItemIdOf(pageUrl)
+        if (expectedItemId != null && extractItemId(itemDo) != expectedItemId) {
+            return ParsedDetail(null)
+        }
 
         val rawTitle = itemDo.optString("title").ifBlank {
             itemDo.optString("desc").ifBlank {
