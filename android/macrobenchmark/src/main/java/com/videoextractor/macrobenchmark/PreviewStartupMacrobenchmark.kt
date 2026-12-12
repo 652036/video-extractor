@@ -29,8 +29,6 @@ class PreviewStartupMacrobenchmark {
         runPreviewBenchmark(
             format = "mp4_720p",
             fixturePath = LocalFixtureServer.MP4_PATH,
-            fixtureExt = "mp4",
-            fixtureTitle = "Benchmark 720p MP4",
         )
     }
 
@@ -39,19 +37,14 @@ class PreviewStartupMacrobenchmark {
         runPreviewBenchmark(
             format = "hls_720p",
             fixturePath = LocalFixtureServer.HLS_MANIFEST_PATH,
-            fixtureExt = "m3u8",
-            fixtureTitle = "Benchmark 720p HLS",
         )
     }
 
     private fun runPreviewBenchmark(
         format: String,
         fixturePath: String,
-        fixtureExt: String,
-        fixtureTitle: String,
     ) {
         val fixtureUrl = fixtureServer.urlFor(fixturePath)
-        val fixtureSize = fixtureServer.sizeOf(fixturePath)
         val samplesMs = mutableListOf<Double>()
 
         benchmarkRule.measureRepeated(
@@ -66,15 +59,10 @@ class PreviewStartupMacrobenchmark {
             startupMode = StartupMode.COLD,
             setupBlock = {
                 pressHome()
-                val intent = Intent(Intent.ACTION_MAIN).apply {
+                val intent = Intent(ACTION_FIXTURE).apply {
                     setClassName(TARGET_PACKAGE, TARGET_ACTIVITY)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
                     putExtra(EXTRA_FIXTURE_URL, fixtureUrl)
-                    putExtra(EXTRA_FIXTURE_TITLE, fixtureTitle)
-                    putExtra(EXTRA_FIXTURE_EXT, fixtureExt)
-                    if (fixtureSize > 0L) {
-                        putExtra(EXTRA_FIXTURE_SIZE_BYTES, fixtureSize)
-                    }
                 }
                 startActivityAndWait(intent)
                 val button = findPreviewButtonWithScroll()
@@ -114,16 +102,14 @@ class PreviewStartupMacrobenchmark {
         }
 
     companion object {
-        private const val TARGET_PACKAGE = "com.videoextractor.app"
+        private const val TARGET_PACKAGE = "com.videoextractor.app.benchmark"
         private const val TARGET_ACTIVITY = "com.videoextractor.app.MainActivity"
         private const val TRACE_SECTION_NAME = "preview_tap_to_first_frame"
         private const val PREVIEW_PLAY_BUTTON_TAG = "preview_play_button"
         private const val VIDEO_PREVIEW_PLAYER_TAG = "video_preview_player"
         private const val PREVIEW_FIRST_FRAME_DESC = "preview_first_frame_rendered"
+        private const val ACTION_FIXTURE = "com.videoextractor.app.benchmark.PREVIEW_FIXTURE"
         private const val EXTRA_FIXTURE_URL = "com.videoextractor.app.benchmark.FIXTURE_URL"
-        private const val EXTRA_FIXTURE_TITLE = "com.videoextractor.app.benchmark.FIXTURE_TITLE"
-        private const val EXTRA_FIXTURE_EXT = "com.videoextractor.app.benchmark.FIXTURE_EXT"
-        private const val EXTRA_FIXTURE_SIZE_BYTES = "com.videoextractor.app.benchmark.FIXTURE_SIZE_BYTES"
         private const val ITERATIONS = 30
         private const val FIRST_FRAME_TIMEOUT_MS = 15_000L
 

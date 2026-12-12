@@ -60,7 +60,7 @@ def materialize(job: Job) -> Path:
 
         STORE.cleanup()
         stem = sanitize_filename(job.title or "video") + "_" + job.id[:8]
-        outtmpl = str(DOWNLOAD_DIR / (stem + ".%(ext)s"))
+        outtmpl = str(DOWNLOAD_DIR / (stem.replace("%", "%%") + ".%(ext)s"))
         ydl_target = ytdlp_url(job.page_url)
         ensure_allowed_url(job.page_url)
         if job.direct_url:
@@ -204,9 +204,16 @@ def _storage_bytes() -> int:
 
 
 def _cleanup_stem(stem: str | None) -> None:
-    if not stem:
+    if not stem or not DOWNLOAD_DIR.is_dir():
         return
-    for path in DOWNLOAD_DIR.glob(stem + ".*"):
+    prefix = stem + "."
+    try:
+        entries = list(DOWNLOAD_DIR.iterdir())
+    except OSError:
+        return
+    for path in entries:
+        if not path.name.startswith(prefix):
+            continue
         try:
             if path.is_file():
                 path.unlink(missing_ok=True)

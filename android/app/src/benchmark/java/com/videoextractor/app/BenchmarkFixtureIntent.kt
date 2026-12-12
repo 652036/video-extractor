@@ -1,39 +1,32 @@
 package com.videoextractor.app
 
 import android.content.Intent
+import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.model.ExtractedVideo
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 internal object BenchmarkFixtureIntent {
-    const val EXTRA_FIXTURE_URL = "com.videoextractor.app.benchmark.FIXTURE_URL"
-    const val EXTRA_FIXTURE_TITLE = "com.videoextractor.app.benchmark.FIXTURE_TITLE"
-    const val EXTRA_FIXTURE_EXT = "com.videoextractor.app.benchmark.FIXTURE_EXT"
-    const val EXTRA_FIXTURE_SIZE_BYTES = "com.videoextractor.app.benchmark.FIXTURE_SIZE_BYTES"
+    private const val ACTION_FIXTURE = "com.videoextractor.app.benchmark.PREVIEW_FIXTURE"
+    private const val EXTRA_FIXTURE_URL = "com.videoextractor.app.benchmark.FIXTURE_URL"
 
     fun extract(intent: Intent?): ExtractedVideo? {
-        if (!BuildConfig.ALLOW_LOOPBACK_FIXTURES) return null
-        val rawUrl = intent?.getStringExtra(EXTRA_FIXTURE_URL)?.trim().orEmpty()
-        if (rawUrl.isEmpty()) return null
-        val parsed = rawUrl.toHttpUrlOrNull() ?: return null
-        if (parsed.scheme != "http" || parsed.host != "127.0.0.1") return null
-
-        val title = intent?.getStringExtra(EXTRA_FIXTURE_TITLE)
-            ?.takeIf { it.isNotBlank() }
-            ?: "Local 720p Benchmark Fixture"
-        val ext = intent?.getStringExtra(EXTRA_FIXTURE_EXT)
-            ?.takeIf { it.isNotBlank() }
-            ?: if (rawUrl.lowercase().contains(".m3u8")) "m3u8" else "mp4"
-        val sizeBytes = intent?.getLongExtra(EXTRA_FIXTURE_SIZE_BYTES, -1L)
-            ?.takeIf { it > 0L }
-
+        if (intent?.action != ACTION_FIXTURE) return null
+        val parsed = intent.getStringExtra(EXTRA_FIXTURE_URL)?.toHttpUrlOrNull() ?: return null
+        if (!HttpClients.isBenchmarkFixtureUrl(parsed)) return null
+        val ext = when (parsed.encodedPath) {
+            HttpClients.BENCHMARK_MP4_PATH -> "mp4"
+            HttpClients.BENCHMARK_HLS_PATH -> "m3u8"
+            else -> return null
+        }
+        val url = parsed.toString()
         return ExtractedVideo(
-            title = title,
-            directUrl = rawUrl,
-            pageUrl = rawUrl,
+            title = "Local 720p Benchmark Fixture",
+            directUrl = url,
+            pageUrl = url,
             platform = "Benchmark",
             engine = "local-fixture",
             ext = ext,
-            filesizeBytes = sizeBytes,
+            downloadRestriction = "基准测试视频仅用于预览",
         )
     }
 }

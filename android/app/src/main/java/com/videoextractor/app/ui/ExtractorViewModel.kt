@@ -4,6 +4,7 @@ import android.app.Application
 import android.webkit.CookieManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.BuildConfig
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.download.DownloadBus
@@ -38,8 +39,16 @@ data class ExtractorUiState(
     val snackbarMessage: String? = null,
 )
 
-class ExtractorViewModel(application: Application) : AndroidViewModel(application) {
-    private val engine = VideoExtractorEngine(application.applicationContext)
+class ExtractorViewModel internal constructor(
+    application: Application,
+    private val extractAction: suspend (String, (String) -> Unit) -> ExtractResult,
+    observeDownloads: Boolean,
+) : AndroidViewModel(application) {
+    constructor(application: Application) : this(
+        application = application,
+        extractAction = VideoExtractorEngine(application.applicationContext)::extract,
+        observeDownloads = true,
+    )
 
     private val _state = MutableStateFlow(ExtractorUiState())
     val state: StateFlow<ExtractorUiState> = _state.asStateFlow()
@@ -47,24 +56,26 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
     private var parseJob: Job? = null
 
     init {
-        // Sync live background download state from DownloadService so progress survives
-        // app switching, screen lock, and Activity recreation.
-        viewModelScope.launch {
-            DownloadBus.state.collect { dlState ->
-                _state.update { cur ->
-                    val shouldRestore = !cur.isParsing &&
-                        cur.result == null &&
-                        cur.inputText.isBlank() &&
-                        dlState !is DownloadState.Idle
-                    val restoredResult = if (shouldRestore) {
-                        DownloadBus.activeVideo.value?.let { ExtractResult.Success(it) }
-                    } else {
-                        cur.result
+        if (observeDownloads) {
+            // Sync live background download state from DownloadService so progress survives
+            // app switching, screen lock, and Activity recreation.
+            viewModelScope.launch {
+                DownloadBus.state.collect { dlState ->
+                    _state.update { cur ->
+                        val shouldRestore = !cur.isParsing &&
+                            cur.result == null &&
+                            cur.inputText.isBlank() &&
+                            dlState !is DownloadState.Idle
+                        val restoredResult = if (shouldRestore) {
+                            DownloadBus.activeVideo.value?.let { ExtractResult.Success(it) }
+                        } else {
+                            cur.result
+                        }
+                        cur.copy(
+                            result = restoredResult,
+                            downloadState = dlState,
+                        )
                     }
-                    cur.copy(
-                        result = restoredResult,
-                        downloadState = dlState,
-                    )
                 }
             }
         }
@@ -76,6 +87,10 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun enablePreview() {
         _state.update { it.copy(previewEnabled = true) }
+    }
+
+    fun disablePreview() {
+        _state.update { it.copy(previewEnabled = false) }
     }
 
     internal fun loadBenchmarkFixture(video: ExtractedVideo) {
@@ -97,7 +112,10 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
         parseJob?.cancel()
         val wasDownloading = _state.value.downloadState is DownloadState.Downloading
         if (wasDownloading) {
-            DownloadService.cancel(getApplication<Application>().applicationContext)
+            DownloadService.cancel(
+                getApplication<Application>().applicationContext,
+                emitCancelledState = false,
+            )
         } else {
             DownloadBus.resetIfNotDownloading()
             MediaDownloader.cleanupStaleTempFiles(getApplication<Application>().applicationContext)
@@ -118,8 +136,17 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun onSharedTextReceived(sharedText: String) {
         if (sharedText.isBlank()) return
-        _state.update { it.copy(inputText = sharedText.trim()) }
-        startExtract()
+        parseJob?.cancel()
+        _state.update {
+            it.copy(
+                inputText = sharedText.trim(),
+                isParsing = false,
+                stageMessage = "",
+                elapsedSeconds = null,
+                result = null,
+                previewEnabled = false,
+            )
+        }
     }
 
     fun startExtract() {
@@ -147,7 +174,7 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
 
         parseJob = viewModelScope.launch {
             val outcome = try {
-                engine.extract(raw) { stage ->
+                extractAction(raw) { stage ->
                     _state.update { it.copy(stageMessage = stage) }
                 }
             } catch (cancelled: CancellationException) {
@@ -188,7 +215,7 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
         DownloadService.cancel(getApplication<Application>().applicationContext)
         _state.update {
             it.copy(
-                downloadState = DownloadState.Idle,
+                downloadState = DownloadState.Cancelled(),
                 snackbarMessage = "已取消下载并清理临时文件",
             )
         }
@@ -228,6 +255,7 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
         } catch (_: Throwable) {
             // ignore
         }
+        HttpClients.invalidateCookieCache()
         _state.update { it.copy(interactiveBrowserUrl = null) }
         if (reExtractAfterClose && _state.value.inputText.isNotBlank()) {
             startExtract()
@@ -241,6 +269,7 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
         } catch (_: Throwable) {
             // ignore
         }
+        HttpClients.invalidateCookieCache()
         if (_state.value.downloadState !is DownloadState.Downloading) {
             DownloadBus.resetIfNotDownloading()
         }
@@ -261,10 +290,19 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun clearLocalCookies() {
         try {
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
-            showToast("已清除本地 WebView 登录 Cookie")
+            val cookies = CookieManager.getInstance()
+            HttpClients.invalidateCookieCache()
+            cookies.removeAllCookies {
+                HttpClients.invalidateCookieCache()
+                try {
+                    cookies.flush()
+                    showToast("已清除本地 WebView 登录 Cookie")
+                } catch (_: Exception) {
+                    showToast("清除 Cookie 失败")
+                }
+            }
         } catch (_: Throwable) {
+            HttpClients.invalidateCookieCache()
             showToast("清除 Cookie 失败")
         }
     }

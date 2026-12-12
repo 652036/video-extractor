@@ -1,5 +1,6 @@
 package com.videoextractor.app
 
+import com.videoextractor.app.core.IsoBmffValidator
 import com.videoextractor.app.core.PolicyRedirectInterceptor
 import com.videoextractor.app.download.GalleryStore
 import com.videoextractor.app.download.MediaDownloader
@@ -29,7 +30,6 @@ import org.junit.Before
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ProtocolException
 import java.nio.file.Files
@@ -50,7 +50,7 @@ class MediaDownloaderEngineTest {
         server = MockWebServer()
         server.start(InetAddress.getByName("127.0.0.1"), 0)
         tempDir = Files.createTempDirectory("ve_downloader_test_").toFile()
-        galleryStore = FakeGalleryStore()
+        galleryStore = FakeGalleryStore(tempDir)
         client = OkHttpClient.Builder()
             .protocols(listOf(Protocol.HTTP_1_1))
             .connectTimeout(5, TimeUnit.SECONDS)
@@ -79,19 +79,14 @@ class MediaDownloaderEngineTest {
     )
 
     private fun fixtureMp4(totalBytes: Int): ByteArray {
-        require(totalBytes >= 32)
-        val out = ByteArray(totalBytes)
-        val header = byteArrayOf(
-            0, 0, 0, 24, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(),
-            'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
-            0, 0, 0, 0, 'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
-            0, 0, 0, 0,
-        )
-        header.copyInto(out, 0)
-        for (i in header.size until totalBytes) {
-            out[i] = ((i * 31 + 17) and 0xFF).toByte()
-        }
-        return out
+        require(totalBytes >= 49)
+        return java.nio.ByteBuffer.allocate(totalBytes)
+            .putInt(24).put("ftypisom".toByteArray()).putInt(0).put("isommp42".toByteArray())
+            .putInt(16).put("moov".toByteArray()).putInt(8).put("trak".toByteArray())
+            .putInt(totalBytes - 40).put("mdat".toByteArray())
+            .array().also { bytes ->
+                for (i in 48 until totalBytes) bytes[i] = ((i * 31 + 17) and 0xFF).toByte()
+            }
     }
 
     private fun videoFor(
@@ -352,8 +347,8 @@ class MediaDownloaderEngineTest {
                     MockResponse()
                         .setResponseCode(200)
                         .addHeader("Content-Type", "video/mp4")
-                        .addHeader("Content-Length", payload.size.toString())
                         .setBody(Buffer().write(payload, 0, MediaDownloader.MEDIA_PREFIX_BYTES))
+                        .setHeader("Content-Length", payload.size.toString())
                 } else {
                     streamStarted.countDown()
                     MockResponse()
@@ -420,7 +415,7 @@ class MediaDownloaderEngineTest {
     @Test
     fun releasePolicyRedirectInterceptorRejectsPlainHttpIncludingLoopback() {
         val strictClient = OkHttpClient.Builder()
-            .addInterceptor(PolicyRedirectInterceptor(allowLoopbackFixtures = false))
+            .addInterceptor(PolicyRedirectInterceptor())
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
@@ -463,36 +458,47 @@ class MediaDownloaderEngineTest {
             }
         }
 
-    private class FakeGalleryStore : GalleryStore {
+    private class FakeGalleryStore(private val tempDir: File) : GalleryStore {
         val entries = CopyOnWriteArrayList<FakeEntry>()
 
-        override fun open(displayName: String, mimeType: String): GalleryStore.Entry {
-            val entry = FakeEntry(displayName, mimeType)
+        override fun open(displayName: String, mimeType: String): MediaDownloader.OutputTarget {
+            val entry = FakeEntry(displayName)
             entries.add(entry)
-            return entry
+            return MediaDownloader.OutputTarget(
+                stream = entry.stream,
+                uri = null,
+                uriString = entry.uriString,
+                cleanup = { entry.cleanedUp.set(true) },
+            )
         }
 
-        class FakeEntry(
-            val displayName: String,
-            val mimeType: String,
-        ) : GalleryStore.Entry {
-            private val buffer = ByteArrayOutputStream()
+        override fun validateIsoBmff(
+            target: MediaDownloader.OutputTarget,
+            expectedLength: Long,
+        ): IsoBmffValidator.ValidationResult {
+            val output = File.createTempFile("ve_gallery_test_", ".mp4", tempDir)
+            return try {
+                output.writeBytes(entryFor(target).bytes())
+                IsoBmffValidator.validate(output, expectedLength)
+            } finally {
+                output.delete()
+            }
+        }
+
+        override fun markComplete(target: MediaDownloader.OutputTarget, mimeType: String) {
+            entryFor(target).completed.set(true)
+        }
+
+        private fun entryFor(target: MediaDownloader.OutputTarget) =
+            entries.single { it.uriString == target.uriString }
+
+        class FakeEntry(displayName: String) {
+            val stream = ByteArrayOutputStream()
             val completed = AtomicBoolean(false)
             val cleanedUp = AtomicBoolean(false)
+            val uriString = "content://fake.mediastore/video/$displayName"
 
-            override val stream: OutputStream = buffer
-            override val uriString: String = "content://fake.mediastore/video/$displayName"
-
-            override fun markComplete() {
-                completed.set(true)
-            }
-
-            override fun cleanup() {
-                cleanedUp.set(true)
-                runCatching { buffer.close() }
-            }
-
-            fun bytes(): ByteArray = buffer.toByteArray()
+            fun bytes(): ByteArray = stream.toByteArray()
         }
     }
 }

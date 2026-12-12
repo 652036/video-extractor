@@ -10,16 +10,23 @@ from pathlib import Path
 
 import httpx
 import pytest
+import yt_dlp
 from fastapi.testclient import TestClient
 from yt_dlp.utils import DownloadError
 
-from app.config import COOKIE_UPLOAD_DIR
+from app.config import COOKIE_UPLOAD_DIR, get_allowed_hosts, parse_host_header
 from app.cookies import MAX_COOKIE_FILE_BYTES, resolve_local_path, save_uploaded_cookies
+from app.download import _cleanup_stem, materialize
 from app.engines.sharepage import _media_urls, _parse_kuaishou_html
-from app.engines.ytdlp import _DownloadBudget, _pick_preview_format
+from app.engines.ytdlp import (
+    YtDlpEngine,
+    _DownloadBudget,
+    _cleanup_download_artifacts,
+    _pick_preview_format,
+)
 from app.extract import extract_media
-from app.jobs import JobStore
-from app.main import MAX_PARSE_BODY_BYTES, _download_range, app
+from app.jobs import Job, JobStore
+from app.main import MAX_PARSE_BODY_BYTES, _download_range, app, reject_cross_origin_work
 from app.network import BlockedUrlError, blocked_result_url, policy_client
 from app.preview import _bounded_range, _local_range
 from app.resources import CapacityLimiter, ProcessWork, SlidingWindowRateLimiter
@@ -300,6 +307,55 @@ def test_opaque_engine_does_not_receive_arbitrary_redirector(monkeypatch):
     assert called is False
 
 
+def test_extract_media_isolates_broken_available_and_non_dict_result(monkeypatch):
+    class BrokenAvailableEngine:
+        name = "broken-probe"
+        stage = 20
+
+        def available(self) -> bool:
+            raise RuntimeError("probe crashed")
+
+        def extract(self, _url: str) -> dict:
+            raise AssertionError("unavailable engine must not run")
+
+    class NonDictEngine:
+        name = "non-dict"
+        stage = 20
+
+        def available(self) -> bool:
+            return True
+
+        def extract(self, _url: str):
+            return "unexpected-string"
+
+    class HealthyFallbackEngine:
+        name = "healthy-fallback"
+        stage = 30
+
+        def available(self) -> bool:
+            return True
+
+        def extract(self, _url: str) -> dict:
+            return {"ok": True, "extractor": "healthy-fallback", "direct_url": "https://cdn.invalid/v.mp4"}
+
+    async def expand_inline(url: str) -> str:
+        return url
+
+    async def run_inline(engine, url: str, _timeout: float):
+        return engine.extract(url)
+
+    monkeypatch.setattr(
+        "app.extract.get_engines",
+        lambda: [BrokenAvailableEngine(), NonDictEngine(), HealthyFallbackEngine()],
+    )
+    monkeypatch.setattr("app.extract._expand_share", expand_inline)
+    monkeypatch.setattr("app.extract._run_engine", run_inline)
+
+    result = asyncio.run(extract_media("https://vimeo.com/1084537"))
+    assert result["ok"] is True
+    assert result["extractor"] == "healthy-fallback"
+
+
 def test_job_store_ttl_cleanup_removes_files_and_cookies(tmp_path: Path):
     store = JobStore(ttl=10.0, max_jobs=2)
     video_file = tmp_path / "sample.mp4"
@@ -359,6 +415,142 @@ def test_job_store_periodic_cleanup_preserves_live_files(tmp_path: Path):
     assert live.exists()
     assert store.close() == 1
     assert not live.exists()
+
+
+def test_cleanup_orphans_nested_gitkeep_live_and_symlinks(tmp_path: Path):
+    download_dir = tmp_path / "downloads"
+    cookie_dir = download_dir / ".cookies"
+    nested_dir = download_dir / "nested" / "sub"
+    outside_dir = tmp_path / "outside"
+    cookie_dir.mkdir(parents=True)
+    nested_dir.mkdir(parents=True)
+    outside_dir.mkdir(parents=True)
+
+    now = time.time()
+    old = now - 20.0
+    fresh = now - 1.0
+
+    gitkeep = download_dir / ".gitkeep"
+    gitkeep.write_bytes(b"")
+    os.utime(gitkeep, (old, old))
+
+    top_orphan = download_dir / "stale.part"
+    top_orphan.write_bytes(b"stale")
+    os.utime(top_orphan, (old, old))
+
+    nested_orphan = nested_dir / "nested_stale.part"
+    nested_orphan.write_bytes(b"stale")
+    os.utime(nested_orphan, (old, old))
+
+    nested_fresh = nested_dir / "nested_fresh.part"
+    nested_fresh.write_bytes(b"fresh")
+    os.utime(nested_fresh, (fresh, fresh))
+
+    live_video = download_dir / "live.mp4"
+    live_video.write_bytes(b"video")
+    os.utime(live_video, (old, old))
+
+    live_cookie = cookie_dir / "live_cookie.txt"
+    live_cookie.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    os.utime(live_cookie, (old, old))
+
+    outside_file = outside_dir / "secret.txt"
+    outside_file.write_bytes(b"keep")
+    os.utime(outside_file, (old, old))
+
+    outside_file_link = download_dir / "link_outside_file.txt"
+    outside_file_link.symlink_to(outside_file)
+
+    outside_dir_link = download_dir / "link_outside_dir"
+    outside_dir_link.symlink_to(outside_dir, target_is_directory=True)
+
+    internal_link = download_dir / "link_live.mp4"
+    internal_link.symlink_to(live_video)
+
+    store = JobStore(
+        ttl=10.0,
+        max_jobs=4,
+        download_dir=download_dir,
+        cookie_upload_dir=cookie_dir,
+    )
+    store.create(
+        page_url="https://example.com/v/1",
+        title="live",
+        ext="mp4",
+        filesize=5,
+        thumbnail=None,
+        extractor="yt-dlp",
+        platform="example.com",
+        direct_url=None,
+        filepath=live_video,
+        extra={"uploaded_cookiefile": str(live_cookie)},
+    )
+
+    assert store.cleanup_orphans(now=now) == 2
+    assert not top_orphan.exists()
+    assert not nested_orphan.exists()
+    assert nested_fresh.exists()
+    assert gitkeep.exists()
+    assert live_video.exists()
+    assert live_cookie.exists()
+    assert outside_file.exists()
+    assert outside_file_link.is_symlink()
+    assert outside_dir_link.is_symlink()
+    assert internal_link.is_symlink()
+
+
+def test_lifespan_cleanup_loop_offloads_to_thread_without_blocking(monkeypatch):
+    import threading
+    import app.main as main_mod
+
+    async def scenario() -> None:
+        loop_thread_id = threading.get_ident()
+        cleanup_threads: list[int] = []
+        orphan_threads: list[int] = []
+        periodic_entered = threading.Event()
+        release_periodic = threading.Event()
+        orphan_calls = 0
+
+        def fake_cleanup() -> int:
+            cleanup_threads.append(threading.get_ident())
+            return 0
+
+        def fake_cleanup_orphans() -> int:
+            nonlocal orphan_calls
+            orphan_calls += 1
+            orphan_threads.append(threading.get_ident())
+            if orphan_calls == 2:
+                periodic_entered.set()
+                release_periodic.wait(timeout=2.0)
+            return 0
+
+        monkeypatch.setattr(main_mod, "CLEANUP_INTERVAL", 0.01)
+        monkeypatch.setattr(main_mod.STORE, "cleanup", fake_cleanup)
+        monkeypatch.setattr(main_mod.STORE, "cleanup_orphans", fake_cleanup_orphans)
+        monkeypatch.setattr(main_mod.STORE, "close", lambda: 0)
+
+        async with main_mod._lifespan(app):
+            # Wait for the periodic cleanup_loop() to enter fake_cleanup_orphans()
+            deadline = time.monotonic() + 2.0
+            while not periodic_entered.is_set():
+                assert time.monotonic() < deadline, "cleanup_loop did not run in time"
+                await asyncio.sleep(0.005)
+
+            # Event loop must stay responsive while cleanup_orphans() is blocked in its worker thread
+            ticks = 0
+            for _ in range(5):
+                await asyncio.sleep(0.005)
+                ticks += 1
+            assert ticks == 5
+            assert not release_periodic.is_set()
+            release_periodic.set()
+
+        assert len(cleanup_threads) >= 2
+        assert len(orphan_threads) >= 3
+        assert all(tid != loop_thread_id for tid in cleanup_threads)
+        assert all(tid != loop_thread_id for tid in orphan_threads)
+
+    asyncio.run(scenario())
 
 
 def test_oversized_cookie_is_rejected_before_validation(monkeypatch):
@@ -489,3 +681,362 @@ def test_fastapi_endpoints_and_cookie_cleanup_on_fail():
         assert r3.json()["ok"] is False
         after = set(COOKIE_UPLOAD_DIR.glob("c_*.txt")) if COOKIE_UPLOAD_DIR.exists() else set()
         assert after == before
+
+
+def test_materialize_escapes_ytdlp_template_and_preserves_unrelated_files(
+    tmp_path: Path, monkeypatch
+):
+    downloads_dir = tmp_path / "downloads"
+    downloads_dir.mkdir()
+    canary = downloads_dir / "other_job_canary.mp4"
+    canary.write_bytes(b"inert-canary-media-bytes")
+    gitkeep = downloads_dir / ".gitkeep"
+    gitkeep.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr("app.download.DOWNLOAD_DIR", downloads_dir)
+    monkeypatch.setattr("app.download.STORE", JobStore(download_dir=downloads_dir))
+
+    job = Job(
+        id="deadbeef12345678",
+        page_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        title="[!.]%(id)s",
+        ext="mp4",
+        filesize=None,
+        thumbnail=None,
+        extractor="yt-dlp",
+        platform="YouTube",
+        direct_url=None,
+    )
+
+    prepared_paths: list[str] = []
+    part_file = downloads_dir / "[!.]%(id)s_deadbeef.mp4.part"
+    frag_file = downloads_dir / "[!.]%(id)s_deadbeef.f137.mp4"
+
+    def fake_extract_info(self, url, download=True, **_kwargs):
+        prepared = self.prepare_filename({"id": "INJECTED_MARKER", "ext": "mp4"})
+        prepared_paths.append(prepared)
+        part_file.write_bytes(b"partial-data")
+        frag_file.write_bytes(b"fragment-data")
+        raise DownloadError("simulated failure")
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", fake_extract_info)
+
+    with pytest.raises(DownloadError, match="simulated failure"):
+        materialize(job)
+
+    assert len(prepared_paths) == 1
+    assert "INJECTED_MARKER" not in prepared_paths[0]
+    assert Path(prepared_paths[0]) == downloads_dir / "[!.]%(id)s_deadbeef.mp4"
+    assert not part_file.exists()
+    assert not frag_file.exists()
+    assert canary.exists()
+    assert gitkeep.exists()
+
+
+def test_ytdlp_download_to_handles_metachar_title_success_and_error(
+    tmp_path: Path, monkeypatch
+):
+    downloads_dir = tmp_path / "downloads"
+    downloads_dir.mkdir()
+    canary = downloads_dir / "other_job_canary.mp4"
+    canary.write_bytes(b"canary")
+    outtmpl = str(downloads_dir / "[!.]%%(id)s_deadbeef.%(ext)s")
+    expected_path = downloads_dir / "[!.]%(id)s_deadbeef.mp4"
+
+    def fake_extract_ok(self, url, download=True, **_kwargs):
+        info = {"id": "INJECTED_MARKER", "ext": "mp4"}
+        prepared = Path(self.prepare_filename(info))
+        prepared.write_bytes(b"video-bytes")
+        return info
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", fake_extract_ok)
+    result = YtDlpEngine().download_to(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        outtmpl,
+        max_bytes=1024,
+        max_seconds=30.0,
+    )
+    assert result == str(expected_path)
+    assert expected_path.is_file()
+    assert canary.exists()
+
+    part_file = downloads_dir / "[!.]%(id)s_deadbeef.mp4.part"
+
+    def fake_extract_fail(self, url, download=True, **_kwargs):
+        part_file.write_bytes(b"partial")
+        raise DownloadError("boom")
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", fake_extract_fail)
+    with pytest.raises(DownloadError, match="boom"):
+        YtDlpEngine().download_to(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            outtmpl,
+            max_bytes=1024,
+            max_seconds=30.0,
+        )
+    assert not part_file.exists()
+    assert not expected_path.exists()
+    assert canary.exists()
+
+
+def test_cleanup_download_artifacts_uses_literal_prefix(tmp_path: Path):
+    canary = tmp_path / "other_job_canary.mp4"
+    canary.write_bytes(b"canary")
+    gitkeep = tmp_path / ".gitkeep"
+    gitkeep.write_text("", encoding="utf-8")
+    similar_other = tmp_path / "[!.]%(id)s_deadbeef_other.mp4"
+    similar_other.write_bytes(b"other-job")
+    own_part = tmp_path / "[!.]%(id)s_deadbeef.mp4.part"
+    own_part.write_bytes(b"part")
+    own_frag = tmp_path / "[!.]%(id)s_deadbeef.f140.m4a"
+    own_frag.write_bytes(b"frag")
+    pct_part = tmp_path / "100%_clip_deadbeef.mp4.part"
+    pct_part.write_bytes(b"pct")
+
+    _cleanup_download_artifacts(str(tmp_path / "[!.]%%(id)s_deadbeef.%(ext)s"))
+    assert not own_part.exists()
+    assert not own_frag.exists()
+    assert canary.exists()
+    assert gitkeep.exists()
+    assert similar_other.exists()
+    assert pct_part.exists()
+
+    _cleanup_download_artifacts(str(tmp_path / "100%%_clip_deadbeef.%(ext)s"))
+    assert not pct_part.exists()
+    assert canary.exists()
+
+    # Unescaped leading template token produces empty prefix and deletes nothing.
+    _cleanup_download_artifacts(str(tmp_path / "%(id)s.%(ext)s"))
+    assert canary.exists()
+    assert gitkeep.exists()
+
+    # Missing directory does not raise.
+    _cleanup_download_artifacts(str(tmp_path / "nonexistent" / "video_deadbeef.%(ext)s"))
+
+
+def test_cleanup_stem_uses_literal_prefix(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("app.download.DOWNLOAD_DIR", tmp_path)
+    canary = tmp_path / "other_job_canary.mp4"
+    canary.write_bytes(b"canary")
+    gitkeep = tmp_path / ".gitkeep"
+    gitkeep.write_text("", encoding="utf-8")
+    similar_other = tmp_path / "[!.]%(id)s_deadbeef_other.mp4"
+    similar_other.write_bytes(b"other")
+    own_mp4 = tmp_path / "[!.]%(id)s_deadbeef.mp4"
+    own_mp4.write_bytes(b"mp4")
+    own_part = tmp_path / "[!.]%(id)s_deadbeef.mp4.part"
+    own_part.write_bytes(b"part")
+
+    _cleanup_stem("[!.]%(id)s_deadbeef")
+
+    assert not own_mp4.exists()
+    assert not own_part.exists()
+    assert canary.exists()
+    assert gitkeep.exists()
+    assert similar_other.exists()
+
+
+def test_parse_host_header_and_allowed_hosts_config(monkeypatch):
+    assert parse_host_header("127.0.0.1") == "127.0.0.1"
+    assert parse_host_header("127.0.0.1:8787") == "127.0.0.1"
+    assert parse_host_header("LOCALHOST:8787") == "localhost"
+    assert parse_host_header("[::1]") == "::1"
+    assert parse_host_header("[::1]:8787") == "::1"
+    assert parse_host_header("[0:0:0:0:0:0:0:1]:8787") == "::1"
+
+    for bad in (
+        None,
+        "",
+        "   ",
+        "[::1]invalid:8787",
+        "127.0.0.1:",
+        "127.0.0.1:abc",
+        "127.0.0.1:99999",
+        "127.0.0.1:0",
+        "::1",
+        "127.0.0.1@attacker.example",
+        "127.0.0.1/path",
+        "127.0.0.1 evil.example",
+        "*",
+        "*.localhost",
+    ):
+        assert parse_host_header(bad) is None, f"expected {bad!r} to be rejected"
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("VIDEO_EXTRACTOR_HOST", raising=False)
+    monkeypatch.delenv("VIDEO_EXTRACTOR_ALLOWED_HOSTS", raising=False)
+    default_hosts = get_allowed_hosts()
+    assert default_hosts == frozenset({"127.0.0.1", "localhost", "::1"})
+    assert "testserver" not in default_hosts
+
+    monkeypatch.setenv("VIDEO_EXTRACTOR_HOST", "0.0.0.0")
+    assert get_allowed_hosts() == frozenset({"127.0.0.1", "localhost", "::1"})
+
+    monkeypatch.setenv("VIDEO_EXTRACTOR_HOST", "::")
+    assert get_allowed_hosts() == frozenset({"127.0.0.1", "localhost", "::1"})
+
+    monkeypatch.setenv("VIDEO_EXTRACTOR_HOST", "192.168.1.50")
+    monkeypatch.setenv("VIDEO_EXTRACTOR_ALLOWED_HOSTS", "nas.local, *, [fd00::1]:8787, 10.0.0.5")
+    assert get_allowed_hosts() == frozenset(
+        {"127.0.0.1", "localhost", "::1", "192.168.1.50", "nas.local", "fd00::1", "10.0.0.5"}
+    )
+
+
+def test_dns_rebinding_matching_host_and_origin_rejected(monkeypatch):
+    called = False
+
+    async def fail_if_called(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("_parse_core must not be called for disallowed Host")
+
+    monkeypatch.setattr("app.main._parse_core", fail_if_called)
+
+    with TestClient(app, base_url="http://127.0.0.1:8787") as client:
+        resp = client.post(
+            "/api/parse",
+            headers={
+                "Host": "rebind-canary.example:8787",
+                "Origin": "http://rebind-canary.example:8787",
+            },
+            json={"url": "https://www.netflix.com/title/123"},
+        )
+        assert resp.status_code in (400, 403)
+        assert resp.json()["ok"] is False
+        assert called is False
+
+        health_resp = client.get(
+            "/api/health",
+            headers={"Host": "rebind-canary.example:8787"},
+        )
+        assert health_resp.status_code == 400
+
+    # Defense-in-depth: reject_cross_origin_work itself must not trust non-allowlisted Host
+    from starlette.requests import Request
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/parse",
+        "raw_path": b"/api/parse",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"rebind-canary.example:8787"),
+            (b"origin", b"http://rebind-canary.example:8787"),
+        ],
+    }
+    direct_called = False
+
+    async def next_handler(_req):
+        nonlocal direct_called
+        direct_called = True
+        raise AssertionError("call_next must not run")
+
+    direct_resp = asyncio.run(reject_cross_origin_work(Request(scope), next_handler))
+    assert direct_resp.status_code == 403
+    assert direct_called is False
+
+
+def test_sec_fetch_site_cross_site_rejected_without_origin():
+    with TestClient(app, base_url="http://127.0.0.1:8787") as client:
+        dl_resp = client.get(
+            "/api/download?job=12345678",
+            headers={"Host": "127.0.0.1:8787", "Sec-Fetch-Site": "cross-site"},
+        )
+        assert dl_resp.status_code == 403
+        assert dl_resp.json()["ok"] is False
+
+        preview_resp = client.get(
+            "/api/preview?job=12345678",
+            headers={"Host": "127.0.0.1:8787", "Sec-Fetch-Site": "cross-site"},
+        )
+        assert preview_resp.status_code == 403
+        assert preview_resp.json()["ok"] is False
+
+        parse_resp = client.post(
+            "/api/parse",
+            headers={"Host": "127.0.0.1:8787", "Sec-Fetch-Site": "cross-site"},
+            json={"url": "https://www.netflix.com/title/123"},
+        )
+        assert parse_resp.status_code == 403
+        assert parse_resp.json()["ok"] is False
+
+
+def test_valid_loopback_and_configured_hosts_allowed(monkeypatch):
+    with TestClient(app, base_url="http://127.0.0.1:8787") as client:
+        for host, origin, extra in (
+            ("127.0.0.1:8787", "http://127.0.0.1:8787", {"Sec-Fetch-Site": "same-origin"}),
+            ("localhost:9999", "http://localhost:9999", {"Sec-Fetch-Site": "same-origin"}),
+            ("[::1]:8787", "http://[::1]:8787", {}),
+            ("127.0.0.1:8787", None, {}),
+        ):
+            headers = {"Host": host, **extra}
+            if origin is not None:
+                headers["Origin"] = origin
+            resp = client.post(
+                "/api/parse",
+                headers=headers,
+                json={"url": "https://www.netflix.com/title/123"},
+            )
+            assert resp.status_code == 200, f"failed for host={host}, origin={origin}"
+            assert "Netflix" in resp.json()["error"]
+
+        monkeypatch.setenv("VIDEO_EXTRACTOR_ALLOWED_HOSTS", "lan-box.local")
+        lan_ok = client.post(
+            "/api/parse",
+            headers={
+                "Host": "lan-box.local:8787",
+                "Origin": "http://lan-box.local:8787",
+                "Sec-Fetch-Site": "same-origin",
+            },
+            json={"url": "https://www.netflix.com/title/123"},
+        )
+        assert lan_ok.status_code == 200
+
+        monkeypatch.setenv("VIDEO_EXTRACTOR_HOST", "0.0.0.0")
+        monkeypatch.delenv("VIDEO_EXTRACTOR_ALLOWED_HOSTS", raising=False)
+        wildcard_reject = client.post(
+            "/api/parse",
+            headers={
+                "Host": "attacker.example:8787",
+                "Origin": "http://attacker.example:8787",
+            },
+            json={"url": "https://www.netflix.com/title/123"},
+        )
+        assert wildcard_reject.status_code == 400
+
+
+def test_duplicate_or_missing_host_header_rejected():
+    async def run_asgi(headers: list[tuple[bytes, bytes]]) -> int:
+        status_code = 0
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/health",
+            "raw_path": b"/api/health",
+            "query_string": b"",
+            "headers": headers,
+        }
+        await app(scope, receive, send)
+        return status_code
+
+    assert asyncio.run(run_asgi([])) == 400
+    assert (
+        asyncio.run(
+            run_asgi([(b"host", b"127.0.0.1:8787"), (b"host", b"attacker.example:8787")])
+        )
+        == 400
+    )

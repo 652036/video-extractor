@@ -76,8 +76,6 @@ internal class LocalFixtureServer(
 
     fun urlFor(path: String): String = "http://127.0.0.1:${server.port}$path"
 
-    fun sizeOf(path: String): Long = assetCache[path]?.size?.toLong() ?: -1L
-
     override fun close() {
         server.shutdown()
     }
