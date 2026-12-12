@@ -13,7 +13,7 @@ from urllib.parse import quote
 import anyio
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
@@ -43,7 +43,8 @@ from .download import DownloadLimitExceeded, DownloadTimedOut, cleanup_job_artif
 from .extract import engines_status, extract_media, normalize_input
 from .jobs import STORE
 from .network import blocked_result_url
-from .preview import close_client as close_preview_client, router as preview_router, stream_local_file
+from .preview import ManagedStreamingResponse, stream_local_file
+from .preview import close_client as close_preview_client, router as preview_router
 from .redaction import redact_exception, redact_text
 from .resources import (
     DOWNLOAD_PROCESS_WORK,
@@ -487,7 +488,10 @@ async def _download_response(path: Path, filename: str, raw_range: str | None, l
     total = (await anyio.to_thread.run_sync(path.stat)).st_size
     if total <= 0 or total > MAX_DOWNLOAD_BYTES:
         raise ValueError("下载文件大小无效")
-    start, end = _download_range(raw_range, total)
+    try:
+        start, end = _download_range(raw_range, total)
+    except ValueError as exc:
+        raise HTTPException(416, str(exc), headers={"Content-Range": f"bytes */{total}"}) from exc
     length = end - start + 1
     partial = raw_range is not None
     headers = {
@@ -499,7 +503,7 @@ async def _download_response(path: Path, filename: str, raw_range: str | None, l
         headers["Content-Range"] = f"bytes {start}-{end}/{total}"
     media = "video/mp4" if path.suffix.lower() in {".mp4", ".m4v"} else "application/octet-stream"
 
-    return StreamingResponse(
+    return ManagedStreamingResponse(
         stream_local_file(path, start, length, DOWNLOAD_RESPONSE_TIMEOUT, lease),
         status_code=206 if partial else 200,
         media_type=media,

@@ -83,16 +83,20 @@ class _PreviewTransfer:
             _ACTIVE_PREVIEWS.discard(self)
 
 
-class _PreviewStreamingResponse(StreamingResponse):
+class ManagedStreamingResponse(StreamingResponse):
     async def __call__(self, scope, receive, send) -> None:
         try:
             await super().__call__(scope, receive, send)
         finally:
-            # Background tasks alone are skipped if sending response headers fails
-            # or the response is cancelled before its iterator starts.
-            if self.background is not None:
-                with anyio.CancelScope(shield=True):
-                    await self.background()
+            # A send failure can leave the iterator suspended at its last yield.
+            with anyio.CancelScope(shield=True):
+                try:
+                    close = getattr(self.body_iterator, "aclose", None)
+                    if close is not None:
+                        await close()
+                finally:
+                    if self.background is not None:
+                        await self.background()
 
 
 async def close_client() -> None:
@@ -127,6 +131,7 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
         raise HTTPException(429, "预览连接过多，请稍后重试")
 
     # Serve already-downloaded local file directly (supports Range/seeking even for merged DASH/HLS).
+    total: int | None = None
     try:
         if item.filepath:
             local_path = Path(item.filepath)
@@ -135,7 +140,8 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
                 return _local_response(local_path, total, request, item.ext, lease)
     except ValueError as exc:
         lease.release()
-        raise HTTPException(416, str(exc)) from exc
+        err_headers = {"Content-Range": f"bytes */{total}"} if total is not None else None
+        raise HTTPException(416, str(exc), headers=err_headers) from exc
     except BaseException:
         lease.release()
         raise
@@ -180,12 +186,24 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
             raise HTTPException(502, "预览失败") from exc
         resp = transfer.response
 
+        if resp.status_code == 416:
+            content_range = resp.headers.get("content-range", "")
+            if request.method == "HEAD" and not rng and content_range.strip().lower() == "bytes */0":
+                return Response(
+                    media_type=_media_type(resp.headers.get("content-type"), item.ext),
+                    headers={"Content-Length": "0", "Accept-Ranges": "bytes", "Cache-Control": "no-store"},
+                )
+            err_headers = {}
+            if resp.headers.get("content-range"):
+                err_headers["Content-Range"] = resp.headers["content-range"]
+            raise HTTPException(416, "字节范围超出文件大小", headers=err_headers or None)
+
         if resp.status_code >= 400:
             log.warning("preview upstream status=%s job=%s", resp.status_code, job)
             raise HTTPException(502, "预览失败")
 
         declared = resp.headers.get("content-length")
-        if declared and declared.isdigit() and int(declared) > MAX_PREVIEW_BYTES:
+        if request.method != "HEAD" and declared and declared.isdigit() and int(declared) > MAX_PREVIEW_BYTES:
             raise HTTPException(502, "预览响应超过单次传输上限")
 
         status = 206 if resp.status_code == 206 else 200
@@ -202,13 +220,26 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
 
         if request.method == "HEAD":
             # If we probed with Range: bytes=0-0, derive full Content-Length from Content-Range.
-            if not rng and resp.headers.get("content-range") and "/" in resp.headers["content-range"]:
-                total = resp.headers["content-range"].rsplit("/", 1)[-1].strip()
-                if total.isdigit():
-                    out["Content-Length"] = total
+            if not rng and resp.status_code == 206:
+                content_range = _parse_content_range(resp.headers.get("content-range"))
+                if content_range is not None:
+                    out["Content-Length"] = str(content_range[2])
+                else:
+                    out.pop("Content-Length", None)
                 out.pop("Content-Range", None)
                 status = 200
-            return Response(status_code=status, media_type=media, headers=out)
+            response = Response(status_code=status, media_type=media, headers=out)
+            if "Content-Length" not in out and "content-length" in response.headers:
+                del response.headers["content-length"]
+            return response
+
+        if request.method == "GET" and not rng and status == 206:
+            parsed = _parse_content_range(resp.headers.get("content-range"))
+            if parsed is not None:
+                start, end, total_size = parsed
+                if start == 0 and end == total_size - 1:
+                    status = 200
+                    out.pop("Content-Range", None)
 
         async def body():
             sent = 0
@@ -228,7 +259,7 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
             finally:
                 await transfer.close()
 
-        response = _PreviewStreamingResponse(
+        response = ManagedStreamingResponse(
             body(),
             status_code=status,
             media_type=media,
@@ -263,6 +294,31 @@ def _bounded_range(raw: str | None) -> str:
     if requested_end < start:
         raise ValueError("无效的字节范围")
     return f"bytes={start}-{min(requested_end, start + MAX_PREVIEW_BYTES - 1)}"
+
+
+def _parse_content_range(raw: str | None) -> tuple[int, int, int] | None:
+    """Parse 'bytes <start>-<end>/<total>' into (start, end, total), or None if invalid/unknown."""
+    if not raw or not raw.isascii():
+        return None
+    text = raw.strip()
+    if not text.lower().startswith("bytes "):
+        return None
+    spec = text[6:].strip()
+    if "/" not in spec:
+        return None
+    range_part, total_part = (part.strip() for part in spec.split("/", 1))
+    if "-" not in range_part or not total_part.isdigit():
+        return None
+    start_part, end_part = (part.strip() for part in range_part.split("-", 1))
+    if not start_part.isdigit() or not end_part.isdigit():
+        return None
+    try:
+        start, end, total = int(start_part), int(end_part), int(total_part)
+    except ValueError:
+        return None
+    if total <= 0 or start > end or end >= total:
+        return None
+    return start, end, total
 
 
 def _probe_local_file(path: Path) -> int | None:
@@ -366,7 +422,7 @@ def _local_response(path: Path, total: int, request: Request, ext: str | None, l
         lease.release()
         return Response(status_code=status, media_type=media, headers=headers)
 
-    return _PreviewStreamingResponse(
+    return ManagedStreamingResponse(
         stream_local_file(path, start, length, PREVIEW_TIMEOUT, lease),
         status_code=status,
         media_type=media,

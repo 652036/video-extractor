@@ -323,6 +323,44 @@ def test_asgi_disconnect_closes_file_and_releases_lease(local_harness, monkeypat
     assert all(fh.closed for fh in opened_handles)
 
 
+@pytest.mark.parametrize("endpoint", ["download", "preview"])
+def test_asgi_send_error_closes_iterator_immediately(local_harness, monkeypatch, endpoint):
+    video = local_harness.make_file("send_error.mp4", b"a" * (128 * 1024))
+    item = local_harness.make_job(video)
+    original_open = Path.open
+    opened = []
+
+    def track_open(path, *args, **kwargs):
+        handle = original_open(path, *args, **kwargs)
+        if path == video:
+            opened.append(handle)
+        return handle
+
+    monkeypatch.setattr(Path, "open", track_open)
+
+    async def scenario():
+        req = _make_request(f"/api/{endpoint}", asgi_version="2.4")
+        handler = main.download if endpoint == "download" else preview.preview
+        response = await handler(req, item.id)
+
+        async def receive():
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.body" and message.get("body"):
+                raise BrokenPipeError()
+
+        from starlette.requests import ClientDisconnect
+
+        with pytest.raises(ClientDisconnect):
+            await response(req.scope, receive, send)
+        assert len(opened) == 1 and opened[0].closed
+        assert local_harness.download_limiter.active == 0
+        assert local_harness.preview_limiter.active == 0
+
+    asyncio.run(scenario())
+
+
 def test_cancellation_during_open_closes_file_handle_and_releases_lease(tmp_path):
     video = tmp_path / "cancel_open.mp4"
     video.write_bytes(b"0123456789" * 100)
