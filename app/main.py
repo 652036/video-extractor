@@ -150,7 +150,7 @@ app.include_router(preview_router)
 
 @app.middleware("http")
 async def reject_cross_origin_work(request: Request, call_next):
-    if request.url.path in {"/api/parse", "/api/download", "/api/preview"}:
+    if request.url.path in {"/api/parse", "/api/download", "/api/download/prepare", "/api/preview"}:
         origin = request.headers.get("origin")
         host = request.headers.get("host")
         same_origin = f"{request.url.scheme}://{host}" if host else None
@@ -163,6 +163,10 @@ class ParseBody(BaseModel):
     url: str = Field(..., min_length=1, max_length=8000)
     cookies_from_browser: str | None = Field(default=None, max_length=80)
     cookies_path: str | None = Field(default=None, max_length=512)
+
+
+class DownloadPrepareBody(BaseModel):
+    job: str = Field(..., min_length=8, max_length=64)
 
 
 def _unlink_quiet(path: str | None) -> None:
@@ -365,16 +369,22 @@ async def parse(request: Request):
         lease.release()
 
 
-@app.get("/api/download")
-async def download(request: Request, job: str = Query(..., min_length=8, max_length=64)):
-    if not DOWNLOAD_RATE.allow(_principal(request)):
-        raise HTTPException(429, "请求过于频繁，请稍后重试")
-    item = STORE.get(job)
-    if item is None:
-        raise HTTPException(404, "任务不存在或已过期，请重新解析")
-    transfer_lease = DOWNLOAD_TRANSFER_ADMISSION.try_acquire()
-    if transfer_lease is None:
-        raise HTTPException(429, "下载连接过多，请稍后重试")
+def _cached_download_path(item) -> Path | None:
+    if not item.filepath:
+        return None
+    path = Path(item.filepath)
+    try:
+        if path.is_file() and 0 < path.stat().st_size <= MAX_DOWNLOAD_BYTES:
+            return path
+    except OSError:
+        return None
+    return None
+
+
+async def _materialize_download_item(item) -> Path:
+    cached = _cached_download_path(item)
+    if cached is not None:
+        return cached
     extra = item.extra or {}
     opts = CookieOpts(
         cookiefile=extra.get("cookiefile"),
@@ -391,21 +401,68 @@ async def download(request: Request, job: str = Query(..., min_length=8, max_len
         )
         path = Path(path)
         STORE.set_path(item.id, path)
+        return path
     except ResourceBusy as exc:
-        transfer_lease.release()
         raise HTTPException(429, str(exc)) from exc
     except asyncio.TimeoutError as exc:
         cleanup_job_artifacts(item)
-        transfer_lease.release()
         raise HTTPException(504, "下载超时") from exc
     except asyncio.CancelledError:
         cleanup_job_artifacts(item)
-        transfer_lease.release()
         raise
     except Exception as exc:
         cleanup_job_artifacts(item)
-        transfer_lease.release()
         raise HTTPException(502, f"下载失败：{exc}") from exc
+
+
+@app.post("/api/download/prepare")
+async def download_prepare(
+    request: Request,
+    body: DownloadPrepareBody | None = None,
+    job: str | None = Query(default=None, min_length=8, max_length=64),
+):
+    job_id = body.job if body is not None else job
+    if not job_id:
+        raise HTTPException(422, "缺少有效的任务 ID")
+    if not DOWNLOAD_RATE.allow(_principal(request)):
+        raise HTTPException(429, "请求过于频繁，请稍后重试")
+    item = STORE.get(job_id)
+    if item is None:
+        raise HTTPException(404, "任务不存在或已过期，请重新解析")
+    transfer_lease = DOWNLOAD_TRANSFER_ADMISSION.try_acquire()
+    if transfer_lease is None:
+        raise HTTPException(429, "下载连接过多，请稍后重试")
+    try:
+        path = await _materialize_download_item(item)
+        filename = sanitize_filename(item.title) + "." + (path.suffix.lstrip(".") or item.ext or "mp4")
+        filesize = path.stat().st_size
+        if filesize <= 0 or filesize > MAX_DOWNLOAD_BYTES:
+            raise HTTPException(502, "下载文件大小无效")
+        return {
+            "ok": True,
+            "download_url": f"/api/download?job={item.id}",
+            "filename": filename,
+            "filesize": filesize,
+        }
+    finally:
+        transfer_lease.release()
+
+
+@app.get("/api/download")
+async def download(request: Request, job: str = Query(..., min_length=8, max_length=64)):
+    if not DOWNLOAD_RATE.allow(_principal(request)):
+        raise HTTPException(429, "请求过于频繁，请稍后重试")
+    item = STORE.get(job)
+    if item is None:
+        raise HTTPException(404, "任务不存在或已过期，请重新解析")
+    transfer_lease = DOWNLOAD_TRANSFER_ADMISSION.try_acquire()
+    if transfer_lease is None:
+        raise HTTPException(429, "下载连接过多，请稍后重试")
+    try:
+        path = await _materialize_download_item(item)
+    except BaseException:
+        transfer_lease.release()
+        raise
     filename = sanitize_filename(item.title) + "." + (path.suffix.lstrip(".") or item.ext or "mp4")
     try:
         return _download_response(path, filename, request.headers.get("range"), transfer_lease)
