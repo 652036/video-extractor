@@ -38,36 +38,52 @@ object RedditExtractor {
         val title = postData.optString("title").trim().ifBlank { "Reddit 视频" }.take(120)
         val thumb = DouyinExtractor.normalizeUrl(postData.optString("thumbnail"))
 
-        // Check post itself and crosspost parent
+        // Check post itself and crosspost parents, prioritizing primary reddit_video
+        // objects across all candidates before falling back to preview wrappers.
         val candidates = buildList {
             add(postData)
             val crossposts = postData.optJSONArray("crosspost_parent_list")
-            if (crossposts != null && crossposts.length() > 0) {
-                crossposts.optJSONObject(0)?.let { add(it) }
+            if (crossposts != null) {
+                for (i in 0 until crossposts.length()) {
+                    crossposts.optJSONObject(i)?.let { add(it) }
+                }
+            }
+        }
+        val redditVideos = buildList {
+            for (post in candidates) {
+                post.optJSONObject("secure_media")?.optJSONObject("reddit_video")?.let { add(it) }
+                post.optJSONObject("media")?.optJSONObject("reddit_video")?.let { add(it) }
+            }
+            for (post in candidates) {
+                post.optJSONObject("preview")?.optJSONObject("reddit_video_preview")?.let { add(it) }
             }
         }
 
-        for (post in candidates) {
-            val media = post.optJSONObject("secure_media") ?: post.optJSONObject("media")
-            val redditVideo = media?.optJSONObject("reddit_video")
-                ?: post.optJSONObject("preview")?.optJSONObject("reddit_video_preview")
-                ?: continue
-
-            val fallbackMp4 = DouyinExtractor.normalizeUrl(redditVideo.optString("fallback_url"))
-            val hlsUrl = DouyinExtractor.normalizeUrl(redditVideo.optString("hls_url"))
+        for (redditVideo in redditVideos) {
+            val fallbackMp4 = mediaUrl(redditVideo, "fallback_url")
+            val hlsUrl = mediaUrl(redditVideo, "hls_url")
+            val dashUrl = mediaUrl(redditVideo, "dash_url")
             // Reddit's fallback_url is normally a video-only DASH representation.
             // A missing has_audio field does NOT establish that the original was silent.
             val audioFlag = redditVideo.opt("has_audio")
             val hasAudio = audioFlag == true
             val explicitlySilent = audioFlag == false || (!hasAudio && redditVideo.opt("is_gif") == true)
 
-            // The HLS master can describe both audio and video, making it the useful
-            // preview when we cannot safely save a complete progressive file.
-            val chosen = if (explicitlySilent) fallbackMp4 ?: hlsUrl else hlsUrl ?: fallbackMp4
-            if (chosen == null) continue
-            val ext = if (chosen == hlsUrl) "m3u8" else "mp4"
+            // HLS and DASH manifests can describe both audio and video, making them useful
+            // previews when we cannot safely save a complete progressive file.
+            val selected = if (explicitlySilent) {
+                fallbackMp4?.let { it to "mp4" }
+                    ?: hlsUrl?.let { it to "m3u8" }
+                    ?: dashUrl?.let { it to "mpd" }
+            } else {
+                hlsUrl?.let { it to "m3u8" }
+                    ?: dashUrl?.let { it to "mpd" }
+                    ?: fallbackMp4?.let { it to "mp4" }
+            } ?: continue
+            val (chosen, ext) = selected
             val restriction = when {
                 ext == "m3u8" -> "已取得 Reddit HLS 播放流，可预览或复制链接；当前版本尚不支持合并音视频保存"
+                ext == "mpd" -> "已取得 Reddit DASH 播放流，可预览或复制链接；当前版本尚不支持合并音视频保存"
                 hasAudio -> "当前只取得 Reddit 视频轨，缺少原帖音频；可预览画面，暂不能保存完整视频"
                 !explicitlySilent -> "无法确认 Reddit 音轨是否完整；可预览画面，暂不能保存，避免丢失音频"
                 else -> null
@@ -89,6 +105,10 @@ object RedditExtractor {
         }
         return ExtractResult.NoVideo("该 Reddit 帖子没有包含视频")
     }
+
+    private fun mediaUrl(video: JSONObject, key: String): String? =
+        DouyinExtractor.normalizeUrl(video.optString(key))
+            ?.takeIf { UrlUtils.isHttpsUrl(it) && UrlUtils.checkBlocked(it) == null }
 
     fun extract(url: String, client: OkHttpClient = HttpClients.default): ExtractResult? {
         if (!UrlUtils.isReddit(url)) return null

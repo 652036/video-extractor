@@ -4,6 +4,7 @@ import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
+import okhttp3.Cookie
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -143,6 +144,16 @@ object XianyuExtractor {
         return walkMediaUrl(data)
     }
 
+    private fun extractItemId(itemDo: JSONObject): String {
+        for (key in listOf("itemId", "id")) {
+            if (!itemDo.isNull(key)) {
+                val value = itemDo.optString(key).trim()
+                if (value.isNotEmpty()) return value
+            }
+        }
+        return ""
+    }
+
     fun parseDetailPayload(payload: JSONObject, pageUrl: String): ParsedDetail {
         if (isAuthOrRisk(payload)) {
             return ParsedDetail(
@@ -158,6 +169,11 @@ object XianyuExtractor {
             ?: data.optJSONObject("itemDo")
             ?: data.optJSONObject("item")
             ?: return ParsedDetail(null)
+
+        val expectedItemId = UrlUtils.xianyuItemIdOf(pageUrl)
+        if (expectedItemId != null && extractItemId(itemDo) != expectedItemId) {
+            return ParsedDetail(null)
+        }
 
         val rawTitle = itemDo.optString("title").ifBlank {
             itemDo.optString("desc").ifBlank {
@@ -236,6 +252,12 @@ object XianyuExtractor {
         )
     }
 
+    private fun mtopEndpoint(api: String) = "https://h5api.m.goofish.com/h5/$api/1.0/"
+
+    private fun mtopCookies(api: String) = HttpClients.parseCookieHeader(
+        HttpClients.webViewCookiesFor(mtopEndpoint(api)),
+    )
+
     private fun callMtop(
         client: OkHttpClient,
         api: String,
@@ -246,7 +268,7 @@ object XianyuExtractor {
         ua: String,
         cookieJar: MutableMap<String, String>,
     ): JSONObject? {
-        val endpoint = "https://h5api.m.goofish.com/h5/$api/1.0/"
+        val endpoint = mtopEndpoint(api)
         val dataStr = dataJson.toString()
 
         for (attempt in 0..1) {
@@ -281,13 +303,12 @@ object XianyuExtractor {
 
             val payload = try {
                 client.newCall(reqBuilder.build()).execute().use { resp ->
-                    for (setCookie in resp.headers("Set-Cookie")) {
-                        val firstPart = setCookie.substringBefore(';')
-                        val idx = firstPart.indexOf('=')
-                        if (idx > 0) {
-                            val k = firstPart.substring(0, idx).trim()
-                            val v = firstPart.substring(idx + 1).trim()
-                            if (k.isNotEmpty()) cookieJar[k] = v
+                    for (cookie in Cookie.parseAll(resp.request.url, resp.headers)) {
+                        if (!cookie.matches(url)) continue
+                        if (cookie.expiresAt <= System.currentTimeMillis()) {
+                            cookieJar.remove(cookie.name)
+                        } else {
+                            cookieJar[cookie.name] = cookie.value
                         }
                     }
                     val body = resp.body?.string().orEmpty()
@@ -323,14 +344,9 @@ object XianyuExtractor {
         val itemId = UrlUtils.xianyuItemIdOf(url) ?: return null
         val pageUrl = "https://h5.m.goofish.com/item?id=$itemId"
 
-        val webCookies = HttpClients.parseCookieHeader(
-            listOfNotNull(
-                HttpClients.webViewCookiesFor("https://www.goofish.com/"),
-                HttpClients.webViewCookiesFor("https://h5.m.goofish.com/"),
-                HttpClients.webViewCookiesFor("https://h5api.m.goofish.com/"),
-            ).joinToString("; ")
-        )
-        val hasLoginCookies = webCookies.containsKey("cookie2") || webCookies.containsKey("unb")
+        val h5Cookies = mtopCookies(MTOP_DETAIL_H5)
+        val pcCookies = mtopCookies(MTOP_DETAIL_PC)
+        val hasLoginCookies = listOf(pcCookies, h5Cookies).any { it.containsKey("cookie2") || it.containsKey("unb") }
 
         data class Plan(val api: String, val appKey: String, val referer: String, val origin: String, val ua: String)
 
@@ -340,7 +356,7 @@ object XianyuExtractor {
 
         var lastAuth: ExtractResult.NeedsAuth? = null
         for (plan in plans) {
-            val jar = webCookies.toMutableMap()
+            val jar = if (plan.api == MTOP_DETAIL_PC) pcCookies else h5Cookies
             val payload = callMtop(
                 client = client,
                 api = plan.api,
@@ -374,7 +390,7 @@ object XianyuExtractor {
                             referer = "https://www.goofish.com/",
                             origin = "https://www.goofish.com",
                             ua = HttpClients.DESKTOP_UA,
-                            cookieJar = jar,
+                            cookieJar = mtopCookies(MTOP_VIDEO_QUERY),
                         )
                         vqPayload?.let { parseVideoQuery(it) }
                     } else {

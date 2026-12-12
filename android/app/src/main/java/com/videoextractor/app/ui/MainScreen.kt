@@ -58,6 +58,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -84,6 +85,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
@@ -663,6 +665,36 @@ internal fun ResultSuccessCard(
     }
 }
 
+internal const val PREVIEW_MIN_BUFFER_MS = 10_000
+internal const val PREVIEW_MAX_BUFFER_MS = 20_000
+internal const val PREVIEW_BUFFER_FOR_PLAYBACK_MS = 500
+internal const val PREVIEW_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 1_000
+
+internal data class PreviewPlaybackKey(
+    val directUrl: String,
+    val isHls: Boolean,
+    val isDash: Boolean,
+    val headers: Map<String, String>,
+)
+
+internal fun ExtractedVideo.toPreviewPlaybackKey(): PreviewPlaybackKey = PreviewPlaybackKey(
+    directUrl = directUrl,
+    isHls = isHls,
+    isDash = isDash,
+    headers = headers.filterKeys { !it.equals("Cookie", ignoreCase = true) },
+)
+
+@OptIn(UnstableApi::class)
+internal fun buildPreviewLoadControl(): DefaultLoadControl = DefaultLoadControl.Builder()
+    .setBufferDurationsMs(
+        PREVIEW_MIN_BUFFER_MS,
+        PREVIEW_MAX_BUFFER_MS,
+        PREVIEW_BUFFER_FOR_PLAYBACK_MS,
+        PREVIEW_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+    )
+    .setPrioritizeTimeOverSizeThresholds(true)
+    .build()
+
 @OptIn(UnstableApi::class)
 @Composable
 private fun VideoPreviewPlayer(
@@ -671,7 +703,9 @@ private fun VideoPreviewPlayer(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
-    var playbackError by remember(video.directUrl) { mutableStateOf<String?>(null) }
+    val playbackKey = video.toPreviewPlaybackKey()
+    val latestDownloadUnavailableReason by rememberUpdatedState(video.downloadUnavailableReason)
+    var playbackError by remember(playbackKey) { mutableStateOf<String?>(null) }
 
     val accessibilityManager = remember(context) {
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
@@ -690,29 +724,25 @@ private fun VideoPreviewPlayer(
         }
     }
 
-    val player = remember(video) {
-        val headers = video.headers.filterKeys { !it.equals("Cookie", ignoreCase = true) }
-        // HLS audio/segment requests can use different paths/hosts without an HTTP redirect.
-        // Re-evaluate CookieManager for every resource, not just the top-level manifest.
-        val playbackClient = HttpClients.download.newBuilder().addInterceptor { chain ->
-            val request = chain.request().newBuilder().removeHeader("Cookie")
-            HttpClients.webViewCookiesFor(chain.request().url.toString())?.let { request.header("Cookie", it) }
-            chain.proceed(request.build())
-        }.build()
-        val dataSourceFactory = OkHttpDataSource.Factory(playbackClient)
-            .setDefaultRequestProperties(headers)
+    val player = remember(playbackKey) {
+        val dataSourceFactory = OkHttpDataSource.Factory(HttpClients.playback(playbackKey.directUrl))
+            .setDefaultRequestProperties(playbackKey.headers)
         ExoPlayer.Builder(context)
+            .setLoadControl(buildPreviewLoadControl())
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
             .apply {
                 addListener(object : Player.Listener {
                     override fun onPlayerError(error: PlaybackException) {
                         playbackError = "预览加载失败 (${error.errorCodeName})。" +
-                            (video.downloadUnavailableReason ?: "可以尝试重新解析或下载，结果以实际下载为准。")
+                            (latestDownloadUnavailableReason ?: "可以尝试重新解析或下载，结果以实际下载为准。")
                     }
                 })
-                val mediaItem = MediaItem.Builder().setUri(video.directUrl).apply {
-                    if (video.isHls) setMimeType("application/x-mpegURL")
+                val mediaItem = MediaItem.Builder().setUri(playbackKey.directUrl).apply {
+                    when {
+                        playbackKey.isDash -> setMimeType("application/dash+xml")
+                        playbackKey.isHls -> setMimeType("application/x-mpegURL")
+                    }
                 }.build()
                 setMediaItem(mediaItem)
                 prepare()
