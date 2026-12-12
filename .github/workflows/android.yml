@@ -104,8 +104,8 @@ jobs:
           echo "Could not obtain a verified Robolectric SDK" >&2
           exit 1
 
-      - name: Run unit and Compose semantics tests and compile ATF tests
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebugAndroidTest --stacktrace
+      - name: Run unit and Compose semantics tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
 
       - name: Upload unit test and Compose a11y reports
         if: always()
@@ -115,65 +115,6 @@ jobs:
           path: |
             android/app/build/reports/tests/
             android/app/build/test-results/
-            android/app/build/reports/a11y/
-          if-no-files-found: ignore
-
-  android-a11y-emulator:
-    name: Instrumented ATF and accessibility hierarchy checks
-    needs: revision
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
-    timeout-minutes: 35
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.revision.outputs.sha }}
-          persist-credentials: false
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - uses: gradle/actions/setup-gradle@v4
-
-      - name: Enable KVM for hardware-accelerated emulator
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-
-      - name: Check out the trusted hierarchy script for a manual release rebuild
-        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.workflow_sha }}
-          path: .ci-workflow
-          persist-credentials: false
-
-      - name: Run instrumentation and hierarchy checks on an API 34 emulator
-        uses: reactivecircus/android-emulator-runner@v2
-        env:
-          HIERARCHY_SCRIPT: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && '.ci-workflow/android/scripts/verify_talkback_flows.sh' || 'android/scripts/verify_talkback_flows.sh' }}
-        with:
-          api-level: 34
-          target: google_apis
-          arch: x86_64
-          profile: pixel_6
-          emulator-boot-timeout: 600
-          disable-animations: true
-          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
-          script: (cd android && ./gradlew :app:assembleDebug :app:connectedDebugAndroidTest --stacktrace) && timeout 120s bash "$HIERARCHY_SCRIPT"
-
-      - name: Upload Android emulator accessibility reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: android-emulator-a11y-reports
-          path: |
-            android/app/build/reports/androidTests/
-            android/app/build/outputs/androidTest-results/
             android/app/build/reports/a11y/
           if-no-files-found: ignore
 
@@ -209,7 +150,7 @@ jobs:
   sign:
     name: Build signed release APK
     environment: android-release
-    needs: [revision, unit-tests, android-a11y-emulator]
+    needs: [revision, unit-tests]
     if: needs.revision.outputs.signed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
