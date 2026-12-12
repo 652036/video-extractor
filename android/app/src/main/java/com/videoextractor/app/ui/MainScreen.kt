@@ -675,12 +675,9 @@ private fun VideoPreviewPlayer(
 
     val player = remember(video) {
         val headers = video.headers.filterKeys { !it.equals("Cookie", ignoreCase = true) }
-        // HLS audio/segment requests can use different paths/hosts without an HTTP redirect.
-        // Re-evaluate CookieManager for every resource, not just the top-level manifest.
+        // Manifest resources can use a different origin without an HTTP redirect.
         val playbackClient = HttpClients.download.newBuilder().addInterceptor { chain ->
-            val request = chain.request().newBuilder().removeHeader("Cookie")
-            HttpClients.webViewCookiesFor(chain.request().url.toString())?.let { request.header("Cookie", it) }
-            chain.proceed(request.build())
+            chain.proceed(HttpClients.scopedPlaybackRequest(chain.request(), video.directUrl))
         }.build()
         val dataSourceFactory = OkHttpDataSource.Factory(playbackClient)
             .setDefaultRequestProperties(headers)
@@ -696,8 +693,8 @@ private fun VideoPreviewPlayer(
                 })
                 val mediaItem = MediaItem.Builder().setUri(video.directUrl).apply {
                     when {
-                        video.isHls -> setMimeType("application/x-mpegURL")
                         video.isDash -> setMimeType("application/dash+xml")
+                        video.isHls -> setMimeType("application/x-mpegURL")
                     }
                 }.build()
                 setMediaItem(mediaItem)

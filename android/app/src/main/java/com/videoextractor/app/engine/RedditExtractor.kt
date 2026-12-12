@@ -60,9 +60,9 @@ object RedditExtractor {
         }
 
         for (redditVideo in redditVideos) {
-            val fallbackMp4 = DouyinExtractor.normalizeUrl(redditVideo.optString("fallback_url"))
-            val hlsUrl = DouyinExtractor.normalizeUrl(redditVideo.optString("hls_url"))
-            val dashUrl = DouyinExtractor.normalizeUrl(redditVideo.optString("dash_url"))
+            val fallbackMp4 = mediaUrl(redditVideo, "fallback_url")
+            val hlsUrl = mediaUrl(redditVideo, "hls_url")
+            val dashUrl = mediaUrl(redditVideo, "dash_url")
             // Reddit's fallback_url is normally a video-only DASH representation.
             // A missing has_audio field does NOT establish that the original was silent.
             val audioFlag = redditVideo.opt("has_audio")
@@ -105,6 +105,10 @@ object RedditExtractor {
         }
         return ExtractResult.NoVideo("该 Reddit 帖子没有包含视频")
     }
+
+    private fun mediaUrl(video: JSONObject, key: String): String? =
+        DouyinExtractor.normalizeUrl(video.optString(key))
+            ?.takeIf { UrlUtils.isHttpsUrl(it) && UrlUtils.checkBlocked(it) == null }
 
     fun extract(url: String, client: OkHttpClient = HttpClients.default): ExtractResult? {
         if (!UrlUtils.isReddit(url)) return null

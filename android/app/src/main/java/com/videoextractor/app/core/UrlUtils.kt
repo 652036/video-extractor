@@ -3,6 +3,7 @@ package com.videoextractor.app.core
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.InetAddress
 import java.net.URI
 
 /**
@@ -206,26 +207,269 @@ object UrlUtils {
         return if (known) "https://" + url.substring(7) else url
     }
 
+    const val NON_PUBLIC_HOST_ERROR = "不支持访问本地或内网地址"
+
     fun isHttpsUrl(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
-        return url.toHttpUrlOrNull()?.isHttps == true
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        return parsed.isHttps && parsed.encodedUsername.isEmpty() && parsed.encodedPassword.isEmpty()
     }
 
     fun hostnameOf(url: String?): String {
         if (url.isNullOrBlank()) return ""
-        url.toHttpUrlOrNull()?.host?.let { return it.lowercase().trimEnd('.') }
+        url.toHttpUrlOrNull()?.host?.let { return normalizeHost(it) }
         return try {
-            URI(url).host.orEmpty().lowercase().trimEnd('.')
+            normalizeHost(URI(url).host.orEmpty())
         } catch (_: Exception) {
             ""
         }
     }
 
     fun hostMatches(host: String, domain: String): Boolean {
-        val cleanHost = host.lowercase().trimEnd('.')
-        val cleanDomain = domain.lowercase().trimEnd('.')
+        val cleanHost = normalizeHost(host)
+        val cleanDomain = normalizeHost(domain)
         if (cleanHost.isEmpty() || cleanDomain.isEmpty()) return false
         return cleanHost == cleanDomain || cleanHost.endsWith(".$cleanDomain")
+    }
+
+    fun isNonPublicUrl(url: String?): Boolean {
+        val host = hostnameOf(url)
+        return host.isNotEmpty() && isNonPublicHost(host)
+    }
+
+    fun isNonPublicHost(host: String): Boolean {
+        val clean = normalizeHost(host)
+        if (clean.isEmpty()) return false
+        if (hostMatches(clean, "localhost") ||
+            hostMatches(clean, "local") ||
+            hostMatches(clean, "internal")
+        ) {
+            return true
+        }
+        parseIpLiteralBytes(clean)?.let { return isNonPublicIpBytes(it) }
+        return false
+    }
+
+    fun isNonPublicAddress(address: InetAddress): Boolean {
+        if (address.isAnyLocalAddress ||
+            address.isLoopbackAddress ||
+            address.isLinkLocalAddress ||
+            address.isSiteLocalAddress ||
+            address.isMulticastAddress
+        ) {
+            return true
+        }
+        return isNonPublicIpBytes(address.address)
+    }
+
+    internal fun isNonPublicIpBytes(bytes: ByteArray): Boolean {
+        return when (bytes.size) {
+            4 -> isNonPublicIpv4Bytes(bytes, 0)
+            16 -> isNonPublicIpv6Bytes(bytes)
+            else -> true
+        }
+    }
+
+    private fun isNonPublicIpv4Bytes(bytes: ByteArray, offset: Int): Boolean {
+        val b0 = bytes[offset].toInt() and 0xFF
+        val b1 = bytes[offset + 1].toInt() and 0xFF
+        val b2 = bytes[offset + 2].toInt() and 0xFF
+        return when {
+            b0 == 0 -> true // 0.0.0.0/8 unspecified
+            b0 == 10 -> true // 10.0.0.0/8 RFC1918
+            b0 == 100 && (b1 and 0xC0) == 64 -> true // 100.64.0.0/10 CGNAT
+            b0 == 127 -> true // 127.0.0.0/8 loopback
+            b0 == 169 && b1 == 254 -> true // 169.254.0.0/16 link-local
+            b0 == 172 && (b1 and 0xF0) == 16 -> true // 172.16.0.0/12 RFC1918
+            b0 == 192 && b1 == 168 -> true // 192.168.0.0/16 RFC1918
+            b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2) -> true // Special use and documentation
+            b0 == 192 && b1 == 88 && b2 == 99 -> true // Deprecated transition relay
+            b0 == 198 && (b1 == 18 || b1 == 19 || (b1 == 51 && b2 == 100)) -> true
+            b0 == 203 && b1 == 0 && b2 == 113 -> true // TEST-NET-3
+            b0 >= 224 -> true // 224.0.0.0/4 multicast and 240.0.0.0/4 reserved/broadcast
+            else -> false
+        }
+    }
+
+    private fun isNonPublicIpv6Bytes(bytes: ByteArray): Boolean {
+        var allZero = true
+        for (i in 0 until 16) {
+            if (bytes[i].toInt() != 0) {
+                allZero = false
+                break
+            }
+        }
+        if (allZero) return true // :: unspecified
+
+        var first15Zero = true
+        for (i in 0 until 15) {
+            if (bytes[i].toInt() != 0) {
+                first15Zero = false
+                break
+            }
+        }
+        if (first15Zero && (bytes[15].toInt() and 0xFF) == 1) return true // ::1 loopback
+
+        var first10Zero = true
+        for (i in 0 until 10) {
+            if (bytes[i].toInt() != 0) {
+                first10Zero = false
+                break
+            }
+        }
+        // ::ffff:0:0/96 IPv4-mapped IPv6
+        if (first10Zero && (bytes[10].toInt() and 0xFF) == 0xFF && (bytes[11].toInt() and 0xFF) == 0xFF) {
+            return isNonPublicIpv4Bytes(bytes, 12)
+        }
+        // ::/96 IPv4-compatible IPv6
+        if (first10Zero && bytes[10].toInt() == 0 && bytes[11].toInt() == 0) {
+            return isNonPublicIpv4Bytes(bytes, 12)
+        }
+        // 64:ff9b::/96 NAT64 well-known prefix
+        if ((bytes[0].toInt() and 0xFF) == 0x00 &&
+            (bytes[1].toInt() and 0xFF) == 0x64 &&
+            (bytes[2].toInt() and 0xFF) == 0xFF &&
+            (bytes[3].toInt() and 0xFF) == 0x9B &&
+            (4 until 12).all { bytes[it].toInt() == 0 }
+        ) {
+            return isNonPublicIpv4Bytes(bytes, 12)
+        }
+
+        val b0 = bytes[0].toInt() and 0xFF
+        val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        val b3 = bytes[3].toInt() and 0xFF
+        return when {
+            (b0 and 0xE0) != 0x20 -> true // Outside global unicast
+            b0 == 0x20 && b1 == 0x02 -> true // Deprecated 6to4
+            b0 == 0x20 && b1 == 0x01 && (b2 < 2 || (b2 == 0x0D && b3 == 0xB8)) -> true
+            b0 == 0x3F && b1 == 0xFF && (b2 and 0xF0) == 0 -> true // Documentation
+            else -> false
+        }
+    }
+
+    private fun normalizeHost(host: String): String {
+        var clean = host.trim().lowercase()
+        if (clean.startsWith("[") && clean.endsWith("]") && clean.length >= 2) {
+            clean = clean.substring(1, clean.length - 1)
+        }
+        clean = clean.substringBefore('%')
+        return clean.trimEnd('.')
+    }
+
+    private fun parseIpLiteralBytes(host: String): ByteArray? {
+        if (host.contains(':')) return parseIpv6Bytes(host)
+        return parseIpv4Bytes(host)
+    }
+
+    private fun parseIpv4Bytes(host: String): ByteArray? {
+        if (host.isEmpty()) return null
+        val parts = host.split('.')
+        if (parts.size !in 1..4) return null
+        val values = LongArray(parts.size)
+        for (i in parts.indices) {
+            val part = parts[i]
+            if (part.isEmpty()) return null
+            val parsed = parseIpv4Part(part) ?: return null
+            values[i] = parsed
+        }
+        val ipLong = when (parts.size) {
+            1 -> {
+                if (values[0] > 0xFFFFFFFFL) return null
+                values[0]
+            }
+            2 -> {
+                if (values[0] > 0xFFL || values[1] > 0xFFFFFFL) return null
+                (values[0] shl 24) or values[1]
+            }
+            3 -> {
+                if (values[0] > 0xFFL || values[1] > 0xFFL || values[2] > 0xFFFFL) return null
+                (values[0] shl 24) or (values[1] shl 16) or values[2]
+            }
+            4 -> {
+                if (values.any { it > 0xFFL }) return null
+                (values[0] shl 24) or (values[1] shl 16) or (values[2] shl 8) or values[3]
+            }
+            else -> return null
+        }
+        return byteArrayOf(
+            ((ipLong ushr 24) and 0xFFL).toByte(),
+            ((ipLong ushr 16) and 0xFFL).toByte(),
+            ((ipLong ushr 8) and 0xFFL).toByte(),
+            (ipLong and 0xFFL).toByte(),
+        )
+    }
+
+    private fun parseIpv4Part(part: String): Long? {
+        return when {
+            part.startsWith("0x") || part.startsWith("0X") -> {
+                val hex = part.substring(2)
+                if (hex.isEmpty() || hex.any { !it.isDigit() && it !in 'a'..'f' && it !in 'A'..'F' }) return null
+                hex.toLongOrNull(16)
+            }
+            part.length > 1 && part.startsWith("0") -> {
+                if (part.any { it !in '0'..'7' }) return null
+                part.toLongOrNull(8)
+            }
+            else -> {
+                if (part.any { !it.isDigit() }) return null
+                part.toLongOrNull(10)
+            }
+        }
+    }
+
+    private fun parseIpv6Bytes(host: String): ByteArray? {
+        if (host.isEmpty()) return null
+        val doubleColonIdx = host.indexOf("::")
+        if (doubleColonIdx != -1 && host.indexOf("::", doubleColonIdx + 2) != -1) return null
+
+        val headGroups = mutableListOf<Int>()
+        val tailGroups = mutableListOf<Int>()
+
+        fun parseSide(side: String, target: MutableList<Int>): Boolean {
+            if (side.isEmpty()) return true
+            val parts = side.split(':')
+            for (i in parts.indices) {
+                val part = parts[i]
+                if (part.isEmpty()) return false
+                if (part.contains('.')) {
+                    if (i != parts.lastIndex) return false
+                    val ipv4 = parseIpv4Bytes(part) ?: return false
+                    target.add(((ipv4[0].toInt() and 0xFF) shl 8) or (ipv4[1].toInt() and 0xFF))
+                    target.add(((ipv4[2].toInt() and 0xFF) shl 8) or (ipv4[3].toInt() and 0xFF))
+                } else {
+                    if (part.length > 4 || part.any { !it.isDigit() && it !in 'a'..'f' && it !in 'A'..'F' }) return false
+                    val value = part.toIntOrNull(16) ?: return false
+                    target.add(value)
+                }
+            }
+            return true
+        }
+
+        if (doubleColonIdx == -1) {
+            if (!parseSide(host, headGroups)) return null
+            if (headGroups.size != 8) return null
+        } else {
+            val headStr = host.substring(0, doubleColonIdx)
+            val tailStr = host.substring(doubleColonIdx + 2)
+            if (!parseSide(headStr, headGroups) || !parseSide(tailStr, tailGroups)) return null
+            if (headGroups.size + tailGroups.size > 7) return null
+        }
+
+        val fullGroups = IntArray(8)
+        for (i in headGroups.indices) {
+            fullGroups[i] = headGroups[i]
+        }
+        val tailStart = 8 - tailGroups.size
+        for (i in tailGroups.indices) {
+            fullGroups[tailStart + i] = tailGroups[i]
+        }
+        val out = ByteArray(16)
+        for (i in 0 until 8) {
+            out[i * 2] = ((fullGroups[i] ushr 8) and 0xFF).toByte()
+            out[i * 2 + 1] = (fullGroups[i] and 0xFF).toByte()
+        }
+        return out
     }
 
     fun sameSite(urlA: String, urlB: String): Boolean {
@@ -242,6 +486,9 @@ object UrlUtils {
     fun checkBlocked(url: String): String? {
         val host = hostnameOf(url)
         if (host.isEmpty()) return null
+        if (isNonPublicHost(host)) {
+            return NON_PUBLIC_HOST_ERROR
+        }
         val lowered = url.lowercase()
         if (hostMatches(host, "weixin.qq.com") && ("/sph" in lowered || "/tv" in lowered)) {
             return "不支持微信视频号（需要登录态/抓包，本项目仅支持公开 UGC 视频）"
