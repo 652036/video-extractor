@@ -117,7 +117,11 @@ def _process_entry(send, fn, args: tuple, kwargs: dict, cookie_opts) -> None:
         send.send(("result", result))
     except BaseException as exc:
         try:
-            send.send(("error", f"{type(exc).__name__}: {exc}"))
+            from .redaction import redact_text
+
+            safe_msg = redact_text(str(exc), max_len=240)
+            payload = f"{type(exc).__name__}: {safe_msg}" if safe_msg else type(exc).__name__
+            send.send(("error", payload))
         except BaseException:
             pass
     finally:
