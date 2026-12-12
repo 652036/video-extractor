@@ -18,6 +18,7 @@ internal object ExtractionUrlPolicy {
         }
         for (url in urls) {
             if (url.isNullOrBlank()) continue
+            if (UrlUtils.isNonPublicUrl(url)) return ExtractResult.Blocked(UrlUtils.NON_PUBLIC_HOST_ERROR)
             UrlUtils.checkBlocked(url)?.let { return ExtractResult.Blocked(it) }
         }
         return result

@@ -215,7 +215,7 @@ fun InteractiveWebViewDialog(
                                     refererOverride: String? = null,
                                 ) {
                                     val clean = if (UrlUtils.isDouyin(initialUrl)) DouyinExtractor.dewatermark(rawUrl) else rawUrl
-                                    if (!UrlUtils.isHttpsUrl(clean)) return
+                                    if (!UrlUtils.isHttpsUrl(clean) || SniffHelper.checkWebViewUrlBlocked(clean) != null) return
                                     val headers = linkedMapOf("User-Agent" to uaString)
                                     if (!UrlUtils.isDouyin(initialUrl)) {
                                         headers["Referer"] = refererOverride?.takeIf { it.isNotBlank() }
@@ -291,7 +291,7 @@ fun InteractiveWebViewDialog(
                                     ): Boolean {
                                         val scheme = request?.url?.scheme?.lowercase().orEmpty()
                                         val nextUrl = request?.url?.toString().orEmpty()
-                                        if (UrlUtils.checkBlocked(nextUrl) != null) {
+                                        if (SniffHelper.checkWebViewUrlBlocked(nextUrl) != null) {
                                             view?.stopLoading()
                                             return true
                                         }
@@ -300,7 +300,7 @@ fun InteractiveWebViewDialog(
 
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                         super.onPageStarted(view, url, favicon)
-                                        if (!UrlUtils.isHttpsUrl(url) || UrlUtils.checkBlocked(url.orEmpty()) != null) {
+                                        if (!UrlUtils.isHttpsUrl(url) || SniffHelper.checkWebViewUrlBlocked(url) != null) {
                                             view?.stopLoading()
                                             return
                                         }
@@ -309,7 +309,7 @@ fun InteractiveWebViewDialog(
 
                                     override fun onPageFinished(view: WebView?, url: String?) {
                                         super.onPageFinished(view, url)
-                                        if (!UrlUtils.isHttpsUrl(url)) return
+                                        if (!UrlUtils.isHttpsUrl(url) || SniffHelper.checkWebViewUrlBlocked(url) != null) return
                                         runCatching { CookieManager.getInstance().flush() }
                                         view?.evaluateJavascript(SniffHelper.HOOK_JS, null)
                                         if (UrlUtils.isDouyin(initialUrl)) {
@@ -342,8 +342,12 @@ fun InteractiveWebViewDialog(
                                         request: WebResourceRequest?,
                                     ): WebResourceResponse? {
                                         val reqUrl = request?.url?.toString()
-                                        if (!reqUrl.isNullOrBlank() && UrlUtils.checkBlocked(reqUrl) != null) {
+                                        val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                                        if (!reqUrl.isNullOrBlank() && SniffHelper.checkWebViewUrlBlocked(reqUrl) != null) {
                                             view?.let { blockedView -> blockedView.post { blockedView.stopLoading() } }
+                                            return SniffHelper.blockedWebResponse()
+                                        }
+                                        if (scheme == "http") {
                                             return SniffHelper.blockedWebResponse()
                                         }
                                         if (SniffHelper.looksLikeMediaUrl(reqUrl)) {
@@ -355,7 +359,7 @@ fun InteractiveWebViewDialog(
                                 }
 
                                 webViewRef = this
-                                if (UrlUtils.isHttpsUrl(initialUrl) && UrlUtils.checkBlocked(initialUrl) == null) {
+                                if (UrlUtils.isHttpsUrl(initialUrl) && SniffHelper.checkWebViewUrlBlocked(initialUrl) == null) {
                                     loadUrl(initialUrl)
                                 }
                             }
