@@ -17,7 +17,8 @@ from .config import DOWNLOAD_TIMEOUT, MAX_PREVIEW_BYTES, PREVIEW_TIMEOUT
 from .cookies import CookieOpts, httpx_cookie_jar
 from .download import _dl_headers
 from .jobs import STORE
-from .network import ensure_allowed_url, policy_async_client
+from .media_content import media_kind
+from .network import BlockedUrlError, ensure_allowed_url, policy_async_client
 from .resources import PREVIEW_ADMISSION, PREVIEW_RATE
 from .util import is_hls
 
@@ -81,9 +82,65 @@ class _PreviewTransfer:
             _ACTIVE_PREVIEWS.discard(self)
 
 
+_PREVIEW_MEDIA_KINDS = {"mp4", "webm", "flv", "ogg"}
+_PREVIEW_SNIFF_BYTES = 4096
+
+
+def _is_rejected_content_type(content_type: str | None) -> bool:
+    mime = (content_type or "").split(";", 1)[0].strip().lower()
+    return "html" in mime or "json" in mime or mime.startswith(("text/", "audio/"))
+
+
+def _is_valid_preview_prefix(prefix: bytes, content_type: str, *, starts_at_zero: bool) -> bool:
+    if not prefix or _is_rejected_content_type(content_type):
+        return False
+    if starts_at_zero:
+        return media_kind(prefix, content_type) in _PREVIEW_MEDIA_KINDS
+    text = prefix.decode("utf-8", errors="replace").lstrip("\ufeff \t\r\n")
+    return not text.startswith(("<", "{", "["))
+
+
 class _PreviewStreamingResponse(StreamingResponse):
+    def __init__(self, *args, validate_prefix: tuple[str, bool] | None = None, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._validate_prefix = validate_prefix
+
     async def __call__(self, scope, receive, send) -> None:
         try:
+            if self._validate_prefix is not None:
+                upstream_ct, starts_at_zero = self._validate_prefix
+                self._validate_prefix = None
+                orig_iter = self.body_iterator
+                prefix = bytearray()
+                valid = False
+                try:
+                    async for chunk in orig_iter:
+                        if not chunk:
+                            continue
+                        prefix.extend(chunk)
+                        if _is_valid_preview_prefix(bytes(prefix), upstream_ct, starts_at_zero=starts_at_zero):
+                            valid = True
+                            break
+                        if len(prefix) >= _PREVIEW_SNIFF_BYTES:
+                            break
+                except HTTPException as exc:
+                    error_resp = JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+                    await error_resp(scope, receive, send)
+                    return
+
+                if not valid:
+                    error_resp = JSONResponse({"detail": "预览失败：上游未返回有效的视频内容"}, status_code=502)
+                    await error_resp(scope, receive, send)
+                    return
+
+                buffered = bytes(prefix)
+
+                async def replay():
+                    yield buffered
+                    async for rest in orig_iter:
+                        yield rest
+
+                self.body_iterator = replay()
             await super().__call__(scope, receive, send)
         finally:
             # Background tasks alone are skipped if sending response headers fails
@@ -170,6 +227,8 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
             transfer.client = _new_client(opts)
             req = transfer.client.build_request("GET", target_url, headers=headers)
             transfer.response = await asyncio.wait_for(transfer.client.send(req, stream=True), timeout=PREVIEW_TIMEOUT)
+        except BlockedUrlError as exc:
+            raise HTTPException(403, str(exc)) from exc
         except Exception as exc:
             log.warning("preview upstream open failed job=%s error_type=%s", job, type(exc).__name__)
             raise HTTPException(502, "预览失败") from exc
@@ -178,6 +237,11 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
         if resp.status_code >= 400:
             log.warning("preview upstream status=%s job=%s", resp.status_code, job)
             raise HTTPException(502, "预览失败")
+
+        upstream_ct = resp.headers.get("content-type") or ""
+        if _is_rejected_content_type(upstream_ct):
+            log.warning("preview upstream non-media content-type=%s job=%s", upstream_ct[:48], job)
+            raise HTTPException(502, "预览失败：上游未返回有效的视频内容")
 
         declared = resp.headers.get("content-length")
         if declared and declared.isdigit() and int(declared) > MAX_PREVIEW_BYTES:
@@ -205,8 +269,17 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
                 status = 200
             return Response(status_code=status, media_type=media, headers=out)
 
+        starts_at_zero = (
+            status == 200
+            or not rng
+            or headers["Range"].startswith("bytes=0-")
+            or (resp.headers.get("content-range") or "").startswith("bytes 0-")
+        )
+
         async def body():
             sent = 0
+            checked = False
+            prefix = bytearray()
             try:
                 async for chunk in resp.aiter_bytes(64 * 1024):
                     if time.monotonic() - started >= PREVIEW_TIMEOUT:
@@ -215,11 +288,27 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
                     if remaining <= 0:
                         break
                     data = chunk[:remaining]
+                    if not data:
+                        continue
+                    if not checked:
+                        prefix.extend(data)
+                        if _is_valid_preview_prefix(bytes(prefix), upstream_ct, starts_at_zero=starts_at_zero):
+                            checked = True
+                            out_chunk = bytes(prefix)
+                            prefix.clear()
+                            sent += len(out_chunk)
+                            yield out_chunk
+                        elif len(prefix) >= _PREVIEW_SNIFF_BYTES:
+                            raise HTTPException(502, "预览失败：上游未返回有效的视频内容")
+                        if len(data) != len(chunk):
+                            break
+                        continue
                     sent += len(data)
-                    if data:
-                        yield data
+                    yield data
                     if len(data) != len(chunk):
                         break
+                if not checked:
+                    raise HTTPException(502, "预览失败：上游未返回有效的视频内容")
             finally:
                 await transfer.close()
 
@@ -229,6 +318,7 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
             media_type=media,
             headers=out,
             background=BackgroundTask(transfer.close),
+            validate_prefix=(upstream_ct, starts_at_zero),
         )
         handed_off = True
         return response

@@ -20,10 +20,10 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from ..config import MOBILE_UA, ROOT, UA
-from ..network import enforce_playwright_route, policy_client
+from ..network import BlockedUrlError, enforce_playwright_route, ensure_allowed_url, policy_client
 from ..media_content import media_kind
 from ..urls import aweme_id_of, is_douyin
 from ..util import platform_of
@@ -152,8 +152,12 @@ def _browser_installed() -> bool:
     return any(path.is_file() for root in roots for pattern in patterns for path in root.glob(pattern))
 
 
+_MAX_VERIFY_REDIRECTS = 5
+
+
 def _verify_httpx(url: str) -> bool:
     try:
+        ensure_allowed_url(url)
         with policy_client(follow_redirects=True, timeout=8.0, headers=RANGE_HEADERS) as client:
             with client.stream("GET", url) as resp:
                 buf = bytearray()
@@ -172,39 +176,63 @@ def _verify_httpx(url: str) -> bool:
             ok,
         )
         return ok
+    except BlockedUrlError:
+        raise
     except Exception as exc:
         log.info("douyin-browser range fail host=%s err=%s", urlparse(url).hostname, str(exc)[:80])
         return False
 
 
 def _verify_page(page, url: str) -> bool:
+    current_url = url
     try:
-        resp = page.request.get(
-            url,
-            headers={
-                "User-Agent": MOBILE_UA,
-                "Referer": "https://www.douyin.com/",
-                "Range": "bytes=0-2047",
-                "Accept": "*/*",
-            },
-            timeout=8000,
-        )
-        body = b""
-        try:
-            body = resp.body() or b""
-        except Exception:
+        for _ in range(_MAX_VERIFY_REDIRECTS + 1):
+            ensure_allowed_url(current_url)
+            resp = page.request.get(
+                current_url,
+                headers={
+                    "User-Agent": MOBILE_UA,
+                    "Referer": "https://www.douyin.com/",
+                    "Range": "bytes=0-2047",
+                    "Accept": "*/*",
+                },
+                timeout=8000,
+                max_redirects=0,
+            )
+            headers = resp.headers or {}
+            if resp.status in {301, 302, 303, 307, 308}:
+                location = headers.get("location") or headers.get("Location")
+                if not location:
+                    return False
+                next_url = urljoin(getattr(resp, "url", None) or current_url, location)
+                ensure_allowed_url(next_url)
+                current_url = next_url
+                continue
             body = b""
-        ok = _is_mp4(resp.status, resp.headers.get("content-type") or "", body)
-        log.info("douyin-browser page-range status=%s host=%s ok=%s", resp.status, urlparse(url).hostname, ok)
-        return ok
+            try:
+                body = resp.body() or b""
+            except Exception:
+                body = b""
+            ct = headers.get("content-type") or headers.get("Content-Type") or ""
+            ok = _is_mp4(resp.status, ct, body)
+            log.info("douyin-browser page-range status=%s host=%s ok=%s", resp.status, urlparse(current_url).hostname, ok)
+            return ok
+        return False
+    except BlockedUrlError as exc:
+        log.info("douyin-browser page-range blocked host=%s err=%s", urlparse(current_url).hostname, str(exc)[:80])
+        return False
     except Exception as exc:
-        log.info("douyin-browser page-range fail host=%s err=%s", urlparse(url).hostname, str(exc)[:80])
+        log.info("douyin-browser page-range fail host=%s err=%s", urlparse(current_url).hostname, str(exc)[:80])
         return False
 
 
 def _verify(url: str, page=None) -> bool:
-    if _verify_httpx(url):
-        return True
+    try:
+        ensure_allowed_url(url)
+        if _verify_httpx(url):
+            return True
+    except BlockedUrlError:
+        return False
     if page is not None:
         return _verify_page(page, url)
     return False
@@ -354,6 +382,10 @@ def _extract_locked(url: str) -> dict:
             return
         if not _looks_video(u, content_type):
             return
+        try:
+            ensure_allowed_url(u)
+        except BlockedUrlError:
+            return
         seen.add(u)
         candidates.append(u)
         log.info("douyin-browser candidate host=%s", urlparse(u).hostname)
@@ -399,6 +431,11 @@ def _extract_locked(url: str) -> dict:
         if html_thumb:
             thumb = html_thumb
         for extra in extras:
+            try:
+                ensure_allowed_url(extra)
+            except BlockedUrlError:
+                failed_verify.add(extra)
+                continue
             add(extra)
             if extra not in failed_verify and _verify(extra, page):
                 log.info("douyin-browser html-play ok host=%s", urlparse(extra).hostname)

@@ -14,8 +14,9 @@ import httpx
 
 from ..config import MOBILE_UA, SHARE_TIMEOUT, UA
 from ..cookies import current, httpx_cookie_jar
-from ..network import ensure_allowed_url, policy_client
+from ..network import BlockedUrlError, ensure_allowed_url, policy_client, validate_and_resolve_url
 from ..urls import aweme_id_of, expand_share_url, is_douyin, is_kuaishou, photo_id_of
+from ..util import hostname_of
 
 ROUTER_RE = re.compile(r"window\._ROUTER_DATA\s*=\s*(.*?)</script>", re.S | re.I)
 RENDER_RE = re.compile(
@@ -272,19 +273,32 @@ def _fetch(url: str, headers: dict, timeout: float = 8.0, client: httpx.Client |
 
         current_url = url
         for _ in range(5):
-            ensure_allowed_url(current_url)
+            resolved_ips = validate_and_resolve_url(current_url)
             cookie_request = httpx.Request("GET", current_url)
             cookies.set_cookie_header(cookie_request)
             request_headers = dict(merged)
             if cookie_header := cookie_request.headers.get("Cookie"):
                 request_headers["Cookie"] = cookie_header
-            r = cf.get(
-                current_url,
-                impersonate="chrome131",
-                timeout=timeout,
-                allow_redirects=False,
-                headers=request_headers,
-            )
+            cf_kwargs: dict[str, Any] = {
+                "impersonate": "chrome131",
+                "timeout": timeout,
+                "allow_redirects": False,
+                "headers": request_headers,
+            }
+            if resolved_ips:
+                parsed = urlsplit(current_url)
+                host = (parsed.hostname or "").lower().rstrip(".")
+                port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+                pinned_ip = resolved_ips[0]
+                if ":" in pinned_ip and not pinned_ip.startswith("["):
+                    pinned_ip = f"[{pinned_ip}]"
+                try:
+                    from curl_cffi.const import CurlOpt
+
+                    cf_kwargs["curl_options"] = {CurlOpt.RESOLVE: [f"{host}:{port}:{pinned_ip}"]}
+                except Exception:
+                    pass
+            r = cf.get(current_url, **cf_kwargs)
             if r.status_code in {301, 302, 303, 307, 308}:
                 location = r.headers.get("location")
                 if not location:
@@ -297,6 +311,8 @@ def _fetch(url: str, headers: dict, timeout: float = 8.0, client: httpx.Client |
                 raise RuntimeError(f"HTTP {r.status_code}")
             return _Resp(str(r.url), r.text or "", r.status_code)
         raise RuntimeError("too many redirects")
+    except BlockedUrlError:
+        raise
     except Exception as exc:
         raise last_err or exc
 
@@ -437,7 +453,8 @@ def _extract_douyin(url: str) -> dict:
                 remain = deadline - time.monotonic()
                 if remain <= 0.5:
                     break
-                if not is_douyin(page) and "iesdouyin.com" not in page:
+                host = hostname_of(page)
+                if not is_douyin(page) and not (host == "iesdouyin.com" or host.endswith(".iesdouyin.com")):
                     continue
                 had_ttwid = _has_ttwid_for(client.cookies, page)
                 try:
