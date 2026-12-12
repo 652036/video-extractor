@@ -26,6 +26,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+case "$SERVICE_BIND_ADDRESS" in
+  0.0.0.0|::|"[::]"|"*")
+    unset VIDEO_EXTRACTOR_HOST
+    ;;
+  *)
+    export VIDEO_EXTRACTOR_HOST="$SERVICE_BIND_ADDRESS"
+    ;;
+esac
+
 if [[ ! -d .venv ]]; then
   python3 -m venv .venv
 fi

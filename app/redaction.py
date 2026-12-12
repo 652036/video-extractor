@@ -9,7 +9,7 @@ from urllib.parse import urlsplit, urlunsplit
 REDACTED = "[REDACTED]"
 REDACTED_PATH = "[REDACTED_PATH]"
 
-_URL_RE = re.compile(r"(?i)\b(?:https?|wss?|ftp)://[^\s\"'<>\]\)\}]+")
+_URL_RE = re.compile(r"(?i)\b(?:https?|wss?|ftp)://[^\s\"'<>\)\}]+")
 _TRAILING_PUNCT_RE = re.compile(r"[,.;:]+$")
 
 _AUTH_HEADER_RE = re.compile(
@@ -17,7 +17,7 @@ _AUTH_HEADER_RE = re.compile(
     r"(?:(?:bearer|basic|token|digest)\s+)?[^\s,;\"'\}\]]+"
 )
 _SENSITIVE_HEADER_RE = re.compile(
-    r"(?i)\b(cookie|set-cookie|x-api-key|x-auth-token|api-key)\s*([:=])\s*[^\r\n;]+"
+    r"(?i)\b(cookie|set-cookie|x-api-key|x-auth-token|api-key)\s*([:=])\s*[^\r\n]+"
 )
 _SENSITIVE_KV_RE = re.compile(
     r"(?i)\b(access_token|refresh_token|id_token|sessionid|session_id|"
@@ -43,7 +43,7 @@ def redact_url(url: str | None) -> str:
     try:
         parts = urlsplit(raw)
     except ValueError:
-        return raw.split("?", 1)[0].split("#", 1)[0]
+        return REDACTED
     if not parts.scheme or not parts.netloc:
         return raw.split("?", 1)[0].split("#", 1)[0]
 
@@ -84,11 +84,16 @@ def redact_text(text: Any, *, max_len: int | None = None) -> str:
 
     value = _URL_RE.sub(_replace_url, value)
     value = _AUTH_HEADER_RE.sub(rf"\1\2 {REDACTED}", value)
-    value = _SENSITIVE_HEADER_RE.sub(rf"\1\2 {REDACTED}", value)
     value = _SENSITIVE_KV_RE.sub(rf"\1\2{REDACTED}", value)
     value = _WINDOWS_PATH_RE.sub(REDACTED_PATH, value)
     value = _HOME_PATH_RE.sub(REDACTED_PATH, value)
     value = _UNIX_PATH_RE.sub(REDACTED_PATH, value)
+
+    def redact_header(match: re.Match[str]) -> str:
+        marker = f" {REDACTED_PATH}" if REDACTED_PATH in match.group() else ""
+        return f"{match[1]}{match[2]} {REDACTED}{marker}"
+
+    value = _SENSITIVE_HEADER_RE.sub(redact_header, value)
 
     if max_len is not None and max_len >= 0:
         return value[:max_len]

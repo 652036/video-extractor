@@ -319,3 +319,9 @@ def test_douyin_browser_logs_redacted_url_and_exception_type(monkeypatch, caplog
     assert "user:pass" not in caplog.text
     assert CANARY_COOKIE_PATH not in caplog.text
     assert "douyin-browser mobile goto fail https://v.douyin.com/demo123: RuntimeError" in caplog.text
+
+
+def test_redact_all_cookie_pairs_and_ipv6_query():
+    assert CANARY_TOKEN not in redact_text(f"Cookie: a=b; extra={CANARY_TOKEN}")
+    assert CANARY_TOKEN not in redact_text(f"https://[::1]/watch?sig={CANARY_TOKEN}")
+    assert CANARY_TOKEN not in redact_url(f"https://user:{CANARY_TOKEN}@[invalid/path")

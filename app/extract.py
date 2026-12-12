@@ -66,6 +66,14 @@ def _stage_of(engine) -> int:
     return int(getattr(engine, "stage", CORE_STAGE))
 
 
+def _is_available(engine) -> bool:
+    try:
+        return bool(engine.available())
+    except Exception as exc:
+        log.warning("engine %s availability check failed: %s", getattr(engine, "name", "unknown"), redact_exception(exc))
+        return False
+
+
 def _matches(engine, url: str) -> bool:
     fn = getattr(engine, "matches", None)
     if fn is None:
@@ -154,6 +162,12 @@ async def _race(
                 except Exception as exc:
                     errors.append(f"{name}: {redact_exception(exc)}")
                     continue
+                if not isinstance(result, dict):
+                    if result is None:
+                        errors.append(f"{name}: 失败")
+                    else:
+                        errors.append(f"{name}: 返回格式异常 ({type(result).__name__})")
+                    continue
                 if result and result.get("blocked"):
                     winner = result
                     for p in pending:
@@ -214,7 +228,7 @@ def _usable_resolution(original: str, resolved: str, candidate: str) -> bool:
 
 
 async def extract_media(url: str) -> dict:
-    engines = [e for e in get_engines() if e.available()]
+    engines = [e for e in get_engines() if _is_available(e)]
     if not engines:
         return {"ok": False, "error": "没有可用的解析引擎"}
 
@@ -257,9 +271,17 @@ async def extract_media(url: str) -> dict:
     named_browser = {"douyin-browser", "xianyu"}
     def classify_engines() -> tuple[list, list, list, list]:
         share = [e for e in engines if (e.name in named_share or _stage_of(e) <= SHARE_STAGE) and matches_any(e)]
-        browser = [e for e in engines if (e.name in named_browser or _stage_of(e) == BROWSER_STAGE) and matches_any(e)]
-        fallback = [e for e in engines if e.name in named_fallback and matches_any(e)]
-        assigned = set(share) | set(browser) | set(fallback)
+        share_set = set(share)
+        browser = [
+            e for e in engines
+            if e not in share_set and (e.name in named_browser or _stage_of(e) == BROWSER_STAGE) and matches_any(e)
+        ]
+        early_assigned = share_set | set(browser)
+        fallback = [
+            e for e in engines
+            if e not in early_assigned and (e.name in named_fallback or _stage_of(e) >= FALLBACK_STAGE) and matches_any(e)
+        ]
+        assigned = early_assigned | set(fallback)
         core = [e for e in engines if e not in assigned and matches_any(e)]
         return share, browser, fallback, core
 
@@ -280,11 +302,14 @@ async def extract_media(url: str) -> dict:
         if cn:
             first.extend(e for e in fallback if e not in first)
             first = [e for e in browser if e not in first] + first
-        first_budget = max(SHARE_TIMEOUT, WEBPARSER_MIN_S + 1.0)
-        if _has_engine(first, "douyin-browser"):
+        first_remaining = [e for e in first if e.name not in attempted]
+        first_budget = SHARE_TIMEOUT
+        if _has_engine(first_remaining, "webparser"):
+            first_budget = max(first_budget, WEBPARSER_MIN_S + 1.0)
+        if _has_engine(first_remaining, "douyin-browser"):
             first_budget = max(first_budget, BROWSER_MIN_S)
-        if first:
-            add(first, resolved, first_budget, "first")
+        if first_remaining:
+            add(first_remaining, resolved, first_budget, "first")
         if browser and not (cn and _has_engine(first, "douyin-browser")):
             add(browser, resolved, BROWSER_MIN_S, "browser")
         xianyu_only = (is_xianyu(url) or is_xianyu(resolved)) and _has_engine(browser, "xianyu")
