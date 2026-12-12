@@ -61,4 +61,5 @@ sealed interface DownloadState {
     ) : DownloadState
     data class Saved(val displayName: String, val uriString: String) : DownloadState
     data class Failed(val error: String) : DownloadState
+    data class Cancelled(val message: String = "已取消下载并清理临时文件") : DownloadState
 }

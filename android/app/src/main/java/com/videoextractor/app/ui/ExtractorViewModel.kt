@@ -88,11 +88,18 @@ class ExtractorViewModel internal constructor(
         _state.update { it.copy(previewEnabled = true) }
     }
 
+    fun disablePreview() {
+        _state.update { it.copy(previewEnabled = false) }
+    }
+
     fun clearInput() {
         parseJob?.cancel()
         val wasDownloading = _state.value.downloadState is DownloadState.Downloading
         if (wasDownloading) {
-            DownloadService.cancel(getApplication<Application>().applicationContext)
+            DownloadService.cancel(
+                getApplication<Application>().applicationContext,
+                emitCancelledState = false,
+            )
         } else {
             DownloadBus.resetIfNotDownloading()
             MediaDownloader.cleanupStaleTempFiles(getApplication<Application>().applicationContext)
@@ -192,7 +199,7 @@ class ExtractorViewModel internal constructor(
         DownloadService.cancel(getApplication<Application>().applicationContext)
         _state.update {
             it.copy(
-                downloadState = DownloadState.Idle,
+                downloadState = DownloadState.Cancelled(),
                 snackbarMessage = "已取消下载并清理临时文件",
             )
         }

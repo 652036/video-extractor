@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.view.accessibility.AccessibilityManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
@@ -36,18 +37,14 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -66,9 +63,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -158,6 +160,75 @@ fun MainScreen(viewModel: ExtractorViewModel) {
         )
     }
 
+    MainScreenContent(
+        state = state,
+        snackbarHostState = snackbarHostState,
+        onClearLocalCookies = { viewModel.clearLocalCookies() },
+        onInputChanged = viewModel::onInputChanged,
+        onPasteFromClipboard = {
+            val clip = runCatching {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                val primary = cm.primaryClip
+                if (primary != null && primary.itemCount > 0) {
+                    primary.getItemAt(0)?.coerceToText(context)?.toString()
+                } else {
+                    null
+                }
+            }.getOrNull()
+            if (!clip.isNullOrBlank()) {
+                viewModel.onInputChanged(clip)
+            } else {
+                viewModel.showToast("剪贴板为空")
+            }
+        },
+        onClearInput = { viewModel.clearInput() },
+        onStartExtract = { viewModel.startExtract() },
+        onEnablePreview = { viewModel.enablePreview() },
+        onDisablePreview = { viewModel.disablePreview() },
+        onDownload = { requestDownloadWithPermissions() },
+        onCancelDownload = { viewModel.cancelDownload() },
+        onCopyDirect = { directUrl ->
+            copyToClipboard(context, directUrl)
+            viewModel.showToast("已复制视频直链")
+        },
+        onOpenSaved = { uriStr ->
+            val parsed = runCatching { Uri.parse(uriStr) }.getOrNull()
+            if (parsed == null || parsed.scheme.equals("file", ignoreCase = true)) {
+                viewModel.showToast("已保存至相册 Movies/VideoExtractor")
+            } else {
+                runCatching {
+                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(parsed, "video/*")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(intent)
+                }.onFailure {
+                    viewModel.showToast("已保存至相册 Movies/VideoExtractor")
+                }
+            }
+        },
+        onOpenInteractiveBrowser = { target -> viewModel.openInteractiveBrowser(target) },
+    )
+}
+
+@kotlin.OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun MainScreenContent(
+    state: ExtractorUiState,
+    snackbarHostState: SnackbarHostState = remember { SnackbarHostState() },
+    onClearLocalCookies: () -> Unit = {},
+    onInputChanged: (String) -> Unit = {},
+    onPasteFromClipboard: () -> Unit = {},
+    onClearInput: () -> Unit = {},
+    onStartExtract: () -> Unit = {},
+    onEnablePreview: () -> Unit = {},
+    onDisablePreview: () -> Unit = {},
+    onDownload: () -> Unit = {},
+    onCancelDownload: () -> Unit = {},
+    onCopyDirect: (String) -> Unit = {},
+    onOpenSaved: (String) -> Unit = {},
+    onOpenInteractiveBrowser: (String) -> Unit = {},
+) {
     Scaffold(
         containerColor = BgDark,
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -190,13 +261,13 @@ fun MainScreen(viewModel: ExtractorViewModel) {
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                     )
                 }
-                TextButton(onClick = { viewModel.clearLocalCookies() }) {
+                TextButton(onClick = onClearLocalCookies) {
                     Text("清除登录态", color = TextMuted, fontSize = 12.sp)
                 }
             }
 
             Spacer(modifier = Modifier.height(6.dp))
-            Text(
+            SectionHeading(
                 text = "公开视频提取",
                 color = TextPrimary,
                 fontSize = 26.sp,
@@ -242,27 +313,14 @@ fun MainScreen(viewModel: ExtractorViewModel) {
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Column(modifier = Modifier.padding(14.dp)) {
-                    OutlinedTextField(
+                    LabeledOutlinedTextField(
                         value = state.inputText,
-                        onValueChange = viewModel::onInputChanged,
+                        onValueChange = onInputChanged,
+                        label = "视频链接或分享口令",
+                        placeholder = "粘贴分享口令或视频链接…\n支持抖音/快手/闲鱼/小红书/B站/YouTube/TikTok/X/Instagram/Facebook/Reddit/Vimeo",
                         modifier = Modifier.fillMaxWidth(),
                         minLines = 3,
                         maxLines = 5,
-                        placeholder = {
-                            Text(
-                                text = "粘贴分享口令或视频链接…\n支持抖音/快手/闲鱼/小红书/B站/YouTube/TikTok/X/Instagram/Facebook/Reddit/Vimeo",
-                                color = TextMuted.copy(alpha = 0.7f),
-                                fontSize = 13.sp,
-                            )
-                        },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = AccentSky,
-                            unfocusedBorderColor = SurfaceVariantDark,
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary,
-                            cursorColor = AccentSky,
-                        ),
-                        shape = RoundedCornerShape(12.dp),
                     )
 
                     Spacer(modifier = Modifier.height(12.dp))
@@ -272,22 +330,7 @@ fun MainScreen(viewModel: ExtractorViewModel) {
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OutlinedButton(
-                            onClick = {
-                                val clip = runCatching {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    val primary = cm.primaryClip
-                                    if (primary != null && primary.itemCount > 0) {
-                                        primary.getItemAt(0)?.coerceToText(context)?.toString()
-                                    } else {
-                                        null
-                                    }
-                                }.getOrNull()
-                                if (!clip.isNullOrBlank()) {
-                                    viewModel.onInputChanged(clip)
-                                } else {
-                                    viewModel.showToast("剪贴板为空")
-                                }
-                            },
+                            onClick = onPasteFromClipboard,
                             shape = RoundedCornerShape(12.dp),
                         ) {
                             Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -296,7 +339,7 @@ fun MainScreen(viewModel: ExtractorViewModel) {
                         }
 
                         OutlinedButton(
-                            onClick = { viewModel.clearInput() },
+                            onClick = onClearInput,
                             shape = RoundedCornerShape(12.dp),
                         ) {
                             Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -304,23 +347,13 @@ fun MainScreen(viewModel: ExtractorViewModel) {
                             Text("清空")
                         }
 
-                        Button(
-                            onClick = { viewModel.startExtract() },
-                            enabled = !state.isParsing,
+                        LoadingActionButton(
+                            text = "提取视频",
+                            isLoading = state.isParsing,
+                            loadingStateDescription = "正在解析视频链接",
+                            onClick = onStartExtract,
                             modifier = Modifier.weight(1f),
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = AccentSky),
-                        ) {
-                            if (state.isParsing) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(18.dp),
-                                    color = BgDark,
-                                    strokeWidth = 2.dp,
-                                )
-                            } else {
-                                Text("提取视频", color = BgDark, fontWeight = FontWeight.Bold)
-                            }
-                        }
+                        )
                     }
 
                     if (state.isParsing && state.stageMessage.isNotBlank()) {
@@ -333,8 +366,9 @@ fun MainScreen(viewModel: ExtractorViewModel) {
                             trackColor = SurfaceVariantDark,
                         )
                         Spacer(modifier = Modifier.height(6.dp))
-                        Text(
+                        AccessibleStatusText(
                             text = state.stageMessage,
+                            liveRegionMode = LiveRegionMode.Polite,
                             color = AccentSky,
                             fontSize = 12.sp,
                         )
@@ -344,77 +378,66 @@ fun MainScreen(viewModel: ExtractorViewModel) {
 
             Spacer(modifier = Modifier.height(16.dp))
 
-            // Result area
-            when (val res = state.result) {
-                is ExtractResult.Success -> {
-                    ResultSuccessCard(
-                        video = res.video,
-                        elapsedSeconds = state.elapsedSeconds,
-                        previewEnabled = state.previewEnabled,
-                        downloadState = state.downloadState,
-                        onEnablePreview = { viewModel.enablePreview() },
-                        onDownload = { requestDownloadWithPermissions() },
-                        onCancelDownload = { viewModel.cancelDownload() },
-                        onCopyDirect = {
-                            copyToClipboard(context, res.video.directUrl)
-                            viewModel.showToast("已复制视频直链")
-                        },
-                        onOpenSaved = { uriStr ->
-                            val parsed = runCatching { Uri.parse(uriStr) }.getOrNull()
-                            if (parsed == null || parsed.scheme.equals("file", ignoreCase = true)) {
-                                viewModel.showToast("已保存至相册 Movies/VideoExtractor")
-                            } else {
-                                runCatching {
-                                    val intent = Intent(Intent.ACTION_VIEW).apply {
-                                        setDataAndType(parsed, "video/*")
-                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                    }
-                                    context.startActivity(intent)
-                                }.onFailure {
-                                    viewModel.showToast("已保存至相册 Movies/VideoExtractor")
-                                }
-                            }
-                        },
-                    )
-                }
+            // Keep the result container wrapper mounted so TalkBack reliably announces live-region transitions.
+            Box(modifier = Modifier.fillMaxWidth()) {
+                when (val res = state.result) {
+                    is ExtractResult.Success -> {
+                        ResultSuccessCard(
+                            video = res.video,
+                            elapsedSeconds = state.elapsedSeconds,
+                            previewEnabled = state.previewEnabled,
+                            downloadState = state.downloadState,
+                            onEnablePreview = onEnablePreview,
+                            onDisablePreview = onDisablePreview,
+                            onDownload = onDownload,
+                            onCancelDownload = onCancelDownload,
+                            onCopyDirect = { onCopyDirect(res.video.directUrl) },
+                            onOpenSaved = onOpenSaved,
+                        )
+                    }
 
-                is ExtractResult.NeedsAuth -> {
-                    StatusCard(
-                        title = "${res.platform} 需要登录或风控验证",
-                        message = res.message,
-                        accentColor = WarningAmber,
-                        actionLabel = "在内置浏览器打开",
-                        onAction = { viewModel.openInteractiveBrowser(res.pageUrl) },
-                    )
-                }
+                    is ExtractResult.NeedsAuth -> {
+                        StatusCard(
+                            title = "${res.platform} 需要登录或风控验证",
+                            message = res.message,
+                            accentColor = WarningAmber,
+                            liveRegionMode = LiveRegionMode.Polite,
+                            actionLabel = "在内置浏览器打开",
+                            onAction = { onOpenInteractiveBrowser(res.pageUrl) },
+                        )
+                    }
 
-                is ExtractResult.NoVideo -> {
-                    StatusCard(
-                        title = "未发现视频内容",
-                        message = res.message,
-                        accentColor = WarningAmber,
-                    )
-                }
+                    is ExtractResult.NoVideo -> {
+                        StatusCard(
+                            title = "未发现视频内容",
+                            message = res.message,
+                            accentColor = WarningAmber,
+                            liveRegionMode = LiveRegionMode.Polite,
+                        )
+                    }
 
-                is ExtractResult.Blocked -> {
-                    StatusCard(
-                        title = "不支持该平台",
-                        message = res.message,
-                        accentColor = ErrorCoral,
-                    )
-                }
+                    is ExtractResult.Blocked -> {
+                        StatusCard(
+                            title = "不支持该平台",
+                            message = res.message,
+                            accentColor = ErrorCoral,
+                            liveRegionMode = LiveRegionMode.Assertive,
+                        )
+                    }
 
-                is ExtractResult.Failure -> {
-                    StatusCard(
-                        title = "解析未成功",
-                        message = res.message,
-                        accentColor = ErrorCoral,
-                        actionLabel = if (res.allowBrowserFallback && !res.pageUrl.isNullOrBlank()) "在内置浏览器打开嗅探" else null,
-                        onAction = res.pageUrl?.takeIf { res.allowBrowserFallback }?.let { target -> { viewModel.openInteractiveBrowser(target) } },
-                    )
-                }
+                    is ExtractResult.Failure -> {
+                        StatusCard(
+                            title = "解析未成功",
+                            message = res.message,
+                            accentColor = ErrorCoral,
+                            liveRegionMode = LiveRegionMode.Assertive,
+                            actionLabel = if (res.allowBrowserFallback && !res.pageUrl.isNullOrBlank()) "在内置浏览器打开嗅探" else null,
+                            onAction = res.pageUrl?.takeIf { res.allowBrowserFallback }?.let { target -> { onOpenInteractiveBrowser(target) } },
+                        )
+                    }
 
-                null -> Unit
+                    null -> Unit
+                }
             }
 
             Spacer(modifier = Modifier.height(28.dp))
@@ -423,12 +446,13 @@ fun MainScreen(viewModel: ExtractorViewModel) {
 }
 
 @Composable
-private fun ResultSuccessCard(
+internal fun ResultSuccessCard(
     video: ExtractedVideo,
     elapsedSeconds: Double?,
     previewEnabled: Boolean,
     downloadState: DownloadState,
     onEnablePreview: () -> Unit,
+    onDisablePreview: () -> Unit,
     onDownload: () -> Unit,
     onCancelDownload: () -> Unit,
     onCopyDirect: () -> Unit,
@@ -443,64 +467,104 @@ private fun ResultSuccessCard(
     DisposableEffect(imageLoader) {
         onDispose { imageLoader.shutdown() }
     }
+    val openPreviewFocusRequester = remember { FocusRequester() }
+    val closePreviewFocusRequester = remember { FocusRequester() }
+    var hasToggledPreview by remember(video.directUrl) { mutableStateOf(false) }
+
+    LaunchedEffect(previewEnabled) {
+        if (hasToggledPreview) {
+            if (previewEnabled) {
+                runCatching { closePreviewFocusRequester.requestFocus() }
+            } else {
+                runCatching { openPreviewFocusRequester.requestFocus() }
+            }
+        }
+    }
+
     Card(
         colors = CardDefaults.cardColors(containerColor = SurfaceDark),
         shape = RoundedCornerShape(16.dp),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            LiveStatusRegion(
+                liveRegionMode = LiveRegionMode.Polite,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                Surface(shape = RoundedCornerShape(8.dp), color = SurfaceVariantDark) {
-                    Text(
-                        text = video.platform,
-                        color = AccentSky,
-                        fontSize = 11.sp,
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Surface(shape = RoundedCornerShape(8.dp), color = SurfaceVariantDark) {
+                            Text(
+                                text = video.platform,
+                                color = AccentSky,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                        Surface(shape = RoundedCornerShape(8.dp), color = SurfaceVariantDark) {
+                            Text(
+                                text = video.engine,
+                                color = SuccessGreen,
+                                fontSize = 11.sp,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                        if (elapsedSeconds != null) {
+                            Text(
+                                text = "%.1fs".format(elapsedSeconds),
+                                color = TextMuted,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SectionHeading(
+                        text = video.title,
+                        color = TextPrimary,
+                        fontSize = 16.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                }
-                Surface(shape = RoundedCornerShape(8.dp), color = SurfaceVariantDark) {
+
+                    val sizeLabel = video.filesizeBytes?.let { formatBytes(it) } ?: "大小未知"
                     Text(
-                        text = video.engine,
-                        color = SuccessGreen,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                    )
-                }
-                if (elapsedSeconds != null) {
-                    Text(
-                        text = "%.1fs".format(elapsedSeconds),
+                        text = "${video.ext.uppercase()} · $sizeLabel",
                         color = TextMuted,
-                        fontSize = 11.sp,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(top = 2.dp),
                     )
                 }
             }
-
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = video.title,
-                color = TextPrimary,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-
-            val sizeLabel = video.filesizeBytes?.let { formatBytes(it) } ?: "大小未知"
-            Text(
-                text = "${video.ext.uppercase()} · $sizeLabel",
-                color = TextMuted,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(top = 2.dp),
-            )
 
             Spacer(modifier = Modifier.height(12.dp))
 
             // Load ExoPlayer strictly on-demand so preview doesn't compete with download bandwidth / CDN limits.
             if (previewEnabled) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.End,
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            hasToggledPreview = true
+                            onDisablePreview()
+                        },
+                        modifier = Modifier.focusRequester(closePreviewFocusRequester),
+                        shape = RoundedCornerShape(10.dp),
+                    ) {
+                        Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("关闭预览", fontSize = 12.sp)
+                    }
+                }
                 VideoPreviewPlayer(
                     video = video,
                     modifier = Modifier
@@ -532,7 +596,11 @@ private fun ResultSuccessCard(
                         )
                     }
                     Button(
-                        onClick = onEnablePreview,
+                        onClick = {
+                            hasToggledPreview = true
+                            onEnablePreview()
+                        },
+                        modifier = Modifier.focusRequester(openPreviewFocusRequester),
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = SurfaceDark.copy(alpha = 0.9f)),
                     ) {
@@ -589,78 +657,10 @@ private fun ResultSuccessCard(
                 }
             }
 
-            when (downloadState) {
-                is DownloadState.Downloading -> {
-                    Spacer(modifier = Modifier.height(12.dp))
-                    if (downloadState.progress >= 0f) {
-                        LinearProgressIndicator(
-                            progress = { downloadState.progress },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(4.dp)),
-                            color = SuccessGreen,
-                            trackColor = SurfaceVariantDark,
-                        )
-                    } else {
-                        LinearProgressIndicator(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(4.dp)),
-                            color = SuccessGreen,
-                            trackColor = SurfaceVariantDark,
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(6.dp))
-                    val pctText = if (downloadState.progress >= 0f) "${(downloadState.progress * 100).toInt()}%" else ""
-                    val speedText = if (downloadState.speedBytesPerSec > 0L) " · ${formatSpeed(downloadState.speedBytesPerSec)}" else ""
-                    val sizeText = if (downloadState.totalBytes > 0L) {
-                        "${formatBytes(downloadState.bytesRead)} / ${formatBytes(downloadState.totalBytes)}"
-                    } else {
-                        "已下载 ${formatBytes(downloadState.bytesRead)}"
-                    }
-                    Text(
-                        text = "${downloadState.stage} $pctText · $sizeText$speedText",
-                        color = AccentSky,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    Text(
-                        text = "已开启前台保活服务：切到后台或锁屏仍会继续下载，通知栏可随时查看或取消",
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(top = 3.dp),
-                    )
-                }
-
-                is DownloadState.Saved -> {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(SurfaceVariantDark)
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("已保存到相册 (Movies/VideoExtractor)", color = SuccessGreen, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                            Text(downloadState.displayName, color = TextMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        }
-                        TextButton(onClick = { onOpenSaved(downloadState.uriString) }) {
-                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = AccentSky, modifier = Modifier.size(16.dp))
-                            Text("打开", color = AccentSky)
-                        }
-                    }
-                }
-
-                is DownloadState.Failed -> {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(text = downloadState.error, color = ErrorCoral, fontSize = 12.sp)
-                }
-
-                DownloadState.Idle -> Unit
-            }
+            DownloadStatusSection(
+                downloadState = downloadState,
+                onOpenSaved = onOpenSaved,
+            )
         }
     }
 }
@@ -706,6 +706,23 @@ private fun VideoPreviewPlayer(
     val playbackKey = video.toPreviewPlaybackKey()
     val latestDownloadUnavailableReason by rememberUpdatedState(video.downloadUnavailableReason)
     var playbackError by remember(playbackKey) { mutableStateOf<String?>(null) }
+
+    val accessibilityManager = remember(context) {
+        context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+    }
+    var isTouchExplorationEnabled by remember(accessibilityManager) {
+        mutableStateOf(accessibilityManager?.isTouchExplorationEnabled == true)
+    }
+
+    DisposableEffect(accessibilityManager) {
+        val listener = AccessibilityManager.TouchExplorationStateChangeListener { enabled ->
+            isTouchExplorationEnabled = enabled
+        }
+        accessibilityManager?.addTouchExplorationStateChangeListener(listener)
+        onDispose {
+            accessibilityManager?.removeTouchExplorationStateChangeListener(listener)
+        }
+    }
 
     val player = remember(playbackKey) {
         val dataSourceFactory = OkHttpDataSource.Factory(HttpClients.playback(playbackKey.directUrl))
@@ -753,10 +770,24 @@ private fun VideoPreviewPlayer(
                 PlayerView(ctx).apply {
                     this.player = player
                     useController = true
+                    controllerShowTimeoutMs = PreviewAccessibilityPolicy.controllerShowTimeoutMs(isTouchExplorationEnabled)
+                    controllerHideOnTouch = PreviewAccessibilityPolicy.controllerHideOnTouch(isTouchExplorationEnabled)
+                    if (isTouchExplorationEnabled) {
+                        showController()
+                    }
                 }
             },
             update = { view ->
                 view.player = player
+                view.controllerShowTimeoutMs = PreviewAccessibilityPolicy.controllerShowTimeoutMs(isTouchExplorationEnabled)
+                view.controllerHideOnTouch = PreviewAccessibilityPolicy.controllerHideOnTouch(isTouchExplorationEnabled)
+                val hasError = playbackError != null
+                view.importantForAccessibility = PreviewAccessibilityPolicy.playerImportantForAccessibility(hasError)
+                if (hasError) {
+                    view.hideController()
+                } else if (isTouchExplorationEnabled) {
+                    view.showController()
+                }
             },
             onRelease = { view ->
                 view.player = null
@@ -767,7 +798,10 @@ private fun VideoPreviewPlayer(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color.Black.copy(alpha = 0.78f))
-                    .padding(16.dp),
+                    .padding(16.dp)
+                    .semantics {
+                        liveRegion = LiveRegionMode.Assertive
+                    },
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -780,52 +814,7 @@ private fun VideoPreviewPlayer(
     }
 }
 
-@Composable
-private fun StatusCard(
-    title: String,
-    message: String,
-    accentColor: Color,
-    actionLabel: String? = null,
-    onAction: (() -> Unit)? = null,
-) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Text(text = title, color = accentColor, fontSize = 15.sp, fontWeight = FontWeight.Bold)
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(text = message, color = TextPrimary, fontSize = 13.sp, lineHeight = 19.sp)
-            if (actionLabel != null && onAction != null) {
-                Spacer(modifier = Modifier.height(12.dp))
-                Button(
-                    onClick = onAction,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentSky),
-                ) {
-                    Icon(Icons.Default.Language, contentDescription = null, tint = BgDark, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(actionLabel, color = BgDark, fontWeight = FontWeight.Bold)
-                }
-            }
-        }
-    }
-}
-
 private fun copyToClipboard(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     cm.setPrimaryClip(ClipData.newPlainText("video_url", text))
-}
-
-private fun formatBytes(bytes: Long): String {
-    if (bytes < 1024) return "$bytes B"
-    if (bytes < 1024 * 1024) return "%.1f KB".format(bytes / 1024.0)
-    return "%.1f MB".format(bytes / 1024.0 / 1024.0)
-}
-
-private fun formatSpeed(bps: Long): String {
-    if (bps < 1024) return "$bps B/s"
-    if (bps < 1024 * 1024) return "%.0f KB/s".format(bps / 1024.0)
-    return "%.1f MB/s".format(bps / 1024.0 / 1024.0)
 }
