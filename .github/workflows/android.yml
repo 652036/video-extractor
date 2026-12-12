@@ -214,15 +214,22 @@ jobs:
             echo "Could not read the expected release signing certificate" >&2
             exit 1
           fi
-          if ! verification=$("$apksigner" verify --print-certs "$apk" 2>&1); then
+          if ! verification=$("$apksigner" verify --print-certs-pem "$apk"); then
             echo "Release APK signature verification failed" >&2
             exit 1
           fi
-          actual=$(printf '%s\n' "$verification" | awk '/^Signer #[0-9]+ certificate SHA-256 digest: / { print tolower($NF) }')
-          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$actual" != "$expected" ]]; then
-            echo "Release APK signer does not match the configured keystore alias" >&2
+          # Compare the encoded certificate, independent of apksigner's human-readable labels.
+          if [ "$(grep -c '^-----BEGIN CERTIFICATE-----' <<< "$verification")" != 1 ]; then
+            echo "Expected exactly one APK signing certificate" >&2
             exit 1
           fi
+          actual=$(openssl x509 -outform DER <<< "$verification" | sha256sum | awk '{ print $1 }')
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$actual" != "$expected" ]]; then
+            echo "Release APK signer does not match the configured keystore alias" >&2
+            echo "Certificate SHA-256 (APK / keystore): $actual / $expected" >&2
+            exit 1
+          fi
+          echo "Verified APK signing certificate SHA-256: $actual"
 
       - name: Remove temporary keystore
         if: always()
