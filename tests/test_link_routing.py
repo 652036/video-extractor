@@ -262,3 +262,133 @@ def test_worker_validates_media_before_returning_success(monkeypatch):
     engine = _FakeEngine("yt-dlp", {"ok": True, "direct_url": "https://cdn.invalid/video.mp4"})
     assert extract._extract_in_worker(engine, "https://vimeo.com/1084537")["ok"] is False
     assert checked == [engine.result]
+
+
+def test_stage_one_timeout_without_webparser_falls_back_to_core(monkeypatch):
+    recorded_timeouts = []
+
+    class _MatchAllFakeEngine(_FakeEngine):
+        def matches(self, _url):
+            return True
+
+    async def expand(url):
+        return url
+
+    async def run(engine, _url, timeout):
+        recorded_timeouts.append((engine.name, timeout))
+        if engine.name == "share-page":
+            await asyncio.wait_for(asyncio.Event().wait(), timeout=timeout)
+        return engine.extract(_url)
+
+    monkeypatch.setattr(extract, "SHARE_TIMEOUT", 0.08)
+    monkeypatch.setattr(extract, "OVERALL_TIMEOUT", 0.4)
+    monkeypatch.setattr(extract, "ENGINE_TIMEOUT", 0.3)
+    monkeypatch.setattr(extract, "_expand_share", expand)
+    monkeypatch.setattr(extract, "_run_engine", run)
+    monkeypatch.setattr(
+        extract,
+        "get_engines",
+        lambda: [
+            _MatchAllFakeEngine("share-page", {"ok": False}, stage=10),
+            _MatchAllFakeEngine(
+                "yt-dlp",
+                {"ok": True, "extractor": "yt-dlp", "direct_url": "https://cdn.invalid/v.mp4"},
+                stage=20,
+            ),
+        ],
+    )
+
+    result = asyncio.run(extract.extract_media("https://vimeo.com/1084537"))
+    assert result["ok"] is True
+    assert result["extractor"] == "yt-dlp"
+    assert recorded_timeouts[0][0] == "share-page"
+    assert recorded_timeouts[0][1] == pytest.approx(0.08, abs=0.01)
+
+
+def test_stage_one_keeps_floor_for_webparser_and_douyin_browser(monkeypatch):
+    recorded = []
+
+    class _MatchAllFakeEngine(_FakeEngine):
+        def matches(self, _url):
+            return True
+
+    async def expand(url):
+        return url
+
+    async def run(engine, _url, timeout):
+        recorded.append((engine.name, timeout))
+        return engine.extract(_url)
+
+    monkeypatch.setattr(extract, "SHARE_TIMEOUT", 5.0)
+    monkeypatch.setattr(extract, "WEBPARSER_MIN_S", 15.0)
+    monkeypatch.setattr(extract, "BROWSER_MIN_S", 25.0)
+    monkeypatch.setattr(extract, "CN_OVERALL_TIMEOUT", 95.0)
+    monkeypatch.setattr(extract, "_expand_share", expand)
+    monkeypatch.setattr(extract, "_run_engine", run)
+
+    # With webparser present in stage one (CN URL), budget keeps WEBPARSER_MIN_S + 1.0
+    monkeypatch.setattr(
+        extract,
+        "get_engines",
+        lambda: [
+            _MatchAllFakeEngine("share-page", {"ok": False, "error": "nope"}, stage=10),
+            _MatchAllFakeEngine("webparser", {"ok": True, "extractor": "webparser"}, stage=30),
+        ],
+    )
+    res_wp = asyncio.run(extract.extract_media("https://www.douyin.com/video/7300000000000000001"))
+    assert res_wp["ok"] is True
+    assert all(timeout == pytest.approx(16.0, abs=0.01) for _name, timeout in recorded)
+
+    # With douyin-browser present in stage one (CN URL), budget keeps BROWSER_MIN_S
+    recorded.clear()
+    monkeypatch.setattr(
+        extract,
+        "get_engines",
+        lambda: [
+            _MatchAllFakeEngine("share-page", {"ok": False, "error": "nope"}, stage=10),
+            _MatchAllFakeEngine("douyin-browser", {"ok": True, "extractor": "douyin-browser"}, stage=15),
+        ],
+    )
+    res_br = asyncio.run(extract.extract_media("https://www.douyin.com/video/7300000000000000001"))
+    assert res_br["ok"] is True
+    assert all(timeout == pytest.approx(25.0, abs=0.01) for _name, timeout in recorded)
+
+
+def test_custom_fallback_stage_engine_waits_for_core_and_joins_cn_first(monkeypatch):
+    # Non-CN URL: custom stage-30 engine must not race core when core succeeds
+    calls = []
+    engines = [
+        _FakeEngine("yt-dlp", {"ok": True, "extractor": "yt-dlp"}, stage=20),
+        _FakeEngine("custom-fallback", {"ok": True, "extractor": "custom-fallback"}, stage=30),
+    ]
+    _inline_extractors(monkeypatch, engines, calls)
+    res = asyncio.run(extract.extract_media("https://vimeo.com/1084537"))
+    assert res["ok"] is True
+    assert res["extractor"] == "yt-dlp"
+    assert [name for name, _url in calls] == ["yt-dlp"]
+
+    # Non-CN URL: custom stage-30 engine runs after core fails
+    calls = []
+    engines = [
+        _FakeEngine("yt-dlp", {"ok": False, "error": "core failed"}, stage=20),
+        _FakeEngine("custom-fallback", {"ok": True, "extractor": "custom-fallback"}, stage=30),
+    ]
+    _inline_extractors(monkeypatch, engines, calls)
+    res = asyncio.run(extract.extract_media("https://vimeo.com/1084537"))
+    assert res["ok"] is True
+    assert res["extractor"] == "custom-fallback"
+    assert [name for name, _url in calls] == ["yt-dlp", "custom-fallback"]
+
+    # CN URL: custom stage-30 engine joins stage one ahead of core
+    calls = []
+    engines = [
+        _FakeEngine("share-page", {"ok": False, "error": "share failed"}, stage=10),
+        _FakeEngine("custom-fallback", {"ok": True, "extractor": "custom-fallback"}, stage=30),
+        _FakeEngine("yt-dlp", {"ok": True, "extractor": "yt-dlp"}, stage=20),
+    ]
+    _inline_extractors(monkeypatch, engines, calls)
+    res = asyncio.run(extract.extract_media("https://www.douyin.com/video/7300000000000000001"))
+    assert res["ok"] is True
+    assert res["extractor"] == "custom-fallback"
+    assert "yt-dlp" not in [name for name, _url in calls]
+

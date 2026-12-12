@@ -504,64 +504,331 @@ def test_preview_cookie_loading_uses_to_thread_only_when_cookiefile_set(harness,
     asyncio.run(scenario())
 
 
-def test_local_http_server_reuses_tcp_connection_and_parses_cookies_once(harness, monkeypatch):
-    cookiefile = harness.cookie_file("local", "127.0.0.1\tFALSE\t/\tFALSE\t4102444800\tsid\tkeepalive\n")
+def test_preview_reuses_one_simulated_http_connection_and_cookie_parse(harness, monkeypatch):
+    from httpcore._backends.mock import AsyncMockBackend, AsyncMockStream
+
+    cookiefile = harness.cookie_file("pooled", "media.test\tFALSE\t/\tFALSE\t4102444800\tsid\tkeepalive\n")
     parse_calls = 0
-    orig_parse = cookies_mod._parse_netscape_cookies
+    connections = 0
+    sent = []
+    wire_response = (b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\n"
+                     b"Content-Range: bytes 0-23/24\r\nContent-Length: 24\r\n\r\n" + MP4)
+    original_parse = cookies_mod._parse_netscape_cookies
+
+    class WireStream(AsyncMockStream):
+        async def write(self, buffer, timeout=None):
+            sent.append(buffer)
+
+    class WireBackend(AsyncMockBackend):
+        async def connect_tcp(self, *args, **kwargs):
+            nonlocal connections
+            connections += 1
+            return WireStream([wire_response] * 20)
+
+    def new_client(**kwargs):
+        transport = httpx.AsyncHTTPTransport()
+        transport._pool._network_backend = WireBackend([])
+        return policy_async_client(transport=transport, **kwargs)
 
     def counted_parse(data):
         nonlocal parse_calls
         parse_calls += 1
-        return orig_parse(data)
+        return original_parse(data)
 
+    monkeypatch.setattr(preview, "policy_async_client", new_client)
     monkeypatch.setattr(cookies_mod, "_parse_netscape_cookies", counted_parse)
+    item = harness.job("http://media.test/video.mp4", cookiefile=cookiefile)
 
     async def scenario():
-        connections = 0
-        seen_cookie_headers = []
-
-        async def handle(reader, writer):
-            nonlocal connections
-            connections += 1
-            try:
-                while True:
-                    line = await reader.readline()
-                    if not line:
-                        break
-                    cookie_hdr = ""
-                    while True:
-                        hdr = await reader.readline()
-                        if not hdr or hdr in (b"\r\n", b"\n"):
-                            break
-                        if hdr.lower().startswith(b"cookie:"):
-                            cookie_hdr = hdr.decode("latin-1").split(":", 1)[1].strip()
-                    seen_cookie_headers.append(cookie_hdr)
-                    resp = (
-                        b"HTTP/1.1 206 Partial Content\r\n"
-                        b"Content-Type: video/mp4\r\n"
-                        b"Content-Range: bytes 0-23/24\r\n"
-                        b"Content-Length: 24\r\n"
-                        b"Connection: keep-alive\r\n\r\n" + MP4
-                    )
-                    writer.write(resp)
-                    await writer.drain()
-            finally:
-                writer.close()
-                await writer.wait_closed()
-
-        server = await asyncio.start_server(handle, "127.0.0.1", 0)
-        port = server.sockets[0].getsockname()[1]
-        item = harness.job(f"http://127.0.0.1:{port}/video.mp4", cookiefile=cookiefile)
         try:
-            for i in range(20):
-                resp = await preview.preview(request(range_header=f"bytes={i*24}-{(i+1)*24-1}"), item.id)
-                assert await consume(resp) == MP4
+            for _ in range(20):
+                response = await preview.preview(request(range_header="bytes=0-23"), item.id)
+                assert await consume(response) == MP4
             assert connections == 1
             assert parse_calls == 1
-            assert seen_cookie_headers == ["sid=keepalive"] * 20
+            assert b"".join(sent).lower().count(b"cookie: sid=keepalive") == 20
         finally:
             await preview.close_client()
-            server.close()
-            await server.wait_closed()
 
     asyncio.run(scenario())
+
+
+def test_cookie_cache_observes_atomic_replacement_with_same_size_and_mtime(harness, tmp_path):
+    path = harness.cookie_file("replace", "media.test\tFALSE\t/\tTRUE\t4102444800\tsid\tv1\n")
+    opts = CookieOpts(cookiefile=path)
+    assert [cookie.value for cookie in cookies_mod.httpx_cookie_jar(opts)] == ["v1"]
+    st = os.stat(path)
+    replacement = tmp_path / "replacement.txt"
+    with open(path, "rb") as source:
+        replacement.write_bytes(source.read().replace(b"v1", b"v2"))
+    os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(replacement, path)
+    assert [cookie.value for cookie in cookies_mod.httpx_cookie_jar(opts)] == ["v2"]
+
+
+def test_cross_origin_preview_redirect_strips_custom_credentials(harness):
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        if len(seen) == 1:
+            return httpx.Response(302, headers={"Location": "https://other.test/media"})
+        return httpx.Response(200, stream=TrackedStream())
+
+    harness.install(handler)
+    item = harness.job(http_headers={
+        "Authorization": "Bearer synthetic",
+        "X-Api-Key": "synthetic",
+        "Referer": "https://media.test/private?token=synthetic",
+    })
+
+    async def scenario():
+        assert await consume(await preview.preview(request(), item.id)) == MP4
+
+    asyncio.run(scenario())
+    assert seen[0].headers["x-api-key"] == "synthetic"
+    assert "authorization" not in seen[1].headers and "x-api-key" not in seen[1].headers
+    assert seen[1].headers["referer"] == "https://media.test/"
+    assert seen[1].headers["range"] == seen[0].headers["range"]
+
+
+def test_shutdown_during_open_closes_late_response_and_lease(harness):
+    async def scenario():
+        entered = asyncio.Event()
+        deliver = asyncio.Event()
+        stream = TrackedStream()
+
+        async def handler(req):
+            entered.set()
+            await deliver.wait()
+            return httpx.Response(200, stream=stream)
+
+        harness.install(handler)
+        item = harness.job()
+        task = asyncio.create_task(preview.preview(request(), item.id))
+        await entered.wait()
+        try:
+            await preview.close_client()
+        finally:
+            deliver.set()
+        with pytest.raises(HTTPException) as raised:
+            await task
+        assert raised.value.status_code == 502
+        assert stream.closed and harness.limiter.active == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+@pytest.mark.parametrize("content_range", ["bytes */128", None])
+def test_upstream_416_forwards_content_range_and_cleans_up(harness, method, content_range):
+    stream = TrackedStream(b"")
+    headers = {"Content-Range": content_range} if content_range else {}
+
+    def handler(req):
+        return httpx.Response(416, headers=headers, stream=stream)
+
+    harness.install(handler)
+    item = harness.job()
+
+    async def scenario():
+        with pytest.raises(HTTPException) as error:
+            await preview.preview(request(method, range_header="bytes=500-600"), item.id)
+        assert error.value.status_code == 416
+        if content_range:
+            assert error.value.headers == {"Content-Range": content_range}
+        else:
+            assert not error.value.headers
+        assert stream.closed and not harness.clients[0].is_closed
+        assert harness.limiter.active == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_local_416_includes_content_range_and_releases_lease(harness, tmp_path, method):
+    def unexpected(req):
+        raise AssertionError("Local preview must not contact an upstream")
+
+    harness.install(unexpected)
+    local_file = tmp_path / "local.mp4"
+    local_file.write_bytes(MP4 * 4)
+    total = len(MP4) * 4
+    item = harness.job()
+    item.filepath = str(local_file)
+
+    async def scenario():
+        with pytest.raises(HTTPException) as error:
+            await preview.preview(request(method, range_header=f"bytes={total}-{total + 10}"), item.id)
+        assert error.value.status_code == 416
+        assert error.value.headers == {"Content-Range": f"bytes */{total}"}
+        assert harness.limiter.active == 0 and harness.clients == []
+
+    asyncio.run(scenario())
+
+
+def test_head_416_returns_empty_body_and_content_range_over_http(harness, tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+    app.include_router(preview.router)
+    client = TestClient(app)
+
+    # Local HEAD 416
+    local_file = tmp_path / "head_local.mp4"
+    local_file.write_bytes(MP4)
+    local_item = harness.job()
+    local_item.filepath = str(local_file)
+    res_local = client.head(f"/api/preview?job={local_item.id}", headers={"Range": "bytes=999-1000"})
+    assert res_local.status_code == 416
+    assert res_local.headers["content-range"] == f"bytes */{len(MP4)}"
+    assert res_local.content == b""
+    assert harness.limiter.active == 0
+
+    # Upstream HEAD 416
+    stream = TrackedStream(b"")
+    harness.install(lambda req: httpx.Response(416, headers={"Content-Range": "bytes */512"}, stream=stream))
+    upstream_item = harness.job()
+    res_up = client.head(f"/api/preview?job={upstream_item.id}", headers={"Range": "bytes=999-1000"})
+    assert res_up.status_code == 416
+    assert res_up.headers["content-range"] == "bytes */512"
+    assert res_up.content == b""
+    assert stream.closed and not harness.clients[0].is_closed
+    assert harness.limiter.active == 0
+
+
+@pytest.mark.parametrize(
+    "req_range,content_range,expected_status,expect_content_range",
+    [
+        (None, f"bytes 0-{len(MP4) - 1}/{len(MP4)}", 200, False),
+        (None, f"bytes 0-{len(MP4) - 1}/{len(MP4) + 100}", 206, True),
+        (None, f"bytes 0-{len(MP4) - 1}/*", 206, True),
+        (f"bytes=0-{len(MP4) - 1}", f"bytes 0-{len(MP4) - 1}/{len(MP4)}", 206, True),
+    ],
+)
+def test_upstream_get_206_normalization(
+    harness, req_range, content_range, expected_status, expect_content_range
+):
+    stream = TrackedStream(MP4)
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        return httpx.Response(
+            206,
+            headers={"Content-Range": content_range, "Content-Length": str(len(MP4))},
+            stream=stream,
+        )
+
+    harness.install(handler)
+    item = harness.job()
+
+    async def scenario():
+        response = await preview.preview(request("GET", range_header=req_range), item.id)
+        assert response.status_code == expected_status
+        if expect_content_range:
+            assert response.headers["content-range"] == content_range
+        else:
+            assert "content-range" not in response.headers
+        assert response.headers["content-length"] == str(len(MP4))
+        assert await consume(response) == MP4
+        assert stream.closed and not harness.clients[0].is_closed
+        assert harness.limiter.active == 0
+
+    asyncio.run(scenario())
+    if req_range is None:
+        assert seen[0].headers["range"] == f"bytes=0-{preview.MAX_PREVIEW_BYTES - 1}"
+
+
+@pytest.mark.parametrize(
+    "upstream_headers",
+    [
+        {"Content-Range": "bytes 0-0/*", "Content-Length": "1"},
+        {"Content-Length": "1"},
+        {"Content-Range": "bytes 0-0", "Content-Length": "1"},
+        {"Content-Range": "bytes 1-0/8", "Content-Length": "1"},
+    ],
+)
+def test_head_probe_unknown_total_omits_content_length_and_range(harness, upstream_headers):
+    stream = TrackedStream(b"x")
+    harness.install(lambda req: httpx.Response(206, headers=upstream_headers, stream=stream))
+    item = harness.job()
+
+    async def scenario():
+        response = await preview.preview(request("HEAD"), item.id)
+        assert response.status_code == 200
+        assert "content-length" not in response.headers
+        assert "content-range" not in response.headers
+        assert stream.closed and not harness.clients[0].is_closed
+        assert harness.limiter.active == 0
+
+    asyncio.run(scenario())
+
+
+def test_head_bypasses_max_preview_bytes_and_preserves_or_omits_200_length(harness):
+    oversized = str(preview.MAX_PREVIEW_BYTES + 1)
+    stream1 = TrackedStream(b"")
+    harness.install(lambda req: httpx.Response(200, headers={"Content-Length": oversized}, stream=stream1))
+    item = harness.job()
+
+    async def scenario_oversized():
+        response = await preview.preview(request("HEAD"), item.id)
+        assert response.status_code == 200
+        assert response.headers["content-length"] == oversized
+        assert stream1.closed and not harness.clients[0].is_closed
+        assert harness.limiter.active == 0
+        await preview.close_client()
+
+    asyncio.run(scenario_oversized())
+
+    stream2 = TrackedStream(b"")
+    harness.install(lambda req: httpx.Response(200, headers={}, stream=stream2))
+
+    async def scenario_no_length():
+        response = await preview.preview(request("HEAD"), item.id)
+        assert response.status_code == 200
+        assert "content-length" not in response.headers
+        assert stream2.closed and not harness.clients[1].is_closed
+        assert harness.limiter.active == 0
+
+    asyncio.run(scenario_no_length())
+
+
+def test_head_probe_empty_resource_reports_zero_length(harness):
+    stream = TrackedStream(b"")
+    harness.install(lambda req: httpx.Response(416, headers={"Content-Range": "bytes */0"}, stream=stream))
+    item = harness.job()
+
+    response = asyncio.run(preview.preview(request("HEAD"), item.id))
+    assert response.status_code == 200
+    assert response.headers["content-length"] == "0"
+    assert "content-range" not in response.headers
+    assert stream.closed and harness.limiter.active == 0
+
+
+def test_ranged_head_preserves_206_and_slice_headers(harness):
+    stream = TrackedStream(b"0123456789")
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        return httpx.Response(
+            206,
+            headers={"Content-Range": "bytes 0-9/1234", "Content-Length": "10"},
+            stream=stream,
+        )
+
+    harness.install(handler)
+    item = harness.job()
+
+    async def scenario():
+        response = await preview.preview(request("HEAD", range_header="bytes=0-9"), item.id)
+        assert response.status_code == 206
+        assert response.headers["content-range"] == "bytes 0-9/1234"
+        assert response.headers["content-length"] == "10"
+        assert stream.closed and not harness.clients[0].is_closed
+        assert harness.limiter.active == 0
+
+    asyncio.run(scenario())
+    assert seen[0].headers["range"] == "bytes=0-9"
