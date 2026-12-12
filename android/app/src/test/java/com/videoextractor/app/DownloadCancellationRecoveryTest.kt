@@ -13,6 +13,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -308,17 +309,16 @@ class DownloadCancellationRecoveryTest {
 
     @Test
     fun executeCancellableRethrowsCancellationExceptionWhenOkHttpThrowsIOExceptionOnCancel() = runBlocking {
-        lateinit var workerJob: Job
-        val client = OkHttpClient.Builder()
-            .addInterceptor {
-                // Simulate coroutine cancellation interrupting an in-flight OkHttp call.
-                workerJob.cancel()
-                throw IOException("Canceled")
-            }
-            .build()
-
         var caught: Throwable? = null
-        workerJob = launch(Dispatchers.IO) {
+        val workerJob = launch(Dispatchers.IO) {
+            // Capture this coroutine's Job before the interceptor can run.
+            val currentJob = coroutineContext.job
+            val client = OkHttpClient.Builder()
+                .addInterceptor {
+                    currentJob.cancel()
+                    throw IOException("Canceled")
+                }
+                .build()
             try {
                 MediaDownloader.executeCancellable(
                     client = client,

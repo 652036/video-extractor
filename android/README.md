@@ -52,3 +52,9 @@ android/app/build/outputs/apk/release/app-release.apk
 ```
 
 > 未配置签名环境变量时，Release 构建默认使用调试签名，方便直接安装测试；如需正式签名，设置环境变量 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。
+
+### CI 发布签名
+
+普通推送和 PR 只生成测试 APK。发布或从 `main` 手动签名时，工作流从与测试相同的提交构建发布 APK。手动指定标签会从该标签重新构建。
+
+将 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 和 `ANDROID_KEY_PASSWORD` 迁移到受保护的 GitHub Actions 环境 `android-release`，并移除同名的仓库级密钥。为环境限定 `main` 与获准的发布标签。发布步骤单独持有附件写权限。

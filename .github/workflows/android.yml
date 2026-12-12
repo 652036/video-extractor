@@ -12,24 +12,69 @@ on:
       - ".github/workflows/android.yml"
   release:
     types: [published]
+  schedule:
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional existing GitHub Release tag to update with the newly signed APK (e.g. v1.2.0)"
+        description: "Optional existing release tag to rebuild from its tagged source (dispatch from main)"
         required: false
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
+  revision:
+    name: Resolve and verify build revision
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      signed: ${{ steps.source.outputs.signed }}
+      tag: ${{ steps.source.outputs.tag }}
+    steps:
+      - name: Validate release input
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            test "$GITHUB_REF" = refs/heads/main
+            git check-ref-format "refs/tags/$RELEASE_TAG"
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify signing is limited to commits reachable from main
+        id: source
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          signed=false
+          if [[ "$GITHUB_EVENT_NAME" == release || ( "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/main ) ]]; then
+            git merge-base --is-ancestor "$sha" refs/remotes/origin/main
+            signed=true
+          fi
+          printf 'sha=%s\nsigned=%s\ntag=%s\n' "$sha" "$signed" "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+  unit-tests:
+    name: Unit & Compose Semantics A11y Tests
+    needs: revision
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: android
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.revision.outputs.sha }}
+          persist-credentials: false
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -37,71 +82,230 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit tests
-        run: ./gradlew testDebugUnitTest --stacktrace
+      - name: Run unit and Compose semantics tests and compile ATF tests
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebugAndroidTest --stacktrace
 
-      - name: Upload unit test reports
+      - name: Upload unit test and Compose a11y reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: android-unit-test-reports
+          name: android-unit-and-a11y-reports
           path: |
             android/app/build/reports/tests/
             android/app/build/test-results/
+            android/app/build/reports/a11y/
           if-no-files-found: ignore
 
-      - name: Decode release signing keystore
+  android-a11y-emulator:
+    name: Instrumented ATF and accessibility hierarchy checks
+    needs: revision
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.revision.outputs.sha }}
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Enable KVM for hardware-accelerated emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Check out the trusted hierarchy script for a manual release rebuild
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ci-workflow
+          persist-credentials: false
+
+      - name: Run instrumentation and hierarchy checks on an API 34 emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          HIERARCHY_SCRIPT: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && '.ci-workflow/android/scripts/verify_talkback_flows.sh' || 'android/scripts/verify_talkback_flows.sh' }}
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          emulator-boot-timeout: 600
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: (cd android && ./gradlew :app:assembleDebug :app:connectedDebugAndroidTest --stacktrace) && timeout 120s bash "$HIERARCHY_SCRIPT"
+
+      - name: Upload Android emulator accessibility reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator-a11y-reports
+          path: |
+            android/app/build/reports/androidTests/
+            android/app/build/outputs/androidTest-results/
+            android/app/build/reports/a11y/
+          if-no-files-found: ignore
+
+  build:
+    name: Build test APK
+    needs: [revision, unit-tests]
+    if: github.event_name != 'schedule' && needs.revision.outputs.signed == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.revision.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+      - run: ./gradlew :app:assembleRelease --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: video-extractor-android-test-apk
+          path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+  sign:
+    name: Build signed release APK
+    environment: android-release
+    needs: [revision, unit-tests, android-a11y-emulator]
+    if: needs.revision.outputs.signed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.revision.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode required release keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "$KEYSTORE_B64" ]; then
-            printf '%s' "$KEYSTORE_B64" | base64 -d > "${{ runner.temp }}/release.jks"
-            echo "ANDROID_KEYSTORE_PATH=${{ runner.temp }}/release.jks" >> "$GITHUB_ENV"
-            echo "Using persistent release signing keystore"
-          else
-            echo "No release keystore secret configured; falling back to debug signing"
-          fi
+          test -n "$KEYSTORE_B64" || { echo "Release signing keystore is required" >&2; exit 1; }
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+          test -s "$RUNNER_TEMP/release.jks"
 
-      - name: Build release APK
+      - name: Build release APK with required signing credentials
         env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew assembleRelease --stacktrace
-
-      - name: Clean up temp keystore
-        if: always()
-        run: rm -f "${{ runner.temp }}/release.jks"
-
-      - name: Rename APK
         run: |
+          test -n "$ANDROID_KEYSTORE_PASSWORD" && test -n "$ANDROID_KEY_ALIAS" && test -n "$ANDROID_KEY_PASSWORD" || {
+            echo "Release signing credentials are required" >&2
+            exit 1
+          }
+          ./gradlew :app:assembleRelease --stacktrace
           cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/video-extractor-android.apk
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+      - name: Verify the APK was signed by the expected release certificate
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          apk="app/build/outputs/apk/release/video-extractor-android.apk"
+          apksigner=$(command -v apksigner || true)
+          if [ -z "$apksigner" ]; then
+            sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+            if [ -n "$sdk" ] && [ -d "$sdk/build-tools" ]; then
+              apksigner=$(find "$sdk/build-tools" -mindepth 2 -maxdepth 2 -name apksigner -type f -executable | sort -V | tail -n 1)
+            fi
+          fi
+          test -n "$apksigner" || { echo "apksigner is required to verify the release APK" >&2; exit 1; }
+
+          if ! expected=$(keytool -exportcert -keystore "$ANDROID_KEYSTORE_PATH" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD 2>/dev/null | sha256sum | awk '{ print tolower($1) }'); then
+            echo "Could not read the expected release signing certificate" >&2
+            exit 1
+          fi
+          if ! verification=$("$apksigner" verify --print-certs "$apk" 2>&1); then
+            echo "Release APK signature verification failed" >&2
+            exit 1
+          fi
+          actual=$(printf '%s\n' "$verification" | awk '/^Signer #[0-9]+ certificate SHA-256 digest: / { print tolower($NF) }')
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$actual" != "$expected" ]]; then
+            echo "Release APK signer does not match the configured keystore alias" >&2
+            exit 1
+          fi
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+
+      - uses: actions/upload-artifact@v4
         with:
           name: video-extractor-android-apk
           path: android/app/build/outputs/apk/release/video-extractor-android.apk
+          if-no-files-found: error
 
-      - name: Attach APK to GitHub Release
-        if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+  publish:
+    name: Publish signed release APK
+    needs: [revision, sign]
+    if: needs.revision.outputs.tag != ''
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: android-release-${{ needs.revision.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: video-extractor-android-apk
+
+      - name: Attach verified tagged APK
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ANDROID_EVENT: ${{ github.event_name }}
-          TARGET_TAG: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.release_tag }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED_SHA: ${{ needs.revision.outputs.sha }}
+          TARGET_TAG: ${{ needs.revision.outputs.tag }}
         run: |
-          # Publishing a draft with its verified APK must not replace that package.
-          if [ "$ANDROID_EVENT" = release ]; then
-            assets=$(gh release view "$TARGET_TAG" --json assets --jq '.assets[].name')
+          refs=$(git ls-remote "$GITHUB_SERVER_URL/$GH_REPO.git" "refs/tags/$TARGET_TAG" "refs/tags/$TARGET_TAG^{}")
+          actual_sha=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$TARGET_TAG" '$2 == ref { tag = $1 } $2 == ref "^{}" { peeled = $1 } END { print peeled ? peeled : tag }')
+          test "$actual_sha" = "$EXPECTED_SHA" || { echo "Release tag has moved" >&2; exit 1; }
+          if [ "$GITHUB_EVENT_NAME" = release ]; then
+            assets=$(gh release view --json assets --jq '.assets[].name' -- "$TARGET_TAG")
             if grep -Fxq video-extractor-android.apk <<< "$assets"; then
-              echo "The release already has a verified-by-uploader APK; leaving it unchanged."
+              echo "The release already has its APK; leaving it unchanged."
               exit 0
             fi
-            gh release upload "$TARGET_TAG" app/build/outputs/apk/release/video-extractor-android.apk
-            exit 0
+            gh release upload -- "$TARGET_TAG" video-extractor-android.apk
+          else
+            gh release upload --clobber -- "$TARGET_TAG" video-extractor-android.apk
           fi
-          gh release upload "$TARGET_TAG" \
-            app/build/outputs/apk/release/video-extractor-android.apk --clobber
