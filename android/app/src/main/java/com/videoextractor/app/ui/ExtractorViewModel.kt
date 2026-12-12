@@ -4,6 +4,7 @@ import android.app.Application
 import android.webkit.CookieManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.download.DownloadBus
 import com.videoextractor.app.download.DownloadService
@@ -231,6 +232,7 @@ class ExtractorViewModel internal constructor(
         } catch (_: Throwable) {
             // ignore
         }
+        HttpClients.invalidateCookieCache()
         _state.update { it.copy(interactiveBrowserUrl = null) }
         if (reExtractAfterClose && _state.value.inputText.isNotBlank()) {
             startExtract()
@@ -244,6 +246,7 @@ class ExtractorViewModel internal constructor(
         } catch (_: Throwable) {
             // ignore
         }
+        HttpClients.invalidateCookieCache()
         if (_state.value.downloadState !is DownloadState.Downloading) {
             DownloadBus.resetIfNotDownloading()
         }
@@ -264,10 +267,19 @@ class ExtractorViewModel internal constructor(
 
     fun clearLocalCookies() {
         try {
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
-            showToast("已清除本地 WebView 登录 Cookie")
+            val cookies = CookieManager.getInstance()
+            HttpClients.invalidateCookieCache()
+            cookies.removeAllCookies {
+                HttpClients.invalidateCookieCache()
+                try {
+                    cookies.flush()
+                    showToast("已清除本地 WebView 登录 Cookie")
+                } catch (_: Exception) {
+                    showToast("清除 Cookie 失败")
+                }
+            }
         } catch (_: Throwable) {
+            HttpClients.invalidateCookieCache()
             showToast("清除 Cookie 失败")
         }
     }
