@@ -1,19 +1,19 @@
 package com.videoextractor.app.a11y
 
-import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
-import androidx.test.espresso.Espresso.onView
-import androidx.test.espresso.UiController
-import androidx.test.espresso.ViewAction
-import androidx.test.espresso.accessibility.AccessibilityChecks
-import androidx.test.espresso.action.ViewActions.actionWithAssertions
-import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
-import androidx.test.espresso.matcher.ViewMatchers.isRoot
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.google.android.apps.common.testing.accessibility.framework.AccessibilityCheckPreset
+import com.google.android.apps.common.testing.accessibility.framework.AccessibilityCheckResult.AccessibilityCheckResultType.ERROR
+import com.google.android.apps.common.testing.accessibility.framework.Parameters
+import com.google.android.apps.common.testing.accessibility.framework.uielement.AccessibilityHierarchyAndroid
+import com.google.android.apps.common.testing.accessibility.framework.utils.contrast.BitmapImage
 import com.videoextractor.app.MainActivity
 import org.json.JSONArray
 import org.json.JSONObject
@@ -39,40 +39,65 @@ class MainActivityAtfTest {
     @Test
     fun flow1_initialAndEmptyInputErrorPassAtfAudit() {
         composeRule.onNodeWithText("公开视频提取").assertIsDisplayed()
-        auditCurrentScreen()
+        auditCurrentScreen("公开视频提取")
         recordCheck("atf-flow1-initial", "passed", "Initial MainActivity root passed ATF checks")
 
         // Trigger offline validation error (empty input -> local failure card, no network)
-        composeRule.onNodeWithText("提取视频").performClick()
-        composeRule.onNodeWithText("解析未成功").assertIsDisplayed()
-        composeRule.onNodeWithText("请先粘贴分享口令或视频链接").assertIsDisplayed()
-        auditCurrentScreen()
+        composeRule.onNodeWithText("提取视频").performScrollTo().performClick()
+        composeRule.onNodeWithText("解析未成功").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("请先粘贴分享口令或视频链接").performScrollTo().assertIsDisplayed()
+        auditCurrentScreen("解析未成功")
         recordCheck("atf-flow1-empty-error", "passed", "Empty-input inline error card passed ATF checks")
     }
 
     @Test
     fun flow2_clearAndCookiesActionKeepAccessibleHierarchy() {
-        composeRule.onNodeWithText("清空").assertIsDisplayed().performClick()
-        auditCurrentScreen()
+        composeRule.onNodeWithText("清空").performScrollTo().assertIsDisplayed().performClick()
+        auditCurrentScreen("清空")
         recordCheck("atf-flow2-clear", "passed", "Clear action kept accessible root hierarchy")
 
         composeRule.onNodeWithText("清除登录态").assertIsDisplayed().performClick()
-        auditCurrentScreen()
+        val confirmation = "已清除本地 WebView 登录 Cookie"
+        composeRule.waitUntil(timeoutMillis = 10_000) {
+            composeRule.onAllNodesWithText(confirmation).fetchSemanticsNodes().isNotEmpty()
+        }
+        auditCurrentScreen(confirmation)
         recordCheck("atf-flow2-cookies", "passed", "Clear cookies snackbar state passed ATF checks")
     }
 
-    private fun auditCurrentScreen() {
-        onView(isRoot()).perform(
-            actionWithAssertions(
-                object : ViewAction {
-                    override fun getConstraints() = isDisplayed()
-                    override fun getDescription() = "Audit the current screen with ATF"
-                    override fun perform(uiController: UiController, view: View) {
-                        uiController.loopMainThreadUntilIdle()
-                    }
-                },
-            ),
-        )
+    private fun AccessibilityNodeInfo.containsLabel(label: String): Boolean =
+        text?.contains(label) == true ||
+            (0 until childCount).any { getChild(it)?.containsLabel(label) == true }
+
+    private fun auditCurrentScreen(expectedText: String) {
+        composeRule.waitForIdle()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val automation = instrumentation.uiAutomation
+        val context = instrumentation.targetContext
+        // Compose controls are virtual accessibility nodes, not child Android Views.
+        // Wait for the accessibility service to observe this state before running ATF.
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            val root = automation.rootInActiveWindow
+            root?.packageName == context.packageName &&
+                root.containsLabel(expectedText)
+        }
+        val root = requireNotNull(automation.rootInActiveWindow)
+        check(root.packageName == context.packageName)
+        val hierarchy = AccessibilityHierarchyAndroid.newBuilder(root, context)
+            .setObtainCharacterLocations(true)
+            .build()
+        check(hierarchy.activeWindow.allViews.any { it.text?.toString()?.contains(expectedText) == true }) {
+            "ATF hierarchy missing the expected Compose label: $expectedText"
+        }
+        val parameters = Parameters().apply {
+            putScreenCapture(BitmapImage(requireNotNull(automation.takeScreenshot())))
+        }
+        val errors = AccessibilityCheckPreset.getAccessibilityHierarchyChecksForPreset(AccessibilityCheckPreset.LATEST)
+            .flatMap { it.runCheckOnHierarchy(hierarchy, null, parameters) }
+            .filter { it.type == ERROR }
+        check(errors.isEmpty()) {
+            errors.joinToString("\n") { "${it.sourceCheckClass.simpleName}: ${it.getMessage(java.util.Locale.US)}" }
+        }
     }
 
     companion object {
@@ -90,13 +115,8 @@ class MainActivityAtfTest {
 
         @JvmStatic
         @BeforeClass
-        fun enableAccessibilityChecks() {
+        fun resetReport() {
             checkResults.clear()
-            AccessibilityChecks.enable()
-                .setRunChecksFromRootView(true)
-                .setThrowExceptionFor(
-                    com.google.android.apps.common.testing.accessibility.framework.AccessibilityCheckResult.AccessibilityCheckResultType.ERROR
-                )
         }
 
         @JvmStatic

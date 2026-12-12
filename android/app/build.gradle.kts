@@ -72,6 +72,9 @@ android {
         unitTests {
             isReturnDefaultValues = true
             isIncludeAndroidResources = true
+            providers.environmentVariable("ROBOLECTRIC_SDK_DIR").orNull?.let { sdkDir ->
+                all { it.systemProperty("robolectric.dependency.dir", sdkDir) }
+            }
         }
     }
 
