@@ -10,6 +10,7 @@ from .config import BROWSER_TIMEOUT, CN_OVERALL_TIMEOUT, ENGINE_TIMEOUT, OVERALL
 from .cookies import current
 from .engines import load_engines
 from .network import blocked_result_url
+from .redaction import redact_exception, redact_text
 from .resources import BROWSER_ADMISSION, EXTRACT_PROCESS_WORK, ResourceBusy
 from .urls import (
     aweme_id_of, canonical_media_url, expand_share_url, is_cn_short_video,
@@ -63,6 +64,14 @@ def normalize_input(text: str) -> tuple[str | None, str | None]:
 
 def _stage_of(engine) -> int:
     return int(getattr(engine, "stage", CORE_STAGE))
+
+
+def _is_available(engine) -> bool:
+    try:
+        return bool(engine.available())
+    except Exception as exc:
+        log.warning("engine %s availability check failed: %s", getattr(engine, "name", "unknown"), redact_exception(exc))
+        return False
 
 
 def _matches(engine, url: str) -> bool:
@@ -153,7 +162,13 @@ async def _race(
                 except asyncio.CancelledError:
                     continue
                 except Exception as exc:
-                    errors.append(f"{name}: {str(exc)[:160]}")
+                    errors.append(f"{name}: {redact_exception(exc)}")
+                    continue
+                if not isinstance(result, dict):
+                    if result is None:
+                        errors.append(f"{name}: 失败")
+                    else:
+                        errors.append(f"{name}: 返回格式异常 ({type(result).__name__})")
                     continue
                 if result and result.get("blocked"):
                     winner = result
@@ -186,9 +201,9 @@ async def _race(
                     break
                 if result and result.get("needs_cookie"):
                     needs_cookie = True
-                    errors.append(f"{name}: {result.get('error') or '解析器提示需要登录'}")
+                    errors.append(f"{name}: {redact_text(result.get('error') or '解析器提示需要登录', max_len=160)}")
                 else:
-                    errors.append(f"{name}: {(result or {}).get('error', '失败')}")
+                    errors.append(f"{name}: {redact_text((result or {}).get('error') or '失败', max_len=160)}")
             if winner:
                 break
     finally:
@@ -215,7 +230,7 @@ def _usable_resolution(original: str, resolved: str, candidate: str) -> bool:
 
 
 async def extract_media(url: str) -> dict:
-    engines = [e for e in get_engines() if e.available()]
+    engines = [e for e in get_engines() if _is_available(e)]
     if not engines:
         return {"ok": False, "error": "没有可用的解析引擎"}
 
@@ -229,7 +244,7 @@ async def extract_media(url: str) -> dict:
     except ResourceBusy:
         return {"ok": False, "error": "服务繁忙，请稍后重试", "busy": True}
     except Exception as exc:
-        errors.append(f"短链展开: {str(exc)[:80]}")
+        errors.append(f"短链展开: {redact_exception(exc)}")
         resolved = url
 
     blocked = is_blocked(resolved)
@@ -258,9 +273,17 @@ async def extract_media(url: str) -> dict:
     named_browser = {"douyin-browser", "xianyu"}
     def classify_engines() -> tuple[list, list, list, list]:
         share = [e for e in engines if (e.name in named_share or _stage_of(e) <= SHARE_STAGE) and matches_any(e)]
-        browser = [e for e in engines if (e.name in named_browser or _stage_of(e) == BROWSER_STAGE) and matches_any(e)]
-        fallback = [e for e in engines if e.name in named_fallback and matches_any(e)]
-        assigned = set(share) | set(browser) | set(fallback)
+        share_set = set(share)
+        browser = [
+            e for e in engines
+            if e not in share_set and (e.name in named_browser or _stage_of(e) == BROWSER_STAGE) and matches_any(e)
+        ]
+        early_assigned = share_set | set(browser)
+        fallback = [
+            e for e in engines
+            if e not in early_assigned and (e.name in named_fallback or _stage_of(e) >= FALLBACK_STAGE) and matches_any(e)
+        ]
+        assigned = early_assigned | set(fallback)
         core = [e for e in engines if e not in assigned and matches_any(e)]
         return share, browser, fallback, core
 
@@ -281,11 +304,14 @@ async def extract_media(url: str) -> dict:
         if cn:
             first.extend(e for e in fallback if e not in first)
             first = [e for e in browser if e not in first] + first
-        first_budget = max(SHARE_TIMEOUT, WEBPARSER_MIN_S + 1.0)
-        if _has_engine(first, "douyin-browser"):
+        first_remaining = [e for e in first if e.name not in attempted]
+        first_budget = SHARE_TIMEOUT
+        if _has_engine(first_remaining, "webparser"):
+            first_budget = max(first_budget, WEBPARSER_MIN_S + 1.0)
+        if _has_engine(first_remaining, "douyin-browser"):
             first_budget = max(first_budget, BROWSER_MIN_S)
-        if first:
-            add(first, resolved, first_budget, "first")
+        if first_remaining:
+            add(first_remaining, resolved, first_budget, "first")
         if browser and not (cn and _has_engine(first, "douyin-browser")):
             add(browser, resolved, BROWSER_MIN_S, "browser")
         xianyu_only = (is_xianyu(url) or is_xianyu(resolved)) and _has_engine(browser, "xianyu")
@@ -373,7 +399,7 @@ async def extract_media(url: str) -> dict:
         )
         return {
             "ok": False,
-            "error": detail[:400],
+            "error": redact_text(detail, max_len=400),
             "needs_cookie": True,
             "platform": platform_of(resolved),
             "hint": hint,
@@ -387,4 +413,4 @@ async def extract_media(url: str) -> dict:
         "分享短链未能展开，请重试或粘贴平台内的视频详情页链接"
         if is_share_url(resolved) else "所有引擎均未能解析"
     )
-    return {"ok": False, "error": detail[:400], "platform": platform_of(resolved)}
+    return {"ok": False, "error": redact_text(detail, max_len=400), "platform": platform_of(resolved)}

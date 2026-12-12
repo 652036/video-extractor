@@ -132,7 +132,11 @@ def _worker_loop(conn) -> None:
             except BaseException as exc:
                 dirty = threading.active_count() > 1 or isinstance(exc, (KeyboardInterrupt, SystemExit))
                 try:
-                    conn.send(("error", f"{type(exc).__name__}: {exc}", dirty))
+                    from .redaction import redact_text
+
+                    safe_msg = redact_text(str(exc), max_len=240)
+                    payload = f"{type(exc).__name__}: {safe_msg}" if safe_msg else type(exc).__name__
+                    conn.send(("error", payload, dirty))
                 except BaseException:
                     break
                 if dirty:

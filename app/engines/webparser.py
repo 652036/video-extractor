@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..network import policy_client
+from ..redaction import redact_exception, redact_text
 from ..urls import is_douyin, is_kuaishou
 from ..util import hostname_of, platform_of
 
@@ -175,7 +176,7 @@ def _ok(url: str, *, title: str | None, direct: str, key: str) -> dict:
 
 
 def _fail(key: str, msg: str) -> dict:
-    return {"ok": False, "error": f"webparser/{key}: {msg}"[:240]}
+    return {"ok": False, "error": f"webparser/{key}: {redact_text(msg, max_len=160)}"[:240]}
 
 
 def _json_or_none(resp: httpx.Response) -> Any:
@@ -191,11 +192,11 @@ def _try_17change(url: str) -> dict:
         with policy_client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
             resp = client.post(PARSE_17, json=body, headers=_sign_17(body))
     except Exception as exc:
-        return _fail("17change", str(exc)[:160])
+        return _fail("17change", redact_exception(exc))
     if not 200 <= resp.status_code < 300:
         return _fail("17change", f"HTTP {resp.status_code}")
     payload = _json_or_none(resp)
-    log.info("webparser 17change status=%s body=%s", resp.status_code, (resp.text or "")[:240])
+    log.info("webparser 17change status=%s", resp.status_code)
     if not isinstance(payload, dict):
         return _fail("17change", f"非 JSON ({resp.status_code})")
     code = payload.get("code")
@@ -221,12 +222,11 @@ def _try_evil0ctal(url: str) -> dict:
         with policy_client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
             resp = client.get(EVIL_HYBRID, params=params, headers=headers)
     except Exception as exc:
-        return _fail("douyin.wtf", str(exc)[:160])
+        return _fail("douyin.wtf", redact_exception(exc))
     if not 200 <= resp.status_code < 300:
         return _fail("douyin.wtf", f"HTTP {resp.status_code}")
     payload = _json_or_none(resp)
-    snippet = (resp.text or "")[:240]
-    log.info("webparser douyin.wtf status=%s body=%s", resp.status_code, snippet)
+    log.info("webparser douyin.wtf status=%s", resp.status_code)
     if resp.status_code == 429:
         return _fail("douyin.wtf", "rate limited")
     if not isinstance(payload, dict):
@@ -253,11 +253,11 @@ def _try_yujn(url: str) -> dict:
         with policy_client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
             resp = client.get(YUJN_DY, params={"msg": url}, headers=headers)
     except Exception as exc:
-        return _fail("yujn", str(exc)[:160])
+        return _fail("yujn", redact_exception(exc))
     if not 200 <= resp.status_code < 300:
         return _fail("yujn", f"HTTP {resp.status_code}")
     payload = _json_or_none(resp)
-    log.info("webparser yujn status=%s body=%s", resp.status_code, (resp.text or "")[:240])
+    log.info("webparser yujn status=%s", resp.status_code)
     if not isinstance(payload, dict):
         return _fail("yujn", f"非 JSON ({resp.status_code})")
     if payload.get("code") not in (200, "200", 0, "0", 1, "1", "ok", "OK", None) or payload.get("success") is False:
@@ -278,11 +278,11 @@ def _try_tenapi(url: str) -> dict:
         with policy_client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
             resp = client.post(TENAPI_V2, data={"url": url}, headers=headers)
     except Exception as exc:
-        return _fail("tenapi", str(exc)[:160])
+        return _fail("tenapi", redact_exception(exc))
     if not 200 <= resp.status_code < 300:
         return _fail("tenapi", f"HTTP {resp.status_code}")
     payload = _json_or_none(resp)
-    log.info("webparser tenapi status=%s body=%s", resp.status_code, (resp.text or "")[:180])
+    log.info("webparser tenapi status=%s", resp.status_code)
     if not isinstance(payload, dict):
         return _fail("tenapi", f"非 JSON ({resp.status_code})")
     code = payload.get("code")
