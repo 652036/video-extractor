@@ -14,10 +14,11 @@ import yt_dlp
 from fastapi.testclient import TestClient
 from yt_dlp.utils import DownloadError
 
-from app.config import COOKIE_UPLOAD_DIR
+from app.config import COOKIE_UPLOAD_DIR, get_allowed_hosts, parse_host_header
 from app.cookies import MAX_COOKIE_FILE_BYTES, resolve_local_path, save_uploaded_cookies
 from app.download import _cleanup_stem, materialize
 from app.engines.sharepage import _media_urls, _parse_kuaishou_html
+from app import preview as preview_mod
 from app.engines.ytdlp import (
     YtDlpEngine,
     _DownloadBudget,
@@ -26,9 +27,8 @@ from app.engines.ytdlp import (
 )
 from app.extract import extract_media
 from app.jobs import Job, JobStore
-from app.main import MAX_PARSE_BODY_BYTES, _download_range, app
+from app.main import MAX_PARSE_BODY_BYTES, _download_range, app, reject_cross_origin_work
 from app.network import BlockedUrlError, blocked_result_url, policy_async_client, policy_client
-from app import preview as preview_mod
 from app.preview import _bounded_range, _local_range
 from app.resources import CapacityLimiter, ProcessWork, SlidingWindowRateLimiter
 from app.urls import aweme_id_of, is_douyin, is_kuaishou, photo_id_of, ytdlp_url
@@ -335,12 +335,14 @@ def test_ytdlp_extract_offline_preview_and_merge_classification(monkeypatch):
     assert split_with_muxed["ok"] is True
     assert split_with_muxed["needs_merge"] is True
     assert split_with_muxed["preview_direct_url"] == "https://media.test/muxed360.mp4"
-    assert split_with_muxed["http_headers"] == {"Referer": "https://example.test/"}
+    assert split_with_muxed["http_headers"] == {}
+    assert split_with_muxed["preview_http_headers"] == {"Referer": "https://example.test/"}
 
     # 3. HLS primary selects progressive MP4 preview while keeping manifest in direct_url
     hls_with_prog = run_with_info(
         {
             "title": "HLS Primary",
+            "http_headers": {"Authorization": "Bearer synthetic"},
             "url": "https://media.test/master.m3u8",
             "ext": "mp4",
             "protocol": "m3u8_native",
@@ -356,6 +358,8 @@ def test_ytdlp_extract_offline_preview_and_merge_classification(monkeypatch):
     assert hls_with_prog["needs_merge"] is True
     assert hls_with_prog["direct_url"] == "https://media.test/master.m3u8"
     assert hls_with_prog["preview_direct_url"] == "https://media.test/prog720.mp4"
+    assert hls_with_prog["http_headers"] == {"Authorization": "Bearer synthetic"}
+    assert hls_with_prog["preview_http_headers"] == {}
 
     # 4. Genuinely silent source keeps needs_merge=False and remains previewable
     silent = run_with_info(
@@ -468,7 +472,7 @@ def test_preview_endpoint_merge_guards_and_local_fallback(monkeypatch, tmp_path:
             assert r2.status_code == 415
 
             r3 = client.get(f"/api/preview?job={job_muxed.id}")
-            assert r3.status_code == 206
+            assert r3.status_code == 200
             assert r3.content == mp4_bytes
             assert seen_urls == ["https://media.test/muxed360.mp4"]
 
@@ -1134,3 +1138,209 @@ def test_cleanup_stem_uses_literal_prefix(tmp_path: Path, monkeypatch):
     assert canary.exists()
     assert gitkeep.exists()
     assert similar_other.exists()
+
+
+def test_parse_host_header_and_allowed_hosts_config(monkeypatch):
+    assert parse_host_header("127.0.0.1") == "127.0.0.1"
+    assert parse_host_header("127.0.0.1:8787") == "127.0.0.1"
+    assert parse_host_header("LOCALHOST:8787") == "localhost"
+    assert parse_host_header("[::1]") == "::1"
+    assert parse_host_header("[::1]:8787") == "::1"
+    assert parse_host_header("[0:0:0:0:0:0:0:1]:8787") == "::1"
+
+    for bad in (
+        None,
+        "",
+        "   ",
+        "[::1]invalid:8787",
+        "127.0.0.1:",
+        "127.0.0.1:abc",
+        "127.0.0.1:99999",
+        "127.0.0.1:0",
+        "::1",
+        "127.0.0.1@attacker.example",
+        "127.0.0.1/path",
+        "127.0.0.1 evil.example",
+        "*",
+        "*.localhost",
+    ):
+        assert parse_host_header(bad) is None, f"expected {bad!r} to be rejected"
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.delenv("VIDEO_EXTRACTOR_HOST", raising=False)
+    monkeypatch.delenv("VIDEO_EXTRACTOR_ALLOWED_HOSTS", raising=False)
+    default_hosts = get_allowed_hosts()
+    assert default_hosts == frozenset({"127.0.0.1", "localhost", "::1"})
+    assert "testserver" not in default_hosts
+
+    monkeypatch.setenv("VIDEO_EXTRACTOR_HOST", "0.0.0.0")
+    assert get_allowed_hosts() == frozenset({"127.0.0.1", "localhost", "::1"})
+
+    monkeypatch.setenv("VIDEO_EXTRACTOR_HOST", "::")
+    assert get_allowed_hosts() == frozenset({"127.0.0.1", "localhost", "::1"})
+
+    monkeypatch.setenv("VIDEO_EXTRACTOR_HOST", "192.168.1.50")
+    monkeypatch.setenv("VIDEO_EXTRACTOR_ALLOWED_HOSTS", "nas.local, *, [fd00::1]:8787, 10.0.0.5")
+    assert get_allowed_hosts() == frozenset(
+        {"127.0.0.1", "localhost", "::1", "192.168.1.50", "nas.local", "fd00::1", "10.0.0.5"}
+    )
+
+
+def test_dns_rebinding_matching_host_and_origin_rejected(monkeypatch):
+    called = False
+
+    async def fail_if_called(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("_parse_core must not be called for disallowed Host")
+
+    monkeypatch.setattr("app.main._parse_core", fail_if_called)
+
+    with TestClient(app, base_url="http://127.0.0.1:8787") as client:
+        resp = client.post(
+            "/api/parse",
+            headers={
+                "Host": "rebind-canary.example:8787",
+                "Origin": "http://rebind-canary.example:8787",
+            },
+            json={"url": "https://www.netflix.com/title/123"},
+        )
+        assert resp.status_code in (400, 403)
+        assert resp.json()["ok"] is False
+        assert called is False
+
+        health_resp = client.get(
+            "/api/health",
+            headers={"Host": "rebind-canary.example:8787"},
+        )
+        assert health_resp.status_code == 400
+
+    # Defense-in-depth: reject_cross_origin_work itself must not trust non-allowlisted Host
+    from starlette.requests import Request
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/parse",
+        "raw_path": b"/api/parse",
+        "query_string": b"",
+        "headers": [
+            (b"host", b"rebind-canary.example:8787"),
+            (b"origin", b"http://rebind-canary.example:8787"),
+        ],
+    }
+    direct_called = False
+
+    async def next_handler(_req):
+        nonlocal direct_called
+        direct_called = True
+        raise AssertionError("call_next must not run")
+
+    direct_resp = asyncio.run(reject_cross_origin_work(Request(scope), next_handler))
+    assert direct_resp.status_code == 403
+    assert direct_called is False
+
+
+def test_sec_fetch_site_cross_site_rejected_without_origin():
+    with TestClient(app, base_url="http://127.0.0.1:8787") as client:
+        dl_resp = client.get(
+            "/api/download?job=12345678",
+            headers={"Host": "127.0.0.1:8787", "Sec-Fetch-Site": "cross-site"},
+        )
+        assert dl_resp.status_code == 403
+        assert dl_resp.json()["ok"] is False
+
+        preview_resp = client.get(
+            "/api/preview?job=12345678",
+            headers={"Host": "127.0.0.1:8787", "Sec-Fetch-Site": "cross-site"},
+        )
+        assert preview_resp.status_code == 403
+        assert preview_resp.json()["ok"] is False
+
+        parse_resp = client.post(
+            "/api/parse",
+            headers={"Host": "127.0.0.1:8787", "Sec-Fetch-Site": "cross-site"},
+            json={"url": "https://www.netflix.com/title/123"},
+        )
+        assert parse_resp.status_code == 403
+        assert parse_resp.json()["ok"] is False
+
+
+def test_valid_loopback_and_configured_hosts_allowed(monkeypatch):
+    with TestClient(app, base_url="http://127.0.0.1:8787") as client:
+        for host, origin, extra in (
+            ("127.0.0.1:8787", "http://127.0.0.1:8787", {"Sec-Fetch-Site": "same-origin"}),
+            ("localhost:9999", "http://localhost:9999", {"Sec-Fetch-Site": "same-origin"}),
+            ("[::1]:8787", "http://[::1]:8787", {}),
+            ("127.0.0.1:8787", None, {}),
+        ):
+            headers = {"Host": host, **extra}
+            if origin is not None:
+                headers["Origin"] = origin
+            resp = client.post(
+                "/api/parse",
+                headers=headers,
+                json={"url": "https://www.netflix.com/title/123"},
+            )
+            assert resp.status_code == 200, f"failed for host={host}, origin={origin}"
+            assert "Netflix" in resp.json()["error"]
+
+        monkeypatch.setenv("VIDEO_EXTRACTOR_ALLOWED_HOSTS", "lan-box.local")
+        lan_ok = client.post(
+            "/api/parse",
+            headers={
+                "Host": "lan-box.local:8787",
+                "Origin": "http://lan-box.local:8787",
+                "Sec-Fetch-Site": "same-origin",
+            },
+            json={"url": "https://www.netflix.com/title/123"},
+        )
+        assert lan_ok.status_code == 200
+
+        monkeypatch.setenv("VIDEO_EXTRACTOR_HOST", "0.0.0.0")
+        monkeypatch.delenv("VIDEO_EXTRACTOR_ALLOWED_HOSTS", raising=False)
+        wildcard_reject = client.post(
+            "/api/parse",
+            headers={
+                "Host": "attacker.example:8787",
+                "Origin": "http://attacker.example:8787",
+            },
+            json={"url": "https://www.netflix.com/title/123"},
+        )
+        assert wildcard_reject.status_code == 400
+
+
+def test_duplicate_or_missing_host_header_rejected():
+    async def run_asgi(headers: list[tuple[bytes, bytes]]) -> int:
+        status_code = 0
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/health",
+            "raw_path": b"/api/health",
+            "query_string": b"",
+            "headers": headers,
+        }
+        await app(scope, receive, send)
+        return status_code
+
+    assert asyncio.run(run_asgi([])) == 400
+    assert (
+        asyncio.run(
+            run_asgi([(b"host", b"127.0.0.1:8787"), (b"host", b"attacker.example:8787")])
+        )
+        == 400
+    )

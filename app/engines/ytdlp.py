@@ -10,6 +10,7 @@ import yt_dlp
 
 from ..config import UA
 from ..cookies import current, ytdlp_cookie_opts
+from ..redaction import redact_text
 from ..util import is_hls, looks_like_login_error, platform_of
 
 
@@ -97,10 +98,10 @@ class YtDlpEngine:
         has_audio_in_formats = _formats_have_audio(formats)
         video_only_with_audio_available = (
             not _is_none_codec(vcodec)
-            and _is_none_codec(acodec)
-            and has_audio_in_formats
+            and ((_is_none_codec(acodec) and has_audio_in_formats)
+                 or (not _has_codec(acodec) and _formats_have_separate_audio(formats)))
         )
-        audio_only = _has_codec(acodec) and _is_none_codec(vcodec)
+        audio_only = _is_none_codec(vcodec)
         non_progressive = _is_non_progressive(direct, fmt, info)
         needs_merge = bool(
             (not direct)
@@ -111,9 +112,7 @@ class YtDlpEngine:
         )
         http_headers = _extract_headers(fmt, info, req_formats)
         if needs_merge:
-            p_url, p_headers = _pick_preview_format(formats)
-            preview_direct = p_url
-            preview_headers = p_headers if (p_url and p_headers) else http_headers
+            preview_direct, preview_headers = _pick_preview_format(formats)
         else:
             preview_direct = direct
             preview_headers = http_headers
@@ -135,7 +134,8 @@ class YtDlpEngine:
             "platform": platform_of(url, ie),
             "direct_url": direct,
             "preview_direct_url": preview_direct,
-            "http_headers": preview_headers,
+            "http_headers": http_headers,
+            "preview_http_headers": preview_headers,
             "needs_merge": needs_merge,
             "page_url": url,
         }
@@ -264,8 +264,13 @@ def _is_non_progressive(url: str | None, fmt: dict | None = None, info: dict | N
     if isinstance(url, str) and url:
         if is_hls(url):
             return True
-        path = (urlparse(url).path or "").lower()
-        if ".mpd" in path or path.endswith(".m3u8"):
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            return True
+        if parsed.scheme not in _PROGRESSIVE_PROTOCOLS or not parsed.hostname:
+            return True
+        if parsed.path.lower().endswith((".mpd", ".m3u8")):
             return True
     proto = ""
     ext = ""
@@ -308,7 +313,7 @@ def _pick_preview_format(formats: list) -> tuple[str | None, dict[str, str]]:
             continue
         if _is_non_progressive(u, f):
             continue
-        ext = (f.get("ext") or "").strip().lower().lstrip(".")
+        ext = str(f.get("ext") or "").strip().lower().lstrip(".")
         is_mp4 = 1 if ext in {"mp4", "m4v"} else (0 if ext == "webm" else -1)
         if is_mp4 < 0:
             continue
@@ -326,7 +331,10 @@ def _pick_preview_format(formats: list) -> tuple[str | None, dict[str, str]]:
             tier = 0
         else:
             continue
-        height = int(f.get("height") or 0)
+        try:
+            height = int(f.get("height") or 0)
+        except (TypeError, ValueError, OverflowError):
+            height = 0
         score = (tier, is_mp4, height)
         if score > best_score:
             best_score = score
@@ -342,4 +350,4 @@ def _short_err(msg: str) -> str:
     line = msg.strip().splitlines()[-1] if msg.strip() else "yt-dlp 解析失败"
     if "ERROR:" in line:
         line = line.split("ERROR:", 1)[-1].strip()
-    return line[:240]
+    return redact_text(line, max_len=240)

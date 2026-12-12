@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 import logging
 from pathlib import Path
+import stat
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -14,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
-from .config import DOWNLOAD_TIMEOUT, MAX_PREVIEW_BYTES, PREVIEW_TIMEOUT
+from .config import DOWNLOAD_TIMEOUT, MAX_PREVIEW_BYTES, MAX_PREVIEW_STREAMS, PREVIEW_TIMEOUT
 from .cookies import CookieOpts, httpx_cookie_jar
 from .download import _dl_headers
 from .jobs import STORE
@@ -27,41 +31,142 @@ log = logging.getLogger("video_extractor")
 router = APIRouter()
 
 _TIMEOUT = httpx.Timeout(connect=20.0, read=DOWNLOAD_TIMEOUT, write=30.0, pool=20.0)
-# A per-preview client has one active upstream stream; retain only one idle hop.
-_LIMITS = httpx.Limits(max_connections=2, max_keepalive_connections=1)
+_LIMITS = httpx.Limits(
+    max_connections=MAX_PREVIEW_STREAMS * 2,
+    max_keepalive_connections=MAX_PREVIEW_STREAMS,
+    keepalive_expiry=30.0,
+)
+_MAX_REDIRECTS = 20
 _UNSUPPORTED = {"ok": False, "error": "该格式暂不支持预览"}
 _ACTIVE_PREVIEWS: set[_PreviewTransfer] = set()
+_CLIENT: httpx.AsyncClient | None = None
 
 
-def _new_client(opts: CookieOpts) -> httpx.AsyncClient:
-    # Each request owns its jar, including cookies received in redirects. Never let
-    # an authenticated preview or a CDN's Set-Cookie affect another job/request.
-    cookies = httpx.Cookies(httpx_cookie_jar(opts))
+class _NoStoreCookiePolicy(DefaultCookiePolicy):
+    """Prevent the shared preview client from storing or sending any cookies."""
 
-    async def apply_cookie_scope(request: httpx.Request) -> None:
-        # HTTPX rebuilds redirect cookies without the strict host-only policy.
-        # The original jar also preserves same-host path and Secure restrictions.
-        request.headers.pop("Cookie", None)
-        cookies.set_cookie_header(request)
+    def set_ok(self, cookie, request) -> bool:
+        return False
 
-    return policy_async_client(
-        follow_redirects=True,
-        timeout=_TIMEOUT,
-        limits=_LIMITS,
-        cookies=cookies.jar,
-        event_hooks={"request": [apply_cookie_scope]},
+    def return_ok(self, cookie, request) -> bool:
+        return False
+
+
+def _get_client() -> httpx.AsyncClient:
+    global _CLIENT
+    if _CLIENT is None or _CLIENT.is_closed:
+        _CLIENT = policy_async_client(
+            follow_redirects=False,
+            timeout=_TIMEOUT,
+            limits=_LIMITS,
+            cookies=CookieJar(policy=_NoStoreCookiePolicy()),
+        )
+    return _CLIENT
+
+
+def _default_port(url: httpx.URL) -> int | None:
+    if url.port is not None:
+        return url.port
+    if url.scheme == "http":
+        return 80
+    if url.scheme == "https":
+        return 443
+    return None
+
+
+def _same_origin(first: httpx.URL, second: httpx.URL) -> bool:
+    return (
+        first.scheme == second.scheme
+        and first.host == second.host
+        and _default_port(first) == _default_port(second)
     )
 
 
+def _is_https_upgrade(source: httpx.URL, target: httpx.URL) -> bool:
+    return (
+        source.scheme == "http"
+        and target.scheme == "https"
+        and source.host == target.host
+        and _default_port(source) == 80
+        and _default_port(target) == 443
+    )
+
+
+def _resolve_redirect_url(request: httpx.Request, response: httpx.Response) -> httpx.URL:
+    location = response.headers["location"]
+    next_url = httpx.URL(location)
+    if next_url.scheme and not next_url.host:
+        next_url = next_url.copy_with(host=request.url.host)
+    if next_url.is_relative_url:
+        next_url = request.url.join(next_url)
+    if request.url.fragment and not next_url.fragment:
+        next_url = next_url.copy_with(fragment=request.url.fragment)
+    if next_url.scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported redirect scheme: {next_url.scheme}")
+    return next_url
+
+
+def _redirect_headers(request: httpx.Request, next_url: httpx.URL) -> httpx.Headers:
+    headers = httpx.Headers(request.headers)
+    if not _same_origin(request.url, next_url):
+        if not _is_https_upgrade(request.url, next_url):
+            allowed = {"accept", "accept-encoding", "accept-language", "range", "referer", "user-agent"}
+            headers = httpx.Headers([(key, value) for key, value in headers.multi_items() if key in allowed])
+            referer = headers.pop("Referer", None)
+            if referer:
+                with suppress(httpx.InvalidURL):
+                    referer_url = httpx.URL(referer)
+                    if referer_url.scheme in {"http", "https"} and referer_url.host:
+                        headers["Referer"] = str(httpx.URL(
+                            scheme=referer_url.scheme, host=referer_url.host, port=referer_url.port, path="/"
+                        ))
+        headers.pop("Host", None)
+    headers.pop("Cookie", None)
+    return headers
+
+
+async def _open_upstream(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    cookies: httpx.Cookies,
+) -> httpx.Response:
+    current_url: str | httpx.URL = url
+    current_headers = httpx.Headers(headers)
+    for _ in range(_MAX_REDIRECTS + 1):
+        current_headers.pop("Cookie", None)
+        req = client.build_request("GET", current_url, headers=current_headers)
+        req.headers.pop("Cookie", None)
+        cookies.set_cookie_header(req)
+        resp = await client.send(req, stream=True, follow_redirects=False)
+        if not resp.has_redirect_location:
+            return resp
+        try:
+            cookies.extract_cookies(resp)
+            next_url = _resolve_redirect_url(req, resp)
+            current_headers = _redirect_headers(req, next_url)
+            current_url = next_url
+        finally:
+            with anyio.CancelScope(shield=True):
+                await resp.aclose()
+    raise httpx.TooManyRedirects(f"Exceeded {_MAX_REDIRECTS} redirects")
+
+
 class _PreviewTransfer:
-    """One preview owns its upstream connection and admission lease until closed."""
+    """One preview owns its upstream response stream and admission lease until closed."""
 
     def __init__(self, lease) -> None:
         self.lease = lease
-        self.client: httpx.AsyncClient | None = None
         self.response: httpx.Response | None = None
         self.closed = False
         _ACTIVE_PREVIEWS.add(self)
+
+    async def attach_response(self, response: httpx.Response) -> None:
+        if self.closed:
+            with anyio.CancelScope(shield=True):
+                await response.aclose()
+            raise httpx.RequestError("Preview transfer closed during upstream open")
+        self.response = response
 
     async def close(self) -> None:
         if self.closed:
@@ -71,32 +176,36 @@ class _PreviewTransfer:
             # Starlette cancels the response task group on browser disconnect.
             # Cleanup must still finish under that cancelled scope.
             with anyio.CancelScope(shield=True):
-                try:
-                    if self.response is not None:
-                        await self.response.aclose()
-                finally:
-                    if self.client is not None:
-                        await self.client.aclose()
+                if self.response is not None:
+                    await self.response.aclose()
         finally:
             self.lease.release()
             _ACTIVE_PREVIEWS.discard(self)
 
 
-class _PreviewStreamingResponse(StreamingResponse):
+class ManagedStreamingResponse(StreamingResponse):
     async def __call__(self, scope, receive, send) -> None:
         try:
             await super().__call__(scope, receive, send)
         finally:
-            # Background tasks alone are skipped if sending response headers fails
-            # or the response is cancelled before its iterator starts.
-            if self.background is not None:
-                with anyio.CancelScope(shield=True):
-                    await self.background()
+            # A send failure can leave the iterator suspended at its last yield.
+            with anyio.CancelScope(shield=True):
+                try:
+                    close = getattr(self.body_iterator, "aclose", None)
+                    if close is not None:
+                        await close()
+                finally:
+                    if self.background is not None:
+                        await self.background()
 
 
 async def close_client() -> None:
-    """Keep the app shutdown hook while closing individually owned previews."""
+    """Close active preview transfers and tear down the shared preview client."""
+    global _CLIENT
     await asyncio.gather(*(transfer.close() for transfer in tuple(_ACTIVE_PREVIEWS)), return_exceptions=True)
+    client, _CLIENT = _CLIENT, None
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 def _media_type(upstream: str | None, ext: str | None) -> str:
@@ -126,12 +235,17 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
         raise HTTPException(429, "预览连接过多，请稍后重试")
 
     # Serve already-downloaded local file directly (supports Range/seeking even for merged DASH/HLS).
+    total: int | None = None
     try:
-        if item.filepath and Path(item.filepath).is_file() and Path(item.filepath).stat().st_size > 0:
-            return _local_response(Path(item.filepath), request, item.ext, lease)
+        if item.filepath:
+            local_path = Path(item.filepath)
+            total = await anyio.to_thread.run_sync(_probe_local_file, local_path)
+            if total is not None:
+                return _local_response(local_path, total, request, item.ext, lease)
     except ValueError as exc:
         lease.release()
-        raise HTTPException(416, str(exc)) from exc
+        err_headers = {"Content-Range": f"bytes */{total}"} if total is not None else None
+        raise HTTPException(416, str(exc), headers=err_headers) from exc
     except BaseException:
         lease.release()
         raise
@@ -142,20 +256,19 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
         extra = item.extra or {}
         if extra.get("preview_available") is False:
             return JSONResponse(_UNSUPPORTED, status_code=415)
-        target_url = extra.get("preview_direct_url") if item.needs_merge else (extra.get("preview_direct_url") or item.direct_url)
-        if (
-            not target_url
-            or not str(target_url).startswith("http")
-            or is_hls(target_url)
-            or ".mpd" in (urlsplit(str(target_url)).path or "").lower()
-        ):
+        target_url = extra.get("preview_direct_url") or (None if item.needs_merge else item.direct_url)
+        if not isinstance(target_url, str) or is_hls(target_url):
             return JSONResponse(_UNSUPPORTED, status_code=415)
         try:
-            ensure_allowed_url(str(target_url))
+            parsed = urlsplit(target_url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.path.lower().endswith(".mpd"):
+                return JSONResponse(_UNSUPPORTED, status_code=415)
+            ensure_allowed_url(target_url)
         except ValueError as exc:
             raise HTTPException(403, str(exc)) from exc
 
-        headers = _dl_headers(target_url, item.page_url, extra_headers=extra.get("http_headers"))
+        extra_headers = extra.get("http_headers") if target_url == item.direct_url else extra.get("preview_http_headers")
+        headers = _dl_headers(target_url, item.page_url, extra_headers=extra_headers)
         headers["Accept-Encoding"] = "identity"
         rng = request.headers.get("range")
         if request.method == "HEAD" and not rng:
@@ -173,20 +286,40 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
         )
         started = time.monotonic()
         try:
-            transfer.client = _new_client(opts)
-            req = transfer.client.build_request("GET", target_url, headers=headers)
-            transfer.response = await asyncio.wait_for(transfer.client.send(req, stream=True), timeout=PREVIEW_TIMEOUT)
+            if opts.cookiefile:
+                jar = await asyncio.to_thread(httpx_cookie_jar, opts)
+            else:
+                jar = httpx_cookie_jar(CookieOpts())
+            cookies = httpx.Cookies(jar)
+            client = _get_client()
+            response = await asyncio.wait_for(
+                _open_upstream(client, str(target_url), headers, cookies),
+                timeout=PREVIEW_TIMEOUT,
+            )
+            await transfer.attach_response(response)
         except Exception as exc:
             log.warning("preview upstream open failed job=%s error_type=%s", job, type(exc).__name__)
             raise HTTPException(502, "预览失败") from exc
         resp = transfer.response
+
+        if resp.status_code == 416:
+            content_range = resp.headers.get("content-range", "")
+            if request.method == "HEAD" and not rng and content_range.strip().lower() == "bytes */0":
+                return Response(
+                    media_type=_media_type(resp.headers.get("content-type"), item.ext),
+                    headers={"Content-Length": "0", "Accept-Ranges": "bytes", "Cache-Control": "no-store"},
+                )
+            err_headers = {}
+            if resp.headers.get("content-range"):
+                err_headers["Content-Range"] = resp.headers["content-range"]
+            raise HTTPException(416, "字节范围超出文件大小", headers=err_headers or None)
 
         if resp.status_code >= 400:
             log.warning("preview upstream status=%s job=%s", resp.status_code, job)
             raise HTTPException(502, "预览失败")
 
         declared = resp.headers.get("content-length")
-        if declared and declared.isdigit() and int(declared) > MAX_PREVIEW_BYTES:
+        if request.method != "HEAD" and declared and declared.isdigit() and int(declared) > MAX_PREVIEW_BYTES:
             raise HTTPException(502, "预览响应超过单次传输上限")
 
         status = 206 if resp.status_code == 206 else 200
@@ -203,13 +336,26 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
 
         if request.method == "HEAD":
             # If we probed with Range: bytes=0-0, derive full Content-Length from Content-Range.
-            if not rng and resp.headers.get("content-range") and "/" in resp.headers["content-range"]:
-                total = resp.headers["content-range"].rsplit("/", 1)[-1].strip()
-                if total.isdigit():
-                    out["Content-Length"] = total
+            if not rng and resp.status_code == 206:
+                content_range = _parse_content_range(resp.headers.get("content-range"))
+                if content_range is not None:
+                    out["Content-Length"] = str(content_range[2])
+                else:
+                    out.pop("Content-Length", None)
                 out.pop("Content-Range", None)
                 status = 200
-            return Response(status_code=status, media_type=media, headers=out)
+            response = Response(status_code=status, media_type=media, headers=out)
+            if "Content-Length" not in out and "content-length" in response.headers:
+                del response.headers["content-length"]
+            return response
+
+        if request.method == "GET" and not rng and status == 206:
+            parsed = _parse_content_range(resp.headers.get("content-range"))
+            if parsed is not None:
+                start, end, total_size = parsed
+                if start == 0 and end == total_size - 1:
+                    status = 200
+                    out.pop("Content-Range", None)
 
         async def body():
             sent = 0
@@ -229,7 +375,7 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
             finally:
                 await transfer.close()
 
-        response = _PreviewStreamingResponse(
+        response = ManagedStreamingResponse(
             body(),
             status_code=status,
             media_type=media,
@@ -266,8 +412,102 @@ def _bounded_range(raw: str | None) -> str:
     return f"bytes={start}-{min(requested_end, start + MAX_PREVIEW_BYTES - 1)}"
 
 
-def _local_response(path: Path, request: Request, ext: str | None, lease):
-    total = path.stat().st_size
+def _parse_content_range(raw: str | None) -> tuple[int, int, int] | None:
+    """Parse 'bytes <start>-<end>/<total>' into (start, end, total), or None if invalid/unknown."""
+    if not raw or not raw.isascii():
+        return None
+    text = raw.strip()
+    if not text.lower().startswith("bytes "):
+        return None
+    spec = text[6:].strip()
+    if "/" not in spec:
+        return None
+    range_part, total_part = (part.strip() for part in spec.split("/", 1))
+    if "-" not in range_part or not total_part.isdigit():
+        return None
+    start_part, end_part = (part.strip() for part in range_part.split("-", 1))
+    if not start_part.isdigit() or not end_part.isdigit():
+        return None
+    try:
+        start, end, total = int(start_part), int(end_part), int(total_part)
+    except ValueError:
+        return None
+    if total <= 0 or start > end or end >= total:
+        return None
+    return start, end, total
+
+
+def _probe_local_file(path: Path) -> int | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+        return None
+    return st.st_size
+
+
+async def stream_local_file(
+    path: Path,
+    start: int,
+    length: int,
+    timeout: float,
+    lease,
+    chunk_size: int = 64 * 1024,
+):
+    deadline = time.monotonic() + timeout
+    remaining = length
+    holder: list = []
+    closed = False
+    lock = threading.Lock()
+
+    def _open_and_seek():
+        fh = path.open("rb")
+        try:
+            fh.seek(start)
+        except BaseException:
+            fh.close()
+            raise
+        with lock:
+            if closed:
+                fh.close()
+                return None
+            holder.append(fh)
+        return fh
+
+    def _read_chunk(size: int) -> bytes:
+        with lock:
+            if closed or not holder:
+                return b""
+            return holder[0].read(size)
+
+    def _close_handle() -> None:
+        nonlocal closed
+        with lock:
+            closed = True
+            fh_to_close = holder.pop() if holder else None
+            if fh_to_close is not None:
+                fh_to_close.close()
+
+    try:
+        fh = await anyio.to_thread.run_sync(_open_and_seek)
+        if fh is None:
+            return
+        while remaining > 0 and time.monotonic() < deadline:
+            chunk = await anyio.to_thread.run_sync(_read_chunk, min(chunk_size, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+    finally:
+        try:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(_close_handle)
+        finally:
+            lease.release()
+
+
+def _local_response(path: Path, total: int, request: Request, ext: str | None, lease):
     raw = request.headers.get("range")
     media = _media_type(None, path.suffix or ext)
     if request.method == "HEAD" and raw is None:
@@ -298,23 +538,8 @@ def _local_response(path: Path, request: Request, ext: str | None, lease):
         lease.release()
         return Response(status_code=status, media_type=media, headers=headers)
 
-    async def body():
-        deadline = time.monotonic() + PREVIEW_TIMEOUT
-        remaining = length
-        try:
-            with path.open("rb") as fh:
-                fh.seek(start)
-                while remaining > 0 and time.monotonic() < deadline:
-                    chunk = fh.read(min(64 * 1024, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    yield chunk
-        finally:
-            lease.release()
-
-    return _PreviewStreamingResponse(
-        body(),
+    return ManagedStreamingResponse(
+        stream_local_file(path, start, length, PREVIEW_TIMEOUT, lease),
         status_code=status,
         media_type=media,
         headers=headers,

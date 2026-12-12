@@ -84,8 +84,11 @@ def validate_result(result: dict) -> dict:
             )
             return out
         return {"ok": False, "error": "解析结果缺少可检查的媒体地址", "resolved_url": out.get("resolved_url")}
+    headers = out.get("preview_http_headers") if merge_metadata and target != direct else None
+    if headers is None:
+        headers = out.get("http_headers") if target == direct else None
     try:
-        probe = _probe(target, out.get("page_url"), out.get("http_headers"))
+        probe = _probe(target, out.get("page_url"), headers)
     except BlockedUrlError as error:
         return {"ok": False, "blocked": True, "error": str(error)}
     except Exception:
@@ -118,6 +121,8 @@ def validate_result(result: dict) -> dict:
         _media_checked=True,
     )
     if not merge_metadata:
+        # The verified direct resource is also the progressive preview resource.
+        out["preview_direct_url"] = None if manifest else direct
         if manifest:
             out.update(needs_merge=True, ext="m3u8" if kind == "hls" else "mpd")
         elif out.get("ext") not in {"mp4", "m4v", "mov", "webm", "flv", "ogg"}:

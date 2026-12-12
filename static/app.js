@@ -185,6 +185,10 @@ $("parse").onclick = async () => {
       $("thumb").hidden = true;
     }
     if (!data.preview_url || data.preview_available !== true) {
+      preview.onerror = null;
+      preview.pause();
+      preview.removeAttribute("src");
+      preview.load();
       preview.hidden = true;
       if (data.thumbnail) $("thumb").hidden = false;
       hint.hidden = false;
