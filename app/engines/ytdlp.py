@@ -11,7 +11,7 @@ import yt_dlp
 from ..config import UA
 from ..cookies import current, ytdlp_cookie_opts
 from ..redaction import redact_text
-from ..util import looks_like_login_error, platform_of
+from ..util import is_hls, looks_like_login_error, platform_of
 
 
 def _format_for(url: str) -> str:
@@ -92,23 +92,30 @@ class YtDlpEngine:
             sizes = [f.get("filesize") or f.get("filesize_approx") for f in req_formats if isinstance(f, dict)]
             if sizes and all(sizes):
                 filesize = sum(int(s) for s in sizes)
+        formats = info.get("formats") or []
         vcodec = fmt.get("vcodec")
         acodec = fmt.get("acodec")
+        has_audio_in_formats = _formats_have_audio(formats)
+        video_only_with_audio_available = (
+            not _is_none_codec(vcodec)
+            and ((_is_none_codec(acodec) and has_audio_in_formats)
+                 or (not _has_codec(acodec) and _formats_have_separate_audio(formats)))
+        )
+        audio_only = _is_none_codec(vcodec)
+        non_progressive = _is_non_progressive(direct, fmt, info)
         needs_merge = bool(
             (not direct)
             or len(req_formats) > 1
-            or (vcodec and vcodec != "none" and acodec == "none")
-            or (acodec and acodec != "none" and vcodec == "none")
+            or video_only_with_audio_available
+            or audio_only
+            or non_progressive
         )
         http_headers = _extract_headers(fmt, info, req_formats)
-        preview_direct = direct
-        preview_headers = http_headers
-        if needs_merge or not preview_direct:
-            p_url, p_headers = _pick_preview_format(info.get("formats") or [])
-            if p_url:
-                preview_direct = p_url
-                if p_headers:
-                    preview_headers = p_headers
+        if needs_merge:
+            preview_direct, preview_headers = _pick_preview_format(formats)
+        else:
+            preview_direct = direct
+            preview_headers = http_headers
         ie = info.get("extractor_key") or info.get("ie_key") or info.get("extractor") or "yt-dlp"
         title = info.get("title") or info.get("fulltitle") or "video"
         thumb = info.get("thumbnail")
@@ -127,7 +134,8 @@ class YtDlpEngine:
             "platform": platform_of(url, ie),
             "direct_url": direct,
             "preview_direct_url": preview_direct,
-            "http_headers": preview_headers,
+            "http_headers": http_headers,
+            "preview_http_headers": preview_headers,
             "needs_merge": needs_merge,
             "page_url": url,
         }
@@ -233,28 +241,101 @@ def _extract_headers(fmt: dict, info: dict, req_formats: list) -> dict[str, str]
     return {str(k): str(v) for k, v in raw.items() if k and v is not None}
 
 
+_PROGRESSIVE_PROTOCOLS = {"http", "https"}
+_MANIFEST_EXTS = {"m3u8", "mpd"}
+
+
+def _norm_codec(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.strip().lower()
+
+
+def _is_none_codec(value: object) -> bool:
+    return _norm_codec(value) == "none"
+
+
+def _has_codec(value: object) -> bool:
+    norm = _norm_codec(value)
+    return bool(norm and norm != "none")
+
+
+def _is_non_progressive(url: str | None, fmt: dict | None = None, info: dict | None = None) -> bool:
+    if isinstance(url, str) and url:
+        if is_hls(url):
+            return True
+        try:
+            parsed = urlparse(url)
+        except ValueError:
+            return True
+        if parsed.scheme not in _PROGRESSIVE_PROTOCOLS or not parsed.hostname:
+            return True
+        if parsed.path.lower().endswith((".mpd", ".m3u8")):
+            return True
+    proto = ""
+    ext = ""
+    if isinstance(fmt, dict):
+        proto = str(fmt.get("protocol") or "").strip().lower()
+        ext = str(fmt.get("ext") or "").strip().lower().lstrip(".")
+    if not proto and isinstance(info, dict):
+        proto = str(info.get("protocol") or "").strip().lower()
+    if not ext and isinstance(info, dict):
+        ext = str(info.get("ext") or "").strip().lower().lstrip(".")
+    if ext in _MANIFEST_EXTS:
+        return True
+    if proto and proto not in _PROGRESSIVE_PROTOCOLS:
+        return True
+    return False
+
+
+def _formats_have_audio(formats: list) -> bool:
+    return any(isinstance(f, dict) and _has_codec(f.get("acodec")) for f in formats)
+
+
+def _formats_have_separate_audio(formats: list) -> bool:
+    return any(
+        isinstance(f, dict) and _is_none_codec(f.get("vcodec")) and _has_codec(f.get("acodec"))
+        for f in formats
+    )
+
+
 def _pick_preview_format(formats: list) -> tuple[str | None, dict[str, str]]:
-    """Find best progressive (video+audio, non-HLS) stream for in-browser preview."""
+    """Find best progressive (video+audio, non-HLS/DASH) stream for in-browser preview."""
+    has_any_audio = _formats_have_audio(formats)
+    has_separate_audio = _formats_have_separate_audio(formats)
     best = None
-    best_score = (-1, -1)
+    best_score = (-1, -1, -1)
     for f in formats:
         if not isinstance(f, dict):
             continue
         u = f.get("url")
-        if not isinstance(u, str) or not u.startswith("http"):
+        if not isinstance(u, str) or not u.startswith(("http://", "https://")):
             continue
-        if ".m3u8" in u.lower() or f.get("protocol") in {"m3u8", "m3u8_native", "http_dash_segments"}:
+        if _is_non_progressive(u, f):
             continue
-        vc = f.get("vcodec")
-        ac = f.get("acodec")
-        if not vc or vc == "none" or not ac or ac == "none":
-            continue
-        ext = (f.get("ext") or "").lower()
+        ext = str(f.get("ext") or "").strip().lower().lstrip(".")
         is_mp4 = 1 if ext in {"mp4", "m4v"} else (0 if ext == "webm" else -1)
         if is_mp4 < 0:
             continue
-        height = int(f.get("height") or 0)
-        score = (is_mp4, height)
+        vc = f.get("vcodec")
+        ac = f.get("acodec")
+        if _is_none_codec(vc):
+            continue
+        if _has_codec(vc) and _has_codec(ac):
+            tier = 2
+        elif not _is_none_codec(ac):
+            if has_separate_audio:
+                continue
+            tier = 1
+        elif not has_any_audio:
+            tier = 0
+        else:
+            continue
+        try:
+            height = int(f.get("height") or 0)
+        except (TypeError, ValueError, OverflowError):
+            height = 0
+        score = (tier, is_mp4, height)
         if score > best_score:
             best_score = score
             best = f

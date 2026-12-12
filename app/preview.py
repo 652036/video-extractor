@@ -10,6 +10,7 @@ from pathlib import Path
 import stat
 import threading
 import time
+from urllib.parse import urlsplit
 
 import anyio
 import httpx
@@ -255,15 +256,19 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
         extra = item.extra or {}
         if extra.get("preview_available") is False:
             return JSONResponse(_UNSUPPORTED, status_code=415)
-        target_url = extra.get("preview_direct_url") or item.direct_url
-        if not target_url or not str(target_url).startswith("http") or is_hls(target_url):
+        target_url = extra.get("preview_direct_url") or (None if item.needs_merge else item.direct_url)
+        if not isinstance(target_url, str) or is_hls(target_url):
             return JSONResponse(_UNSUPPORTED, status_code=415)
         try:
-            ensure_allowed_url(str(target_url))
+            parsed = urlsplit(target_url)
+            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.path.lower().endswith(".mpd"):
+                return JSONResponse(_UNSUPPORTED, status_code=415)
+            ensure_allowed_url(target_url)
         except ValueError as exc:
             raise HTTPException(403, str(exc)) from exc
 
-        headers = _dl_headers(target_url, item.page_url, extra_headers=extra.get("http_headers"))
+        extra_headers = extra.get("http_headers") if target_url == item.direct_url else extra.get("preview_http_headers")
+        headers = _dl_headers(target_url, item.page_url, extra_headers=extra_headers)
         headers["Accept-Encoding"] = "identity"
         rng = request.headers.get("range")
         if request.method == "HEAD" and not rng:

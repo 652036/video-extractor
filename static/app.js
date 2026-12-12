@@ -184,13 +184,17 @@ $("parse").onclick = async () => {
       preview.removeAttribute("poster");
       $("thumb").hidden = true;
     }
-    if (data.preview_available === false) {
+    if (!data.preview_url || data.preview_available !== true) {
+      preview.onerror = null;
+      preview.pause();
+      preview.removeAttribute("src");
+      preview.load();
       preview.hidden = true;
       if (data.thumbnail) $("thumb").hidden = false;
       hint.hidden = false;
       hint.textContent = (data.media_warning || "当前格式没有可用的单文件预览") + "；下载时会重新提取或合并媒体。";
     } else {
-      preview.src = data.preview_url || ("/api/preview?job=" + data.job);
+      preview.src = data.preview_url;
       preview.hidden = false;
     }
     result.hidden = false;
