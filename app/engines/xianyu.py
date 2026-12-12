@@ -17,13 +17,14 @@ import logging
 import re
 import threading
 import time
+from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 
 from ..config import BROWSER_TIMEOUT, UA
-from ..cookies import cookies_for_domains, current
+from ..cookies import cookie_jar_for_domains, cookie_jar_to_dicts, current
 from ..network import enforce_playwright_route, policy_client
 from ..urls import expand_share_url, is_xianyu, xianyu_item_id_of
 from ..util import platform_of
@@ -311,15 +312,109 @@ def _call_mtop(
     return None
 
 
-def _extract_via_mtop(item_id: str, page_url: str, user_cookies: list[dict]) -> dict | None:
+def _build_strict_jar(user_cookies: CookieJar | list[dict] | None) -> CookieJar:
+    jar = CookieJar(policy=DefaultCookiePolicy(
+        strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain,
+    ))
+    if not user_cookies:
+        return jar
+    if isinstance(user_cookies, CookieJar):
+        user_cookies.clear_expired_cookies()
+        for c in user_cookies:
+            if c.is_expired():
+                continue
+            raw_domain = (c.domain or "").strip().lower()
+            host = raw_domain.lstrip(".")
+            path = c.path or "/"
+            if not c.name or not host or not path.startswith("/"):
+                continue
+            domain_cookie = bool(c.domain_specified and raw_domain.startswith("."))
+            rest = getattr(c, "_rest", None) or {}
+            http_only = any(str(k).lower() == "httponly" for k in rest)
+            jar.set_cookie(Cookie(
+                version=0, name=c.name, value=c.value or "", port=None, port_specified=False,
+                domain=("." if domain_cookie else "") + host,
+                domain_specified=domain_cookie, domain_initial_dot=domain_cookie,
+                path=path, path_specified=True, secure=bool(c.secure),
+                expires=c.expires, discard=c.expires is None, comment=None, comment_url=None,
+                rest={"HttpOnly": None} if http_only else {},
+            ))
+        jar.clear_expired_cookies()
+        return jar
+
+    for c in user_cookies:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip()
+        raw_domain = str(c.get("domain") or "").strip().lower()
+        host = raw_domain.lstrip(".")
+        path = str(c.get("path") or "/")
+        if not name or not host or not path.startswith("/"):
+            continue
+        if "hostOnly" in c:
+            domain_cookie = not bool(c["hostOnly"])
+        else:
+            domain_cookie = raw_domain.startswith(".")
+        expires = c.get("expires")
+        try:
+            expiry = None if expires in {None, "", "0", 0} else int(expires)
+        except (TypeError, ValueError):
+            continue
+        jar.set_cookie(Cookie(
+            version=0, name=name, value=str(c.get("value") or ""), port=None, port_specified=False,
+            domain=("." if domain_cookie else "") + host,
+            domain_specified=domain_cookie, domain_initial_dot=domain_cookie,
+            path=path, path_specified=True, secure=bool(c.get("secure", False)),
+            expires=expiry, discard=expiry is None, comment=None, comment_url=None,
+            rest={"HttpOnly": None} if c.get("httpOnly") else {},
+        ))
+    jar.clear_expired_cookies()
+    return jar
+
+
+def _build_playwright_cookies(user_cookies: list[dict]) -> list[dict]:
+    now = time.time()
+    pw_cookies: list[dict] = []
+    for c in user_cookies:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip()
+        raw_domain = str(c.get("domain") or "").strip().lower()
+        host = raw_domain.lstrip(".")
+        path = str(c.get("path") or "/")
+        if not name or not host or not path.startswith("/"):
+            continue
+        expires = c.get("expires")
+        expiry: int | None = None
+        if expires not in {None, "", "0", 0}:
+            try:
+                expiry = int(expires)
+            except (TypeError, ValueError):
+                continue
+            if expiry <= now:
+                continue
+        if "hostOnly" in c:
+            host_only = bool(c["hostOnly"])
+        else:
+            host_only = not raw_domain.startswith(".")
+        entry: dict[str, Any] = {
+            "name": name,
+            "value": str(c.get("value") or ""),
+            "domain": host if host_only else f".{host}",
+            "path": path,
+            "secure": bool(c.get("secure", False)),
+            "httpOnly": bool(c.get("httpOnly", False)),
+        }
+        if expiry is not None:
+            entry["expires"] = expiry
+        pw_cookies.append(entry)
+    return pw_cookies
+
+
+def _extract_via_mtop(item_id: str, page_url: str, user_cookies: CookieJar | list[dict] | None) -> dict | None:
     from ..config import MOBILE_UA
 
-    jar = httpx.Cookies()
-    for c in user_cookies:
-        try:
-            jar.set(c["name"], c["value"], domain=c.get("domain") or ".goofish.com", path=c.get("path") or "/")
-        except Exception:
-            jar.set(c["name"], c["value"])
+    base_jar = _build_strict_jar(user_cookies)
 
     # Guest mode prefers H5 share API (mtop.taobao.idle.awesome.detail) which works without login on residential IPs;
     # authenticated mode prefers PC detail API which supports UD/HD upgrade via mtop.idle.cloud.video.query.
@@ -333,11 +428,25 @@ def _extract_via_mtop(item_id: str, page_url: str, user_cookies: list[dict]) -> 
         MTOP_APP_KEY_H5,
         {"User-Agent": MOBILE_UA, "Referer": "https://h5.m.goofish.com/", "Origin": "https://h5.m.goofish.com", "Accept": "application/json"},
     )
-    plans = (pc_plan, h5_plan) if user_cookies else (h5_plan, pc_plan)
+    plans = (pc_plan, h5_plan) if len(base_jar) > 0 else (h5_plan, pc_plan)
 
     last_auth_fail: dict | None = None
     for api, app_key, headers in plans:
-        with policy_client(follow_redirects=True, headers=headers, cookies=jar, timeout=8.0) as client:
+        scoped = httpx.Cookies(_build_strict_jar(base_jar))
+
+        def apply_cookie_scope(request: httpx.Request) -> None:
+            # HTTPX copies jars without their policy when building requests/redirects.
+            # Reapply the original jar so host-only, path, and Secure restrictions survive.
+            request.headers.pop("Cookie", None)
+            scoped.set_cookie_header(request)
+
+        with policy_client(
+            follow_redirects=True,
+            headers=headers,
+            cookies=scoped.jar,
+            event_hooks={"request": [apply_cookie_scope]},
+            timeout=8.0,
+        ) as client:
             payload = _call_mtop(client, api, "1.0", app_key, {"itemId": item_id})
             parsed = parse_xianyu_detail(payload, page_url)
             if parsed is None:
@@ -420,19 +529,12 @@ def _extract_via_browser(item_id: str, page_url: str, user_cookies: list[dict]) 
                                 "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                             )
                             if user_cookies:
-                                pw_cookies = [
-                                    {
-                                        "name": c["name"],
-                                        "value": c["value"],
-                                        "domain": c.get("domain") or ".goofish.com",
-                                        "path": c.get("path") or "/",
-                                    }
-                                    for c in user_cookies
-                                ]
-                                try:
-                                    ctx.add_cookies(pw_cookies)
-                                except Exception as exc:
-                                    log.info("xianyu browser add_cookies skip: %s", str(exc)[:100])
+                                pw_cookies = _build_playwright_cookies(user_cookies)
+                                if pw_cookies:
+                                    try:
+                                        ctx.add_cookies(pw_cookies)
+                                    except Exception as exc:
+                                        log.info("xianyu browser add_cookies skip: %s", str(exc)[:100])
 
                             page = ctx.new_page()
 
@@ -574,10 +676,10 @@ class XianyuEngine:
             return {"ok": False, "error": "未能从闲鱼链接中识别商品 ID"}
 
         page_url = f"https://www.goofish.com/item?id={item_id}"
-        user_cookies = cookies_for_domains(XIANYU_COOKIE_DOMAINS, current())
+        mtop_jar = cookie_jar_for_domains(XIANYU_COOKIE_DOMAINS, current())
 
         # 1) Fast path: direct MTOP API
-        mtop_res = _extract_via_mtop(item_id, page_url, user_cookies)
+        mtop_res = _extract_via_mtop(item_id, page_url, mtop_jar)
         if mtop_res and mtop_res.get("ok"):
             log.info("xianyu mtop ok item_id=%s", item_id)
             return mtop_res
@@ -585,6 +687,7 @@ class XianyuEngine:
             return {"ok": False, "error": mtop_res["error"]}
 
         # 2) Fallback: passive Playwright capture (with user cookies if supplied)
+        user_cookies = cookie_jar_to_dicts(mtop_jar)
         browser_res = _extract_via_browser(item_id, page_url, user_cookies)
         if browser_res and browser_res.get("ok"):
             log.info("xianyu browser ok item_id=%s", item_id)
