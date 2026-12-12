@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+import stat
+import threading
 import time
 
 import anyio
@@ -126,8 +128,11 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
 
     # Serve already-downloaded local file directly (supports Range/seeking even for merged DASH/HLS).
     try:
-        if item.filepath and Path(item.filepath).is_file() and Path(item.filepath).stat().st_size > 0:
-            return _local_response(Path(item.filepath), request, item.ext, lease)
+        if item.filepath:
+            local_path = Path(item.filepath)
+            total = await anyio.to_thread.run_sync(_probe_local_file, local_path)
+            if total is not None:
+                return _local_response(local_path, total, request, item.ext, lease)
     except ValueError as exc:
         lease.release()
         raise HTTPException(416, str(exc)) from exc
@@ -260,8 +265,77 @@ def _bounded_range(raw: str | None) -> str:
     return f"bytes={start}-{min(requested_end, start + MAX_PREVIEW_BYTES - 1)}"
 
 
-def _local_response(path: Path, request: Request, ext: str | None, lease):
-    total = path.stat().st_size
+def _probe_local_file(path: Path) -> int | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0:
+        return None
+    return st.st_size
+
+
+async def stream_local_file(
+    path: Path,
+    start: int,
+    length: int,
+    timeout: float,
+    lease,
+    chunk_size: int = 64 * 1024,
+):
+    deadline = time.monotonic() + timeout
+    remaining = length
+    holder: list = []
+    closed = False
+    lock = threading.Lock()
+
+    def _open_and_seek():
+        fh = path.open("rb")
+        try:
+            fh.seek(start)
+        except BaseException:
+            fh.close()
+            raise
+        with lock:
+            if closed:
+                fh.close()
+                return None
+            holder.append(fh)
+        return fh
+
+    def _read_chunk(size: int) -> bytes:
+        with lock:
+            if closed or not holder:
+                return b""
+            return holder[0].read(size)
+
+    def _close_handle() -> None:
+        nonlocal closed
+        with lock:
+            closed = True
+            fh_to_close = holder.pop() if holder else None
+            if fh_to_close is not None:
+                fh_to_close.close()
+
+    try:
+        fh = await anyio.to_thread.run_sync(_open_and_seek)
+        if fh is None:
+            return
+        while remaining > 0 and time.monotonic() < deadline:
+            chunk = await anyio.to_thread.run_sync(_read_chunk, min(chunk_size, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+    finally:
+        try:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(_close_handle)
+        finally:
+            lease.release()
+
+
+def _local_response(path: Path, total: int, request: Request, ext: str | None, lease):
     raw = request.headers.get("range")
     media = _media_type(None, path.suffix or ext)
     if request.method == "HEAD" and raw is None:
@@ -292,23 +366,8 @@ def _local_response(path: Path, request: Request, ext: str | None, lease):
         lease.release()
         return Response(status_code=status, media_type=media, headers=headers)
 
-    async def body():
-        deadline = time.monotonic() + PREVIEW_TIMEOUT
-        remaining = length
-        try:
-            with path.open("rb") as fh:
-                fh.seek(start)
-                while remaining > 0 and time.monotonic() < deadline:
-                    chunk = fh.read(min(64 * 1024, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    yield chunk
-        finally:
-            lease.release()
-
     return _PreviewStreamingResponse(
-        body(),
+        stream_local_file(path, start, length, PREVIEW_TIMEOUT, lease),
         status_code=status,
         media_type=media,
         headers=headers,
