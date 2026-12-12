@@ -17,6 +17,9 @@ from app.network import policy_async_client
 from app.resources import CapacityLimiter, SlidingWindowRateLimiter
 
 
+pytestmark = pytest.mark.usefixtures("mock_public_dns")
+
+
 MP4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 12
 
 
@@ -299,6 +302,7 @@ def test_cancellation_while_streaming_closes_response_and_keeps_pooled_client(ha
 
         class BlockingStream(TrackedStream):
             async def __aiter__(self):
+                yield MP4
                 entered.set()
                 await asyncio.Event().wait()
                 yield b"unreachable"
@@ -356,8 +360,8 @@ def test_range_requests_reuse_pooled_client_and_close_client_shuts_down(harness)
     item = harness.job()
 
     async def scenario():
-        for i in range(5):
-            response = await preview.preview(request(range_header=f"bytes={i*8}-{i*8+7}"), item.id)
+        for _ in range(5):
+            response = await preview.preview(request(range_header="bytes=0-7"), item.id)
             assert await consume(response) == MP4[:8]
         assert len(harness.clients) == 1
         assert not harness.clients[0].is_closed
@@ -420,7 +424,7 @@ def test_redirect_to_blocked_host_or_invalid_scheme_rejected(harness, location):
     async def scenario():
         with pytest.raises(HTTPException) as error:
             await preview.preview(request(), item.id)
-        assert error.value.status_code == 502
+        assert error.value.status_code == (403 if "netflix" in location else 502)
         assert redirect_stream.closed
         assert harness.limiter.active == 0
 
@@ -804,6 +808,20 @@ def test_head_probe_empty_resource_reports_zero_length(harness):
     assert response.status_code == 200
     assert response.headers["content-length"] == "0"
     assert "content-range" not in response.headers
+    assert stream.closed and harness.limiter.active == 0
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+@pytest.mark.parametrize("content_range,length", [("bytes 9-16/24", "8"), ("bytes 8-15/24", "7")])
+def test_declines_mismatching_upstream_range_or_length(harness, method, content_range, length):
+    stream = TrackedStream(MP4[:8])
+    harness.install(lambda req: httpx.Response(
+        206, headers={"Content-Range": content_range, "Content-Length": length}, stream=stream
+    ))
+    item = harness.job()
+    with pytest.raises(HTTPException) as raised:
+        asyncio.run(preview.preview(request(method, range_header="bytes=8-15"), item.id))
+    assert raised.value.status_code == 502
     assert stream.closed and harness.limiter.active == 0
 
 

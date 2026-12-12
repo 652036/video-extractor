@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from ..config import MOBILE_UA, ROOT, UA
-from ..network import enforce_playwright_route, policy_client
+from ..network import BlockedUrlError, enforce_playwright_route, ensure_allowed_url, policy_client
 from ..media_content import media_kind
 from ..redaction import redact_exception, redact_url
 from ..urls import aweme_id_of, is_douyin
@@ -153,9 +153,17 @@ def _browser_installed() -> bool:
     return any(path.is_file() for root in roots for pattern in patterns for path in root.glob(pattern))
 
 
-def _verify_httpx(url: str) -> bool:
+_MAX_VERIFY_REDIRECTS = 5
+
+
+def _verify_httpx(url: str, *, apply_cookies=None) -> bool:
     try:
-        with policy_client(follow_redirects=True, timeout=8.0, headers=RANGE_HEADERS) as client:
+        ensure_allowed_url(url)
+        hooks = {"request": [apply_cookies]} if apply_cookies is not None else None
+        with policy_client(
+            follow_redirects=True, max_redirects=_MAX_VERIFY_REDIRECTS,
+            timeout=8.0, headers=RANGE_HEADERS, event_hooks=hooks,
+        ) as client:
             with client.stream("GET", url) as resp:
                 buf = bytearray()
                 for chunk in resp.iter_bytes(2048):
@@ -173,39 +181,36 @@ def _verify_httpx(url: str) -> bool:
             ok,
         )
         return ok
+    except BlockedUrlError:
+        raise
     except Exception as exc:
         log.info("douyin-browser range fail host=%s err=%s", urlparse(url).hostname, redact_exception(exc))
         return False
 
 
 def _verify_page(page, url: str) -> bool:
+    # Keep verification on the pinned transport even when it needs browser cookies.
+    # Ask Playwright for only the cookies applicable to each particular redirect URL.
+    def scoped_browser_cookies(request) -> None:
+        ensure_allowed_url(str(request.url))
+        request.headers.pop("Cookie", None)
+        cookies = page.context.cookies([str(request.url)])
+        if cookies:
+            request.headers["Cookie"] = "; ".join(f"{row['name']}={row['value']}" for row in cookies)
+
     try:
-        resp = page.request.get(
-            url,
-            headers={
-                "User-Agent": MOBILE_UA,
-                "Referer": "https://www.douyin.com/",
-                "Range": "bytes=0-2047",
-                "Accept": "*/*",
-            },
-            timeout=8000,
-        )
-        body = b""
-        try:
-            body = resp.body() or b""
-        except Exception:
-            body = b""
-        ok = _is_mp4(resp.status, resp.headers.get("content-type") or "", body)
-        log.info("douyin-browser page-range status=%s host=%s ok=%s", resp.status, urlparse(url).hostname, ok)
-        return ok
-    except Exception as exc:
-        log.info("douyin-browser page-range fail host=%s err=%s", urlparse(url).hostname, redact_exception(exc))
+        return _verify_httpx(url, apply_cookies=scoped_browser_cookies)
+    except BlockedUrlError:
         return False
 
 
 def _verify(url: str, page=None) -> bool:
-    if _verify_httpx(url):
-        return True
+    try:
+        ensure_allowed_url(url)
+        if _verify_httpx(url):
+            return True
+    except BlockedUrlError:
+        return False
     if page is not None:
         return _verify_page(page, url)
     return False
@@ -355,6 +360,10 @@ def _extract_locked(url: str) -> dict:
             return
         if not _looks_video(u, content_type):
             return
+        try:
+            ensure_allowed_url(u)
+        except BlockedUrlError:
+            return
         seen.add(u)
         candidates.append(u)
         log.info("douyin-browser candidate host=%s", urlparse(u).hostname)
@@ -400,6 +409,11 @@ def _extract_locked(url: str) -> dict:
         if html_thumb:
             thumb = html_thumb
         for extra in extras:
+            try:
+                ensure_allowed_url(extra)
+            except BlockedUrlError:
+                failed_verify.add(extra)
+                continue
             add(extra)
             if extra not in failed_verify and _verify(extra, page):
                 log.info("douyin-browser html-play ok host=%s", urlparse(extra).hostname)

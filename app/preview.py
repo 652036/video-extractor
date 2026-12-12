@@ -22,7 +22,8 @@ from .config import DOWNLOAD_TIMEOUT, MAX_PREVIEW_BYTES, MAX_PREVIEW_STREAMS, PR
 from .cookies import CookieOpts, httpx_cookie_jar
 from .download import _dl_headers
 from .jobs import STORE
-from .network import ensure_allowed_url, policy_async_client
+from .media_content import media_kind
+from .network import BlockedUrlError, ensure_allowed_url, policy_async_client
 from .resources import PREVIEW_ADMISSION, PREVIEW_RATE
 from .util import is_hls
 
@@ -183,6 +184,27 @@ class _PreviewTransfer:
             _ACTIVE_PREVIEWS.discard(self)
 
 
+_PREVIEW_MEDIA_KINDS = {"mp4", "webm", "flv", "ogg"}
+_PREVIEW_SNIFF_BYTES = 4096
+
+
+def _is_rejected_content_type(content_type: str) -> bool:
+    mime = content_type.split(";", 1)[0].strip().lower()
+    return "html" in mime or "json" in mime or mime.startswith(("text/", "audio/"))
+
+
+def _is_valid_preview_prefix(prefix: bytes, content_type: str, *, starts_at_zero: bool) -> bool:
+    if not prefix:
+        return False
+    kind = media_kind(prefix, content_type)
+    if kind in _PREVIEW_MEDIA_KINDS:
+        return True
+    if starts_at_zero:
+        # A client can request only the first eight bytes of a complete MP4 file.
+        return len(prefix) == 8 and prefix[4:] == b"ftyp" and int.from_bytes(prefix[:4], "big") >= 12
+    return kind is None and not prefix.decode("utf-8", errors="replace").lstrip("\ufeff \t\r\n").startswith(("<", "{", "["))
+
+
 class ManagedStreamingResponse(StreamingResponse):
     async def __call__(self, scope, receive, send) -> None:
         try:
@@ -263,7 +285,7 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
             parsed = urlsplit(target_url)
             if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.path.lower().endswith(".mpd"):
                 return JSONResponse(_UNSUPPORTED, status_code=415)
-            ensure_allowed_url(target_url)
+            await anyio.to_thread.run_sync(ensure_allowed_url, target_url)
         except ValueError as exc:
             raise HTTPException(403, str(exc)) from exc
 
@@ -297,6 +319,8 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
                 timeout=PREVIEW_TIMEOUT,
             )
             await transfer.attach_response(response)
+        except BlockedUrlError as exc:
+            raise HTTPException(403, str(exc)) from exc
         except Exception as exc:
             log.warning("preview upstream open failed job=%s error_type=%s", job, type(exc).__name__)
             raise HTTPException(502, "预览失败") from exc
@@ -314,31 +338,53 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
                 err_headers["Content-Range"] = resp.headers["content-range"]
             raise HTTPException(416, "字节范围超出文件大小", headers=err_headers or None)
 
-        if resp.status_code >= 400:
+        if resp.status_code not in {200, 206}:
             log.warning("preview upstream status=%s job=%s", resp.status_code, job)
             raise HTTPException(502, "预览失败")
 
-        declared = resp.headers.get("content-length")
-        if request.method != "HEAD" and declared and declared.isdigit() and int(declared) > MAX_PREVIEW_BYTES:
-            raise HTTPException(502, "预览响应超过单次传输上限")
+        upstream_ct = resp.headers.get("content-type") or ""
+        if _is_rejected_content_type(upstream_ct):
+            log.warning("preview upstream non-media content-type=%s job=%s", upstream_ct[:48], job)
+            raise HTTPException(502, "预览失败：上游未返回有效的视频内容")
 
-        status = 206 if resp.status_code == 206 else 200
-        media = _media_type(resp.headers.get("content-type"), item.ext)
+        if resp.headers.get("content-encoding", "identity").lower() != "identity":
+            raise HTTPException(502, "预览服务器未返回原始媒体字节")
+        declared = resp.headers.get("content-length")
+        try:
+            if declared is not None and (not declared.isascii() or not declared.isdigit()):
+                raise ValueError
+            declared_size = int(declared) if declared is not None else None
+        except ValueError as exc:
+            raise HTTPException(502, "预览服务器返回了无效的内容长度") from exc
+
+        status = resp.status_code
+        media = _media_type(upstream_ct, item.ext)
+        raw_content_range = resp.headers.get("content-range")
+        content_range = _parse_content_range(raw_content_range) if status == 206 else None
         out = {
             "Accept-Ranges": resp.headers.get("accept-ranges") or "bytes",
             "Content-Disposition": "inline",
             "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
         }
-        if resp.headers.get("content-range"):
-            out["Content-Range"] = resp.headers["content-range"]
-        if resp.headers.get("content-length"):
-            out["Content-Length"] = resp.headers["content-length"]
+        if status == 206 and raw_content_range:
+            out["Content-Range"] = raw_content_range
+        if declared_size is not None:
+            out["Content-Length"] = str(declared_size)
+
+        if status == 206 and (request.method != "HEAD" or rng):
+            if content_range is None or not _matches_requested_range(headers["Range"], content_range):
+                raise HTTPException(502, "预览服务器返回了无效的字节范围")
+            range_size = content_range[1] - content_range[0] + 1
+            if declared_size is not None and declared_size != range_size:
+                raise HTTPException(502, "预览字节范围与内容长度不一致")
+            declared_size = range_size
+            out["Content-Length"] = str(range_size)
 
         if request.method == "HEAD":
             # If we probed with Range: bytes=0-0, derive full Content-Length from Content-Range.
             if not rng and resp.status_code == 206:
-                content_range = _parse_content_range(resp.headers.get("content-range"))
-                if content_range is not None:
+                if content_range is not None and content_range[2] is not None:
                     out["Content-Length"] = str(content_range[2])
                 else:
                     out.pop("Content-Length", None)
@@ -349,31 +395,61 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
                 del response.headers["content-length"]
             return response
 
-        if request.method == "GET" and not rng and status == 206:
-            parsed = _parse_content_range(resp.headers.get("content-range"))
-            if parsed is not None:
-                start, end, total_size = parsed
-                if start == 0 and end == total_size - 1:
-                    status = 200
-                    out.pop("Content-Range", None)
+        if content_range is not None and not rng:
+            start, end, total_size = content_range
+            if start == 0 and total_size is not None and end == total_size - 1:
+                status = 200
+                out.pop("Content-Range", None)
+        if declared_size is not None and declared_size > MAX_PREVIEW_BYTES:
+            raise HTTPException(502, "预览响应超过单次传输上限")
+
+        budget = MAX_PREVIEW_BYTES if declared_size is None else declared_size
+        chunks = resp.aiter_bytes()
+        starts_at_zero = content_range is None or content_range[0] == 0
+        first = b""
+        try:
+            while len(first) < _PREVIEW_SNIFF_BYTES:
+                timeout = PREVIEW_TIMEOUT - (time.monotonic() - started)
+                chunk = await asyncio.wait_for(anext(chunks, b""), timeout=max(0, timeout))
+                if not chunk:
+                    break
+                first += chunk
+                if _is_valid_preview_prefix(first[:_PREVIEW_SNIFF_BYTES], upstream_ct, starts_at_zero=starts_at_zero):
+                    break
+        except (TimeoutError, httpx.HTTPError) as exc:
+            raise HTTPException(502, "预览读取失败或超时") from exc
+        if not _is_valid_preview_prefix(first[:_PREVIEW_SNIFF_BYTES], upstream_ct, starts_at_zero=starts_at_zero):
+            await chunks.aclose()
+            raise HTTPException(502, "预览失败：上游未返回有效的视频内容")
 
         async def body():
-            sent = 0
+            remaining = budget
             try:
-                async for chunk in resp.aiter_bytes(64 * 1024):
-                    if time.monotonic() - started >= PREVIEW_TIMEOUT:
+                data = first[:remaining]
+                remaining -= len(data)
+                if data:
+                    yield data
+                while remaining > 0:
+                    timeout = PREVIEW_TIMEOUT - (time.monotonic() - started)
+                    if timeout <= 0:
                         break
-                    remaining = MAX_PREVIEW_BYTES - sent
-                    if remaining <= 0:
+                    chunk = await asyncio.wait_for(anext(chunks, b""), timeout=timeout)
+                    if not chunk:
                         break
                     data = chunk[:remaining]
-                    sent += len(data)
-                    if data:
-                        yield data
-                    if len(data) != len(chunk):
-                        break
+                    remaining -= len(data)
+                    yield data
+                # Advance past the last chunk to complete HTTPX's response stream.
+                # Closing a half-consumed iterator forfeits the reusable connection.
+                if remaining == 0 and declared_size is not None:
+                    timeout = PREVIEW_TIMEOUT - (time.monotonic() - started)
+                    if timeout > 0:
+                        await asyncio.wait_for(anext(chunks, b""), timeout=timeout)
             finally:
-                await transfer.close()
+                try:
+                    await chunks.aclose()
+                finally:
+                    await transfer.close()
 
         response = ManagedStreamingResponse(
             body(),
@@ -412,8 +488,8 @@ def _bounded_range(raw: str | None) -> str:
     return f"bytes={start}-{min(requested_end, start + MAX_PREVIEW_BYTES - 1)}"
 
 
-def _parse_content_range(raw: str | None) -> tuple[int, int, int] | None:
-    """Parse 'bytes <start>-<end>/<total>' into (start, end, total), or None if invalid/unknown."""
+def _parse_content_range(raw: str | None) -> tuple[int, int, int | None] | None:
+    """Parse 'bytes <start>-<end>/<total>' into (start, end, total), or None if invalid."""
     if not raw or not raw.isascii():
         return None
     text = raw.strip()
@@ -423,18 +499,30 @@ def _parse_content_range(raw: str | None) -> tuple[int, int, int] | None:
     if "/" not in spec:
         return None
     range_part, total_part = (part.strip() for part in spec.split("/", 1))
-    if "-" not in range_part or not total_part.isdigit():
+    if "-" not in range_part or (total_part != "*" and not total_part.isdigit()):
         return None
     start_part, end_part = (part.strip() for part in range_part.split("-", 1))
     if not start_part.isdigit() or not end_part.isdigit():
         return None
     try:
-        start, end, total = int(start_part), int(end_part), int(total_part)
+        start, end = int(start_part), int(end_part)
+        total = None if total_part == "*" else int(total_part)
     except ValueError:
         return None
-    if total <= 0 or start > end or end >= total:
+    if start > end or (total is not None and end >= total):
         return None
     return start, end, total
+
+
+def _matches_requested_range(requested: str, received: tuple[int, int, int | None]) -> bool:
+    start, end, total = received
+    first, last = requested.removeprefix("bytes=").split("-", 1)
+    if first:
+        return start == int(first) and end <= int(last)
+    count = int(last)
+    if total is None:
+        return end - start + 1 <= count
+    return start == max(0, total - count) and end == total - 1
 
 
 def _probe_local_file(path: Path) -> int | None:

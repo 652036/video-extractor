@@ -88,6 +88,7 @@ def test_helpers_and_blocklist():
     )
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_policy_client_stops_before_blocked_redirect_hop():
     seen = []
 
@@ -102,6 +103,7 @@ def test_policy_client_stops_before_blocked_redirect_hop():
     assert seen == ["https://example.invalid/redirect"]
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_policy_client_preserves_allowed_redirects():
     seen = []
 
@@ -118,6 +120,7 @@ def test_policy_client_preserves_allowed_redirects():
     assert seen == ["https://example.invalid/redirect", "https://cdn.example.invalid/video.mp4"]
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_extractor_result_urls_share_blocklist():
     result = {
         "page_url": "https://example.invalid/watch/1",
@@ -380,6 +383,7 @@ def test_ytdlp_extract_offline_preview_and_merge_classification(monkeypatch):
     assert silent["preview_direct_url"] == "https://media.test/silent.mp4"
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_preview_endpoint_merge_guards_and_local_fallback(monkeypatch, tmp_path: Path):
     mp4_bytes = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16
     seen_urls: list[str] = []
@@ -537,6 +541,7 @@ def test_preview_ranges_are_bounded():
     assert _download_range("bytes=-100", 1024) == (924, 1023)
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_extract_media_non_cn_needs_cookie_and_post_expand_block(monkeypatch):
     class FakeCookieEngine:
         name = "yt-dlp"
@@ -611,6 +616,7 @@ def test_opaque_engine_does_not_receive_arbitrary_redirector(monkeypatch):
     assert called is False
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_extract_media_isolates_broken_available_and_non_dict_result(monkeypatch):
     class BrokenAvailableEngine:
         name = "broken-probe"
@@ -987,6 +993,7 @@ def test_fastapi_endpoints_and_cookie_cleanup_on_fail():
         assert after == before
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_materialize_escapes_ytdlp_template_and_preserves_unrelated_files(
     tmp_path: Path, monkeypatch
 ):

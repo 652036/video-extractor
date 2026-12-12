@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import httpx
+import pytest
 
 from app.cookies import CookieOpts, cookies_for_domains
 from app.engines import xianyu
@@ -28,6 +29,9 @@ from app.urls import (
     xianyu_item_id_of,
 )
 from app.util import extract_url, platform_of
+
+
+pytestmark = pytest.mark.usefixtures("mock_public_dns")
 
 
 def test_extract_xianyu_share_text_and_js_redirect():

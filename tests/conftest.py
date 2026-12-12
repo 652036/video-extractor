@@ -1,3 +1,5 @@
+import socket
+
 import pytest
 
 
@@ -17,3 +19,12 @@ def isolate_request_budgets(monkeypatch):
     monkeypatch.setattr(main, "DOWNLOAD_RATE", SlidingWindowRateLimiter(DOWNLOAD_REQUESTS_PER_MINUTE))
     monkeypatch.setattr(main, "DOWNLOAD_PREPARE_RATE", SlidingWindowRateLimiter(DOWNLOAD_REQUESTS_PER_MINUTE))
     monkeypatch.setattr(main, "DOWNLOAD_MATERIALIZE_RATE", SlidingWindowRateLimiter(DOWNLOAD_REQUESTS_PER_MINUTE))
+
+
+@pytest.fixture
+def mock_public_dns(monkeypatch):
+    """Supply a public DNS answer for tests that simulate outbound HTTP."""
+    def getaddrinfo(host, port, *, type):
+        return [(socket.AF_INET, type, socket.IPPROTO_TCP, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)

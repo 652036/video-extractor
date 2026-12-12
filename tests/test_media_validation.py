@@ -12,6 +12,9 @@ from app.media_content import media_kind
 from app.network import policy_client
 from app.util import looks_like_login_error
 
+
+pytestmark = pytest.mark.usefixtures("mock_public_dns")
+
 MP4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 12
 
 

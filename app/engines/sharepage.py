@@ -14,9 +14,10 @@ import httpx
 
 from ..config import MOBILE_UA, SHARE_TIMEOUT, UA
 from ..cookies import current, httpx_cookie_jar
-from ..network import ensure_allowed_url, policy_client
+from ..network import BlockedUrlError, ensure_allowed_url, policy_client, validate_and_resolve_url
 from ..redaction import redact_exception, redact_text, redact_url
 from ..urls import aweme_id_of, expand_share_url, is_douyin, is_kuaishou, photo_id_of
+from ..util import hostname_of
 
 ROUTER_RE = re.compile(r"window\._ROUTER_DATA\s*=\s*(.*?)</script>", re.S | re.I)
 RENDER_RE = re.compile(
@@ -266,26 +267,40 @@ def _fetch(url: str, headers: dict, timeout: float = 8.0, client: httpx.Client |
             resp = c.get(url)
             resp.raise_for_status()
             return resp
+    except BlockedUrlError:
+        raise
     except Exception as exc:
         last_err = exc
     try:
         from curl_cffi import requests as cf
+        from curl_cffi.const import CurlOpt
 
+        origin = httpx.URL(url)
         current_url = url
         for _ in range(5):
-            ensure_allowed_url(current_url)
+            resolved_ips = validate_and_resolve_url(current_url, require_resolution=True)
             cookie_request = httpx.Request("GET", current_url)
             cookies.set_cookie_header(cookie_request)
-            request_headers = dict(merged)
+            target = cookie_request.url
+            same_origin = (origin.scheme, origin.host, origin.port) == (target.scheme, target.host, target.port)
+            if same_origin:
+                request_headers = dict(merged)
+            else:
+                allowed = {"accept", "accept-encoding", "accept-language", "range", "user-agent"}
+                request_headers = {key: value for key, value in merged.items() if key.lower() in allowed}
             if cookie_header := cookie_request.headers.get("Cookie"):
                 request_headers["Cookie"] = cookie_header
-            r = cf.get(
-                current_url,
-                impersonate="chrome131",
-                timeout=timeout,
-                allow_redirects=False,
-                headers=request_headers,
-            )
+            port = target.port or (443 if target.scheme == "https" else 80)
+            pinned_ip = resolved_ips[0]
+            if ":" in pinned_ip:
+                pinned_ip = f"[{pinned_ip}]"
+            # The validated address must be supplied at connection time. A failure
+            # to load or configure libcurl must never fall back to an unpinned call.
+            with cf.Session(
+                impersonate="chrome131", trust_env=False,
+                curl_options={CurlOpt.RESOLVE: [f"{target.raw_host.decode()}:{port}:{pinned_ip}"]},
+            ) as curl:
+                r = curl.get(current_url, timeout=timeout, allow_redirects=False, headers=request_headers)
             if r.status_code in {301, 302, 303, 307, 308}:
                 location = r.headers.get("location")
                 if not location:
@@ -298,6 +313,8 @@ def _fetch(url: str, headers: dict, timeout: float = 8.0, client: httpx.Client |
                 raise RuntimeError(f"HTTP {r.status_code}")
             return _Resp(str(r.url), r.text or "", r.status_code)
         raise RuntimeError("too many redirects")
+    except BlockedUrlError:
+        raise
     except Exception as exc:
         raise last_err or exc
 
@@ -438,7 +455,8 @@ def _extract_douyin(url: str) -> dict:
                 remain = deadline - time.monotonic()
                 if remain <= 0.5:
                     break
-                if not is_douyin(page) and "iesdouyin.com" not in page:
+                host = hostname_of(page)
+                if not is_douyin(page) and not (host == "iesdouyin.com" or host.endswith(".iesdouyin.com")):
                     continue
                 had_ttwid = _has_ttwid_for(client.cookies, page)
                 try:
