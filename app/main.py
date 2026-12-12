@@ -290,6 +290,7 @@ async def _parse_core(url_text: str, opts: CookieOpts, uploaded_path: str | None
         _, blocked = violation
         _unlink_quiet(uploaded_path)
         return _empty_fail(f"不支持会员/DRM 平台：{blocked}")
+    preview_available = result.get("preview_available") is True
     job = STORE.create(
         page_url=result.get("page_url") or url,
         title=result.get("title") or "video",
@@ -306,7 +307,8 @@ async def _parse_core(url_text: str, opts: CookieOpts, uploaded_path: str | None
             "uploaded_cookiefile": uploaded_path,
             "preview_direct_url": result.get("preview_direct_url"),
             "http_headers": result.get("http_headers") or {},
-            "preview_available": result.get("preview_available"),
+            "preview_http_headers": result.get("preview_http_headers"),
+            "preview_available": preview_available,
             "media_verification": result.get("media_verification"),
         },
     )
@@ -320,8 +322,8 @@ async def _parse_core(url_text: str, opts: CookieOpts, uploaded_path: str | None
         "platform": job.platform,
         "download_url": f"/api/download?job={job.id}",
         "direct_url": job.direct_url,
-        "preview_url": f"/api/preview?job={job.id}" if result.get("preview_available") is not False else None,
-        "preview_available": result.get("preview_available"),
+        "preview_url": f"/api/preview?job={job.id}" if preview_available else None,
+        "preview_available": preview_available,
         "media_verification": result.get("media_verification", "unverified"),
         "media_warning": result.get("media_warning"),
         "needs_merge": job.needs_merge,
