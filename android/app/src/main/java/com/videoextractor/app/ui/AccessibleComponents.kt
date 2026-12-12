@@ -147,7 +147,7 @@ fun LabeledOutlinedTextField(
         placeholder = {
             Text(
                 text = placeholder,
-                color = TextMuted.copy(alpha = 0.7f),
+                color = TextMuted,
                 fontSize = 13.sp,
             )
         },
