@@ -79,6 +79,7 @@ object HttpClients {
 
     /** Safely reads cookies stored in local Android WebView CookieManager for a URL. */
     fun webViewCookiesFor(url: String): String? {
+        if (!UrlUtils.isHttpsUrl(url) || UrlUtils.checkBlocked(url) != null) return null
         cookieProviderOverride?.let { provider ->
             return provider(url)?.takeIf { it.isNotBlank() }
         }
@@ -148,14 +149,18 @@ internal class PolicyRedirectInterceptor : Interceptor {
             builder.removeHeader("Content-Length")
             builder.removeHeader("Content-Type")
         }
-        if (original.url.scheme != nextUrl.scheme || original.url.host != nextUrl.host || original.url.port != nextUrl.port) {
+        val sameOrigin = original.url.scheme == nextUrl.scheme &&
+            original.url.host == nextUrl.host && original.url.port == nextUrl.port
+        if (!sameOrigin) {
             builder.removeHeader("Authorization")
             builder.removeHeader("Proxy-Authorization")
         }
         // Cookie path and Secure scope can change even on the same host. Ask CookieManager
         // for this exact target, never forward a flattened Cookie header to a new URL.
         builder.removeHeader("Cookie")
-        HttpClients.webViewCookiesFor(nextUrl.toString())?.let { builder.header("Cookie", it) }
+        if (sameOrigin && original.header("Cookie") != null) {
+            HttpClients.webViewCookiesFor(nextUrl.toString())?.let { builder.header("Cookie", it) }
+        }
         return builder.build()
     }
 

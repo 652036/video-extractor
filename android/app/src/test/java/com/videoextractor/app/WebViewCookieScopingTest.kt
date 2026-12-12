@@ -147,9 +147,8 @@ class WebViewCookieScopingTest {
         assertTrue("m.tiktok.com host-only cookie missing: $outboundCookie", outboundCookie.contains("HOST_ONLY_TIKTOK_M=marker_m"))
         assertTrue("Domain-scoped .tiktok.com cookie missing: $outboundCookie", outboundCookie.contains("tt_domain=shared_ok"))
 
-        val resultCookie = (result as ExtractResult.Success).video.headers["Cookie"].orEmpty()
-        assertFalse("www.tiktok.com cookie leaked into ExtractedVideo headers: $resultCookie", resultCookie.contains("marker_tiktok"))
-        assertTrue("Expected response cookie in ExtractedVideo headers: $resultCookie", resultCookie.contains("resp_cookie=from_m"))
+        assertNull("Page and response cookies must not be attached to a different media URL",
+            (result as ExtractResult.Success).video.headers["Cookie"])
     }
 
     @Test
