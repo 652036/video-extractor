@@ -307,6 +307,55 @@ def test_opaque_engine_does_not_receive_arbitrary_redirector(monkeypatch):
     assert called is False
 
 
+def test_extract_media_isolates_broken_available_and_non_dict_result(monkeypatch):
+    class BrokenAvailableEngine:
+        name = "broken-probe"
+        stage = 20
+
+        def available(self) -> bool:
+            raise RuntimeError("probe crashed")
+
+        def extract(self, _url: str) -> dict:
+            raise AssertionError("unavailable engine must not run")
+
+    class NonDictEngine:
+        name = "non-dict"
+        stage = 20
+
+        def available(self) -> bool:
+            return True
+
+        def extract(self, _url: str):
+            return "unexpected-string"
+
+    class HealthyFallbackEngine:
+        name = "healthy-fallback"
+        stage = 30
+
+        def available(self) -> bool:
+            return True
+
+        def extract(self, _url: str) -> dict:
+            return {"ok": True, "extractor": "healthy-fallback", "direct_url": "https://cdn.invalid/v.mp4"}
+
+    async def expand_inline(url: str) -> str:
+        return url
+
+    async def run_inline(engine, url: str, _timeout: float):
+        return engine.extract(url)
+
+    monkeypatch.setattr(
+        "app.extract.get_engines",
+        lambda: [BrokenAvailableEngine(), NonDictEngine(), HealthyFallbackEngine()],
+    )
+    monkeypatch.setattr("app.extract._expand_share", expand_inline)
+    monkeypatch.setattr("app.extract._run_engine", run_inline)
+
+    result = asyncio.run(extract_media("https://vimeo.com/1084537"))
+    assert result["ok"] is True
+    assert result["extractor"] == "healthy-fallback"
+
+
 def test_job_store_ttl_cleanup_removes_files_and_cookies(tmp_path: Path):
     store = JobStore(ttl=10.0, max_jobs=2)
     video_file = tmp_path / "sample.mp4"
