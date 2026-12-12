@@ -1,12 +1,15 @@
 package com.videoextractor.app.core
 
 import android.webkit.CookieManager
+import okhttp3.Dns
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
+import java.net.InetAddress
 import java.net.ProtocolException
+import java.net.Proxy
 import java.util.concurrent.TimeUnit
 
 object HttpClients {
@@ -26,6 +29,8 @@ object HttpClients {
 
     val default: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .dns(PublicOnlyDns())
             .addInterceptor(PolicyRedirectInterceptor())
             .followRedirects(false)
             .followSslRedirects(false)
@@ -41,6 +46,8 @@ object HttpClients {
             maxRequestsPerHost = 16
         }
         OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .dns(PublicOnlyDns())
             .dispatcher(dispatcher)
             .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
             .addInterceptor(PolicyRedirectInterceptor())
@@ -63,6 +70,8 @@ object HttpClients {
             maxRequestsPerHost = 16
         }
         OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .dns(PublicOnlyDns())
             .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
             .dispatcher(dispatcher)
             .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
@@ -107,6 +116,20 @@ object HttpClients {
 
 internal class BlockedUrlException(message: String) : IOException(message)
 
+/** Rejects hostnames and DNS responses that resolve to any non-public IP address. */
+internal class PublicOnlyDns(private val delegate: Dns = Dns.SYSTEM) : Dns {
+    override fun lookup(hostname: String): List<InetAddress> {
+        if (hostname.isBlank() || UrlUtils.isNonPublicHost(hostname)) {
+            throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
+        }
+        val addresses = delegate.lookup(hostname)
+        if (addresses.any { UrlUtils.isNonPublicAddress(it) }) {
+            throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
+        }
+        return addresses
+    }
+}
+
 /** Follows redirects explicitly so every target is checked before OkHttp opens its connection. */
 internal class PolicyRedirectInterceptor : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
@@ -115,7 +138,8 @@ internal class PolicyRedirectInterceptor : Interceptor {
         request = request.newBuilder().removeHeader(HttpClients.NO_POLICY_REDIRECT_HEADER).build()
 
         repeat(MAX_REDIRECTS + 1) { hop ->
-            if (!request.url.isHttps) throw ProtocolException("仅支持 HTTPS 请求")
+            if (!UrlUtils.isHttpsUrl(request.url.toString())) throw ProtocolException("仅支持无用户凭据的 HTTPS 请求")
+            if (UrlUtils.isNonPublicHost(request.url.host)) throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
             UrlUtils.checkBlocked(request.url.toString())?.let { throw BlockedUrlException(it) }
             val response = chain.proceed(request)
             if (!followRedirects) return response
@@ -137,7 +161,8 @@ internal class PolicyRedirectInterceptor : Interceptor {
         if (response.code !in REDIRECT_CODES) return null
         val location = response.header("Location") ?: return null
         val nextUrl = response.request.url.resolve(location) ?: return null
-        if (!nextUrl.isHttps) throw ProtocolException("链接跳转到了不安全的 HTTP 地址")
+        if (!UrlUtils.isHttpsUrl(nextUrl.toString())) throw ProtocolException("链接跳转到了不安全的地址")
+        if (UrlUtils.isNonPublicHost(nextUrl.host)) throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
 
         UrlUtils.checkBlocked(nextUrl.toString())?.let { throw BlockedUrlException(it) }
 

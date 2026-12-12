@@ -37,8 +37,16 @@ data class ExtractorUiState(
     val snackbarMessage: String? = null,
 )
 
-class ExtractorViewModel(application: Application) : AndroidViewModel(application) {
-    private val engine = VideoExtractorEngine(application.applicationContext)
+class ExtractorViewModel internal constructor(
+    application: Application,
+    private val extractAction: suspend (String, (String) -> Unit) -> ExtractResult,
+    observeDownloads: Boolean,
+) : AndroidViewModel(application) {
+    constructor(application: Application) : this(
+        application = application,
+        extractAction = VideoExtractorEngine(application.applicationContext)::extract,
+        observeDownloads = true,
+    )
 
     private val _state = MutableStateFlow(ExtractorUiState())
     val state: StateFlow<ExtractorUiState> = _state.asStateFlow()
@@ -46,24 +54,26 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
     private var parseJob: Job? = null
 
     init {
-        // Sync live background download state from DownloadService so progress survives
-        // app switching, screen lock, and Activity recreation.
-        viewModelScope.launch {
-            DownloadBus.state.collect { dlState ->
-                _state.update { cur ->
-                    val shouldRestore = !cur.isParsing &&
-                        cur.result == null &&
-                        cur.inputText.isBlank() &&
-                        dlState !is DownloadState.Idle
-                    val restoredResult = if (shouldRestore) {
-                        DownloadBus.activeVideo.value?.let { ExtractResult.Success(it) }
-                    } else {
-                        cur.result
+        if (observeDownloads) {
+            // Sync live background download state from DownloadService so progress survives
+            // app switching, screen lock, and Activity recreation.
+            viewModelScope.launch {
+                DownloadBus.state.collect { dlState ->
+                    _state.update { cur ->
+                        val shouldRestore = !cur.isParsing &&
+                            cur.result == null &&
+                            cur.inputText.isBlank() &&
+                            dlState !is DownloadState.Idle
+                        val restoredResult = if (shouldRestore) {
+                            DownloadBus.activeVideo.value?.let { ExtractResult.Success(it) }
+                        } else {
+                            cur.result
+                        }
+                        cur.copy(
+                            result = restoredResult,
+                            downloadState = dlState,
+                        )
                     }
-                    cur.copy(
-                        result = restoredResult,
-                        downloadState = dlState,
-                    )
                 }
             }
         }
@@ -102,8 +112,17 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun onSharedTextReceived(sharedText: String) {
         if (sharedText.isBlank()) return
-        _state.update { it.copy(inputText = sharedText.trim()) }
-        startExtract()
+        parseJob?.cancel()
+        _state.update {
+            it.copy(
+                inputText = sharedText.trim(),
+                isParsing = false,
+                stageMessage = "",
+                elapsedSeconds = null,
+                result = null,
+                previewEnabled = false,
+            )
+        }
     }
 
     fun startExtract() {
@@ -131,7 +150,7 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
 
         parseJob = viewModelScope.launch {
             val outcome = try {
-                engine.extract(raw) { stage ->
+                extractAction(raw) { stage ->
                     _state.update { it.copy(stageMessage = stage) }
                 }
             } catch (cancelled: CancellationException) {
