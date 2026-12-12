@@ -12,6 +12,9 @@ from app.cookies import CookieOpts, MAX_COOKIE_FILE_BYTES, cookie_scope
 from app.network import policy_client
 
 
+pytestmark = pytest.mark.usefixtures("mock_public_dns")
+
+
 COOKIE_ROWS = (
     ".media.test\tTRUE\t/\tFALSE\t4102444800\tsid\tfake-root\n"
     "media.test\tFALSE\t/private\tFALSE\t4102444800\tsid\tfake-private\n"

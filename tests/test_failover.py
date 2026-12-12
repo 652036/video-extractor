@@ -135,6 +135,7 @@ def _patch_async_orchestration(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_async_engine_exception_and_error_dict_failover(monkeypatch):
     engines = [
         _AsyncFakeEngine("share-page", stage=extract.SHARE_STAGE, raise_exc=RuntimeError("network reset")),
@@ -295,6 +296,7 @@ def test_async_overall_timeout_exhaustion_cancels_hanging_engines(monkeypatch):
 
 
 @pytest.mark.parametrize("bad_result", [None, {}, {"ok": False}, "bad-string", ["unexpected"], 42])
+@pytest.mark.usefixtures("mock_public_dns")
 def test_async_empty_and_malformed_results_isolate_cleanly(monkeypatch, bad_result):
     """Contract test: non-dict and empty results never crash _race and fall back cleanly."""
     engines = [
@@ -317,6 +319,7 @@ def test_async_empty_and_malformed_results_isolate_cleanly(monkeypatch, bad_resu
     assert res["extractor"] == "webparser"
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_async_invalid_media_validation_triggers_failover(monkeypatch):
     """An engine returning ok=True without a direct_url fails validate_result and falls back."""
     engines = [
@@ -547,6 +550,7 @@ class _PicklableSlowEngine:
         }
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_process_work_concurrent_win_terminates_loser_and_releases_slots(monkeypatch):
     baseline = {c.pid for c in multiprocessing.active_children()}
     worker = ProcessWork(2)
@@ -589,6 +593,7 @@ def test_process_work_concurrent_win_terminates_loser_and_releases_slots(monkeyp
     _assert_no_leaked_children(baseline)
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_process_work_timeout_failover_to_healthy_engine(monkeypatch):
     baseline = {c.pid for c in multiprocessing.active_children()}
     worker = ProcessWork(2)
