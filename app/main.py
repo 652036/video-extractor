@@ -46,6 +46,7 @@ from .resources import (
     DOWNLOAD_PROCESS_WORK,
     DOWNLOAD_RATE,
     DOWNLOAD_TRANSFER_ADMISSION,
+    EXTRACT_PROCESS_WORK,
     PARSE_ADMISSION,
     PARSE_RATE,
     ResourceBusy,
@@ -127,6 +128,8 @@ async def _lifespan(_app: FastAPI):
         cleanup_task.cancel()
         with suppress(asyncio.CancelledError):
             await cleanup_task
+        await EXTRACT_PROCESS_WORK.close()
+        await DOWNLOAD_PROCESS_WORK.close()
         await close_preview_client()
         STORE.close()
         STORE.cleanup_orphans()
@@ -375,37 +378,46 @@ async def download(request: Request, job: str = Query(..., min_length=8, max_len
     transfer_lease = DOWNLOAD_TRANSFER_ADMISSION.try_acquire()
     if transfer_lease is None:
         raise HTTPException(429, "下载连接过多，请稍后重试")
-    extra = item.extra or {}
-    opts = CookieOpts(
-        cookiefile=extra.get("cookiefile"),
-        cookies_from_browser=extra.get("cookies_from_browser"),
-    )
-    if not opts.configured():
-        opts = current()
-    try:
-        path = await DOWNLOAD_PROCESS_WORK.run(
-            materialize,
-            item,
-            timeout=DOWNLOAD_TIMEOUT + 5.0,
-            cookie_opts=opts,
+    path: Path | None = None
+    if item.filepath:
+        candidate = Path(item.filepath)
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                path = candidate
+        except OSError:
+            path = None
+    if path is None:
+        extra = item.extra or {}
+        opts = CookieOpts(
+            cookiefile=extra.get("cookiefile"),
+            cookies_from_browser=extra.get("cookies_from_browser"),
         )
-        path = Path(path)
-        STORE.set_path(item.id, path)
-    except ResourceBusy as exc:
-        transfer_lease.release()
-        raise HTTPException(429, str(exc)) from exc
-    except asyncio.TimeoutError as exc:
-        cleanup_job_artifacts(item)
-        transfer_lease.release()
-        raise HTTPException(504, "下载超时") from exc
-    except asyncio.CancelledError:
-        cleanup_job_artifacts(item)
-        transfer_lease.release()
-        raise
-    except Exception as exc:
-        cleanup_job_artifacts(item)
-        transfer_lease.release()
-        raise HTTPException(502, f"下载失败：{exc}") from exc
+        if not opts.configured():
+            opts = current()
+        try:
+            path = await DOWNLOAD_PROCESS_WORK.run(
+                materialize,
+                item,
+                timeout=DOWNLOAD_TIMEOUT + 5.0,
+                cookie_opts=opts,
+            )
+            path = Path(path)
+            STORE.set_path(item.id, path)
+        except ResourceBusy as exc:
+            transfer_lease.release()
+            raise HTTPException(429, str(exc)) from exc
+        except asyncio.TimeoutError as exc:
+            cleanup_job_artifacts(item)
+            transfer_lease.release()
+            raise HTTPException(504, "下载超时") from exc
+        except asyncio.CancelledError:
+            cleanup_job_artifacts(item)
+            transfer_lease.release()
+            raise
+        except Exception as exc:
+            cleanup_job_artifacts(item)
+            transfer_lease.release()
+            raise HTTPException(502, f"下载失败：{exc}") from exc
     filename = sanitize_filename(item.title) + "." + (path.suffix.lstrip(".") or item.ext or "mp4")
     try:
         return _download_response(path, filename, request.headers.get("range"), transfer_lease)

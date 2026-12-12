@@ -88,6 +88,8 @@ def _extract_in_worker(engine, url: str) -> dict:
 
 
 async def _expand_share(url: str) -> str:
+    if not is_share_url(canonical_media_url(url)):
+        return expand_share_url(url)
     return await EXTRACT_PROCESS_WORK.run(expand_share_url, url, timeout=12.0)
 
 
