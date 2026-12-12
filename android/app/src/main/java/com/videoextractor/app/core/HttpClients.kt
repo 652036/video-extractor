@@ -1,16 +1,40 @@
 package com.videoextractor.app.core
 
 import android.webkit.CookieManager
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
 import java.net.ProtocolException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 object HttpClients {
     internal const val NO_POLICY_REDIRECT_HEADER = "X-VideoExtractor-No-Policy-Redirect"
+    internal const val COOKIE_CACHE_TTL_MS = 30_000L
+    private const val MAX_COOKIE_CACHE_ENTRIES = 128
+
+    internal data class CookieCacheKey(
+        val scheme: String,
+        val host: String,
+        val port: Int,
+        val directoryPath: String,
+    )
+
+    private data class CachedCookieEntry(
+        val cookie: String?,
+        val expiresAtMs: Long,
+    )
+
+    private val cookieCache = ConcurrentHashMap<CookieCacheKey, CachedCookieEntry>()
+
+    @Volatile
+    internal var cookieProvider: (String) -> String? = ::readSystemWebViewCookies
+
+    @Volatile
+    internal var clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 
     const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -32,6 +56,19 @@ object HttpClients {
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /**
+     * Shared preview playback client derived from [default] so it reuses the warm
+     * ConnectionPool and Dispatcher from [com.videoextractor.app.engine.MediaVerifier].
+     * Attaches WebView cookies in a single pass before [PolicyRedirectInterceptor] runs.
+     */
+    val playback: OkHttpClient by lazy {
+        default.newBuilder().apply {
+            interceptors().add(0, PlaybackCookieInterceptor())
+        }
+            .readTimeout(30, TimeUnit.SECONDS)
             .build()
     }
 
@@ -74,8 +111,58 @@ object HttpClients {
             .build()
     }
 
-    /** Safely reads cookies stored in local Android WebView CookieManager for a URL. */
+    /** Safely reads cookies stored in local Android WebView CookieManager for a URL with short-lived caching. */
     fun webViewCookiesFor(url: String): String? {
+        val key = cookieCacheKeyFor(url) ?: return readCookieValue(url)
+        val now = clockMs()
+        cookieCache[key]?.let { cached ->
+            if (now < cached.expiresAtMs) return cached.cookie
+        }
+        val fresh = readCookieValue(url)
+        if (cookieCache.size >= MAX_COOKIE_CACHE_ENTRIES) {
+            cookieCache.entries.removeIf { it.value.expiresAtMs <= now }
+            if (cookieCache.size >= MAX_COOKIE_CACHE_ENTRIES) {
+                cookieCache.clear()
+            }
+        }
+        cookieCache[key] = CachedCookieEntry(fresh, now + COOKIE_CACHE_TTL_MS)
+        return fresh
+    }
+
+    /** Clears all cached WebView cookie lookups immediately. */
+    fun invalidateCookieCache() {
+        cookieCache.clear()
+    }
+
+    internal fun cookieCacheKeyFor(url: String): CookieCacheKey? {
+        val parsed = url.toHttpUrlOrNull() ?: return null
+        val path = parsed.encodedPath
+        val lastSlash = path.lastIndexOf('/')
+        val rawDir = if (lastSlash >= 0) path.substring(0, lastSlash + 1) else "/"
+        val normalizedDir = rawDir.replace(Regex("/+"), "/")
+        return CookieCacheKey(
+            scheme = parsed.scheme,
+            host = parsed.host,
+            port = parsed.port,
+            directoryPath = normalizedDir,
+        )
+    }
+
+    internal fun resetCookieLookupForTest() {
+        cookieProvider = ::readSystemWebViewCookies
+        clockMs = { System.nanoTime() / 1_000_000L }
+        invalidateCookieCache()
+    }
+
+    private fun readCookieValue(url: String): String? {
+        return try {
+            cookieProvider(url)?.takeIf { it.isNotBlank() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun readSystemWebViewCookies(url: String): String? {
         return try {
             CookieManager.getInstance().getCookie(url)?.takeIf { it.isNotBlank() }
         } catch (_: Throwable) {
@@ -99,6 +186,21 @@ object HttpClients {
 }
 
 internal class BlockedUrlException(message: String) : IOException(message)
+
+/**
+ * Attaches WebView cookies in a single pass before [PolicyRedirectInterceptor] runs.
+ * Redirect hops are handled inside [PolicyRedirectInterceptor] without re-entering this interceptor.
+ */
+internal class PlaybackCookieInterceptor : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val original = chain.request()
+        val builder = original.newBuilder().removeHeader("Cookie")
+        if (original.url.isHttps) {
+            HttpClients.webViewCookiesFor(original.url.toString())?.let { builder.header("Cookie", it) }
+        }
+        return chain.proceed(builder.build())
+    }
+}
 
 /** Follows redirects explicitly so every target is checked before OkHttp opens its connection. */
 internal class PolicyRedirectInterceptor : Interceptor {
