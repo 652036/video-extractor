@@ -8,11 +8,13 @@ import socket
 import tempfile
 import threading
 import time
-from typing import Iterator
+from typing import TYPE_CHECKING, Iterator
 
 import pytest
-from playwright.sync_api import Page
 import uvicorn
+
+if TYPE_CHECKING:
+    from playwright.sync_api import Page
 
 import app.main as main_mod
 from app.jobs import STORE

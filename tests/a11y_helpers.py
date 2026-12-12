@@ -8,10 +8,10 @@ import html
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from axe_playwright_python.sync_playwright import Axe
-from playwright.sync_api import Page
+if TYPE_CHECKING:
+    from playwright.sync_api import Page
 
 WCAG_22_TAGS: list[str] = [
     "wcag2a",
@@ -206,6 +206,8 @@ def run_axe_scan(
     collector: WebA11yReportCollector | None = None,
 ) -> AxeStateReport:
     """Run axe-core against the current page state and classify violations."""
+    from axe_playwright_python.sync_playwright import Axe
+
     active_tags = list(tags or WCAG_22_TAGS)
     active_allowlist = BASELINE_AXE_ALLOWLIST if allowlist is None else allowlist
     raw = Axe().run(
