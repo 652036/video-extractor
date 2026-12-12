@@ -10,15 +10,22 @@ from pathlib import Path
 
 import httpx
 import pytest
+import yt_dlp
 from fastapi.testclient import TestClient
 from yt_dlp.utils import DownloadError
 
 from app.config import COOKIE_UPLOAD_DIR
 from app.cookies import MAX_COOKIE_FILE_BYTES, resolve_local_path, save_uploaded_cookies
+from app.download import _cleanup_stem, materialize
 from app.engines.sharepage import _media_urls, _parse_kuaishou_html
-from app.engines.ytdlp import _DownloadBudget, _pick_preview_format
+from app.engines.ytdlp import (
+    YtDlpEngine,
+    _DownloadBudget,
+    _cleanup_download_artifacts,
+    _pick_preview_format,
+)
 from app.extract import extract_media
-from app.jobs import JobStore
+from app.jobs import Job, JobStore
 from app.main import MAX_PARSE_BODY_BYTES, _download_range, app
 from app.network import BlockedUrlError, blocked_result_url, policy_client
 from app.preview import _bounded_range, _local_range
@@ -489,3 +496,156 @@ def test_fastapi_endpoints_and_cookie_cleanup_on_fail():
         assert r3.json()["ok"] is False
         after = set(COOKIE_UPLOAD_DIR.glob("c_*.txt")) if COOKIE_UPLOAD_DIR.exists() else set()
         assert after == before
+
+
+def test_materialize_escapes_ytdlp_template_and_preserves_unrelated_files(
+    tmp_path: Path, monkeypatch
+):
+    downloads_dir = tmp_path / "downloads"
+    downloads_dir.mkdir()
+    canary = downloads_dir / "other_job_canary.mp4"
+    canary.write_bytes(b"inert-canary-media-bytes")
+    gitkeep = downloads_dir / ".gitkeep"
+    gitkeep.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr("app.download.DOWNLOAD_DIR", downloads_dir)
+    monkeypatch.setattr("app.download.STORE", JobStore(download_dir=downloads_dir))
+
+    job = Job(
+        id="deadbeef12345678",
+        page_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        title="[!.]%(id)s",
+        ext="mp4",
+        filesize=None,
+        thumbnail=None,
+        extractor="yt-dlp",
+        platform="YouTube",
+        direct_url=None,
+    )
+
+    prepared_paths: list[str] = []
+    part_file = downloads_dir / "[!.]%(id)s_deadbeef.mp4.part"
+    frag_file = downloads_dir / "[!.]%(id)s_deadbeef.f137.mp4"
+
+    def fake_extract_info(self, url, download=True, **_kwargs):
+        prepared = self.prepare_filename({"id": "INJECTED_MARKER", "ext": "mp4"})
+        prepared_paths.append(prepared)
+        part_file.write_bytes(b"partial-data")
+        frag_file.write_bytes(b"fragment-data")
+        raise DownloadError("simulated failure")
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", fake_extract_info)
+
+    with pytest.raises(DownloadError, match="simulated failure"):
+        materialize(job)
+
+    assert len(prepared_paths) == 1
+    assert "INJECTED_MARKER" not in prepared_paths[0]
+    assert Path(prepared_paths[0]) == downloads_dir / "[!.]%(id)s_deadbeef.mp4"
+    assert not part_file.exists()
+    assert not frag_file.exists()
+    assert canary.exists()
+    assert gitkeep.exists()
+
+
+def test_ytdlp_download_to_handles_metachar_title_success_and_error(
+    tmp_path: Path, monkeypatch
+):
+    downloads_dir = tmp_path / "downloads"
+    downloads_dir.mkdir()
+    canary = downloads_dir / "other_job_canary.mp4"
+    canary.write_bytes(b"canary")
+    outtmpl = str(downloads_dir / "[!.]%%(id)s_deadbeef.%(ext)s")
+    expected_path = downloads_dir / "[!.]%(id)s_deadbeef.mp4"
+
+    def fake_extract_ok(self, url, download=True, **_kwargs):
+        info = {"id": "INJECTED_MARKER", "ext": "mp4"}
+        prepared = Path(self.prepare_filename(info))
+        prepared.write_bytes(b"video-bytes")
+        return info
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", fake_extract_ok)
+    result = YtDlpEngine().download_to(
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        outtmpl,
+        max_bytes=1024,
+        max_seconds=30.0,
+    )
+    assert result == str(expected_path)
+    assert expected_path.is_file()
+    assert canary.exists()
+
+    part_file = downloads_dir / "[!.]%(id)s_deadbeef.mp4.part"
+
+    def fake_extract_fail(self, url, download=True, **_kwargs):
+        part_file.write_bytes(b"partial")
+        raise DownloadError("boom")
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", fake_extract_fail)
+    with pytest.raises(DownloadError, match="boom"):
+        YtDlpEngine().download_to(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            outtmpl,
+            max_bytes=1024,
+            max_seconds=30.0,
+        )
+    assert not part_file.exists()
+    assert not expected_path.exists()
+    assert canary.exists()
+
+
+def test_cleanup_download_artifacts_uses_literal_prefix(tmp_path: Path):
+    canary = tmp_path / "other_job_canary.mp4"
+    canary.write_bytes(b"canary")
+    gitkeep = tmp_path / ".gitkeep"
+    gitkeep.write_text("", encoding="utf-8")
+    similar_other = tmp_path / "[!.]%(id)s_deadbeef_other.mp4"
+    similar_other.write_bytes(b"other-job")
+    own_part = tmp_path / "[!.]%(id)s_deadbeef.mp4.part"
+    own_part.write_bytes(b"part")
+    own_frag = tmp_path / "[!.]%(id)s_deadbeef.f140.m4a"
+    own_frag.write_bytes(b"frag")
+    pct_part = tmp_path / "100%_clip_deadbeef.mp4.part"
+    pct_part.write_bytes(b"pct")
+
+    _cleanup_download_artifacts(str(tmp_path / "[!.]%%(id)s_deadbeef.%(ext)s"))
+    assert not own_part.exists()
+    assert not own_frag.exists()
+    assert canary.exists()
+    assert gitkeep.exists()
+    assert similar_other.exists()
+    assert pct_part.exists()
+
+    _cleanup_download_artifacts(str(tmp_path / "100%%_clip_deadbeef.%(ext)s"))
+    assert not pct_part.exists()
+    assert canary.exists()
+
+    # Unescaped leading template token produces empty prefix and deletes nothing.
+    _cleanup_download_artifacts(str(tmp_path / "%(id)s.%(ext)s"))
+    assert canary.exists()
+    assert gitkeep.exists()
+
+    # Missing directory does not raise.
+    _cleanup_download_artifacts(str(tmp_path / "nonexistent" / "video_deadbeef.%(ext)s"))
+
+
+def test_cleanup_stem_uses_literal_prefix(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("app.download.DOWNLOAD_DIR", tmp_path)
+    canary = tmp_path / "other_job_canary.mp4"
+    canary.write_bytes(b"canary")
+    gitkeep = tmp_path / ".gitkeep"
+    gitkeep.write_text("", encoding="utf-8")
+    similar_other = tmp_path / "[!.]%(id)s_deadbeef_other.mp4"
+    similar_other.write_bytes(b"other")
+    own_mp4 = tmp_path / "[!.]%(id)s_deadbeef.mp4"
+    own_mp4.write_bytes(b"mp4")
+    own_part = tmp_path / "[!.]%(id)s_deadbeef.mp4.part"
+    own_part.write_bytes(b"part")
+
+    _cleanup_stem("[!.]%(id)s_deadbeef")
+
+    assert not own_mp4.exists()
+    assert not own_part.exists()
+    assert canary.exists()
+    assert gitkeep.exists()
+    assert similar_other.exists()
