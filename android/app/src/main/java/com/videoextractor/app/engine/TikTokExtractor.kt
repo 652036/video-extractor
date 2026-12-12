@@ -55,7 +55,7 @@ object TikTokExtractor {
         return null
     }
 
-    private fun parseItemStruct(item: JSONObject, pageUrl: String, responseCookies: String? = null): ExtractResult? {
+    private fun parseItemStruct(item: JSONObject, pageUrl: String): ExtractResult? {
         val video = item.optJSONObject("video")
         if (video == null) {
             return if (item.has("imagePost")) ExtractResult.NoVideo("该 TikTok 帖子为图文内容（无视频）") else null
@@ -93,10 +93,6 @@ object TikTokExtractor {
             "User-Agent" to HttpClients.DESKTOP_UA,
             "Referer" to "https://www.tiktok.com/",
         )
-        if (!responseCookies.isNullOrBlank()) {
-            headers["Cookie"] = responseCookies
-        }
-
         return ExtractResult.Success(
             ExtractedVideo(
                 title = title,
@@ -112,7 +108,6 @@ object TikTokExtractor {
 
     fun extract(url: String, client: OkHttpClient = HttpClients.default): ExtractResult? {
         if (!UrlUtils.isTikTok(url)) return null
-        val webCookies = HttpClients.webViewCookiesFor("https://www.tiktok.com/")
         val requestedId = UrlUtils.tiktokVideoIdOf(url)
         val targets = buildList {
             add(url)
@@ -123,33 +118,22 @@ object TikTokExtractor {
         }
 
         for (target in targets) {
+            val targetCookies = HttpClients.webViewCookiesFor(target)
             val reqBuilder = Request.Builder()
                 .url(target)
                 .header("User-Agent", HttpClients.DESKTOP_UA)
                 .header("Accept", "text/html,application/xhtml+xml")
                 .header("Accept-Language", "en-US,en;q=0.9")
                 .header("Referer", "https://www.tiktok.com/")
-            webCookies?.let { reqBuilder.header("Cookie", it) }
+            targetCookies?.let { reqBuilder.header("Cookie", it) }
 
             val hit = try {
                 client.newCall(reqBuilder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) return@use null
-                    val setCookies = resp.headers("Set-Cookie")
-                        .mapNotNull { it.substringBefore(';').trim().takeIf { p -> p.contains('=') } }
-                    val mergedCookies = listOfNotNull(webCookies, setCookies.joinToString("; ").ifBlank { null })
-                        .joinToString("; ")
-                        .ifBlank { null }
                     val finalUrl = resp.request.url.toString()
                     val finalId = UrlUtils.tiktokVideoIdOf(finalUrl)
                     if (requestedId != null && finalId != null && requestedId != finalId) return@use null
-                    val res = parseHtml(resp.body?.string().orEmpty(), if (requestedId != null) url else finalUrl)
-                    if (res is ExtractResult.Success && !mergedCookies.isNullOrBlank()) {
-                        val h = res.video.headers.toMutableMap()
-                        h["Cookie"] = mergedCookies
-                        ExtractResult.Success(res.video.copy(headers = h))
-                    } else {
-                        res
-                    }
+                    parseHtml(resp.body?.string().orEmpty(), if (requestedId != null) url else finalUrl)
                 }
             } catch (_: Exception) {
                 null
