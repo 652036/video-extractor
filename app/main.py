@@ -113,14 +113,14 @@ class _ParseBodyLimitMiddleware:
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    STORE.cleanup()
-    STORE.cleanup_orphans()
+    await asyncio.to_thread(STORE.cleanup)
+    await asyncio.to_thread(STORE.cleanup_orphans)
 
     async def cleanup_loop() -> None:
         while True:
             await asyncio.sleep(CLEANUP_INTERVAL)
-            STORE.cleanup()
-            STORE.cleanup_orphans()
+            await asyncio.to_thread(STORE.cleanup)
+            await asyncio.to_thread(STORE.cleanup_orphans)
 
     cleanup_task = asyncio.create_task(cleanup_loop(), name="job-cleanup")
     try:
@@ -131,7 +131,7 @@ async def _lifespan(_app: FastAPI):
             await cleanup_task
         await close_preview_client()
         STORE.close()
-        STORE.cleanup_orphans()
+        await asyncio.to_thread(STORE.cleanup_orphans)
 
 
 app = FastAPI(title="公开视频提取 · video-extractor", version=__version__, docs_url="/api/docs", lifespan=_lifespan)

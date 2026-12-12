@@ -27,6 +27,8 @@ def parse_host_header(raw_host: str | None) -> str | None:
         return None
     if any(ch in cleaned for ch in ("/", "?", "#", "@", "\\", "*")):
         return None
+    if cleaned.startswith("[") and cleaned.partition("]")[2][:1] not in ("", ":"):
+        return None
     if cleaned.endswith(":"):
         return None
     try:
@@ -85,8 +87,6 @@ def _normalize_allowed_host_entry(raw: str | None) -> str | None:
 def get_allowed_hosts() -> frozenset[str]:
     """Return the normalized allowlist of permitted Host header hostnames."""
     allowed: set[str] = set(DEFAULT_ALLOWED_HOSTS)
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        allowed.add("testserver")
 
     configured_host = _normalize_allowed_host_entry(os.environ.get("VIDEO_EXTRACTOR_HOST"))
     if configured_host:
