@@ -211,7 +211,8 @@ object UrlUtils {
 
     fun isHttpsUrl(url: String?): Boolean {
         if (url.isNullOrBlank()) return false
-        return url.toHttpUrlOrNull()?.isHttps == true
+        val parsed = url.toHttpUrlOrNull() ?: return false
+        return parsed.isHttps && parsed.encodedUsername.isEmpty() && parsed.encodedPassword.isEmpty()
     }
 
     fun hostnameOf(url: String?): String {
@@ -272,6 +273,7 @@ object UrlUtils {
     private fun isNonPublicIpv4Bytes(bytes: ByteArray, offset: Int): Boolean {
         val b0 = bytes[offset].toInt() and 0xFF
         val b1 = bytes[offset + 1].toInt() and 0xFF
+        val b2 = bytes[offset + 2].toInt() and 0xFF
         return when {
             b0 == 0 -> true // 0.0.0.0/8 unspecified
             b0 == 10 -> true // 10.0.0.0/8 RFC1918
@@ -280,6 +282,10 @@ object UrlUtils {
             b0 == 169 && b1 == 254 -> true // 169.254.0.0/16 link-local
             b0 == 172 && (b1 and 0xF0) == 16 -> true // 172.16.0.0/12 RFC1918
             b0 == 192 && b1 == 168 -> true // 192.168.0.0/16 RFC1918
+            b0 == 192 && b1 == 0 && (b2 == 0 || b2 == 2) -> true // Special use and documentation
+            b0 == 192 && b1 == 88 && b2 == 99 -> true // Deprecated transition relay
+            b0 == 198 && (b1 == 18 || b1 == 19 || (b1 == 51 && b2 == 100)) -> true
+            b0 == 203 && b1 == 0 && b2 == 113 -> true // TEST-NET-3
             b0 >= 224 -> true // 224.0.0.0/4 multicast and 240.0.0.0/4 reserved/broadcast
             else -> false
         }
@@ -331,11 +337,13 @@ object UrlUtils {
 
         val b0 = bytes[0].toInt() and 0xFF
         val b1 = bytes[1].toInt() and 0xFF
+        val b2 = bytes[2].toInt() and 0xFF
+        val b3 = bytes[3].toInt() and 0xFF
         return when {
-            (b0 and 0xFE) == 0xFC -> true // fc00::/7 ULA
-            b0 == 0xFE && (b1 and 0xC0) == 0x80 -> true // fe80::/10 link-local
-            b0 == 0xFE && (b1 and 0xC0) == 0xC0 -> true // fec0::/10 site-local
-            b0 == 0xFF -> true // ff00::/8 multicast
+            (b0 and 0xE0) != 0x20 -> true // Outside global unicast
+            b0 == 0x20 && b1 == 0x02 -> true // Deprecated 6to4
+            b0 == 0x20 && b1 == 0x01 && (b2 < 2 || (b2 == 0x0D && b3 == 0xB8)) -> true
+            b0 == 0x3F && b1 == 0xFF && (b2 and 0xF0) == 0 -> true // Documentation
             else -> false
         }
     }

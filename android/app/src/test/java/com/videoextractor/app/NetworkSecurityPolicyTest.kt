@@ -97,6 +97,16 @@ class NetworkSecurityPolicyTest {
     }
 
     @Test
+    fun outboundClientsUseDirectRoutesAndRejectEmbeddedCredentials() {
+        assertEquals(java.net.Proxy.NO_PROXY, HttpClients.default.proxy)
+        assertEquals(java.net.Proxy.NO_PROXY, HttpClients.download.proxy)
+        assertEquals(java.net.Proxy.NO_PROXY, HttpClients.downloadH1.proxy)
+        assertFalse(UrlUtils.isHttpsUrl("https://account:password@public.example/media"))
+        assertTrue(UrlUtils.isNonPublicUrl("https://192.0.2.1/video.mp4"))
+        assertTrue(UrlUtils.isNonPublicUrl("https://[2001:db8::1]/video.mp4"))
+    }
+
+    @Test
     fun publicOnlyDnsRejectsNonPublicAndMixedDualStackResponses() {
         val publicV4 = InetAddress.getByAddress("public.example", byteArrayOf(93, 184.toByte(), 216.toByte(), 34))
         val publicV6 = InetAddress.getByAddress(

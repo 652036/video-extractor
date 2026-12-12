@@ -8,12 +8,12 @@ from contextlib import suppress
 import logging
 from pathlib import Path
 import shutil
-import time
 from urllib.parse import quote
 
+import anyio
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
@@ -43,6 +43,7 @@ from .download import DownloadLimitExceeded, DownloadTimedOut, cleanup_job_artif
 from .extract import engines_status, extract_media, normalize_input
 from .jobs import STORE
 from .network import blocked_result_url
+from .preview import ManagedStreamingResponse, stream_local_file
 from .preview import close_client as close_preview_client, router as preview_router
 from .redaction import redact_exception, redact_text
 from .resources import (
@@ -474,7 +475,7 @@ async def download(request: Request, job: str = Query(..., min_length=8, max_len
         raise HTTPException(502, "下载失败") from exc
     filename = sanitize_filename(item.title) + "." + (path.suffix.lstrip(".") or item.ext or "mp4")
     try:
-        return _download_response(path, filename, request.headers.get("range"), transfer_lease)
+        return await _download_response(path, filename, request.headers.get("range"), transfer_lease)
     except ValueError as exc:
         transfer_lease.release()
         raise HTTPException(416, str(exc)) from exc
@@ -483,11 +484,14 @@ async def download(request: Request, job: str = Query(..., min_length=8, max_len
         raise
 
 
-def _download_response(path: Path, filename: str, raw_range: str | None, lease):
-    total = path.stat().st_size
+async def _download_response(path: Path, filename: str, raw_range: str | None, lease):
+    total = (await anyio.to_thread.run_sync(path.stat)).st_size
     if total <= 0 or total > MAX_DOWNLOAD_BYTES:
         raise ValueError("下载文件大小无效")
-    start, end = _download_range(raw_range, total)
+    try:
+        start, end = _download_range(raw_range, total)
+    except ValueError as exc:
+        raise HTTPException(416, str(exc), headers={"Content-Range": f"bytes */{total}"}) from exc
     length = end - start + 1
     partial = raw_range is not None
     headers = {
@@ -499,23 +503,8 @@ def _download_response(path: Path, filename: str, raw_range: str | None, lease):
         headers["Content-Range"] = f"bytes {start}-{end}/{total}"
     media = "video/mp4" if path.suffix.lower() in {".mp4", ".m4v"} else "application/octet-stream"
 
-    async def body():
-        deadline = time.monotonic() + DOWNLOAD_RESPONSE_TIMEOUT
-        remaining = length
-        try:
-            with path.open("rb") as fh:
-                fh.seek(start)
-                while remaining > 0 and time.monotonic() < deadline:
-                    chunk = fh.read(min(64 * 1024, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    yield chunk
-        finally:
-            lease.release()
-
-    return StreamingResponse(
-        body(),
+    return ManagedStreamingResponse(
+        stream_local_file(path, start, length, DOWNLOAD_RESPONSE_TIMEOUT, lease),
         status_code=206 if partial else 200,
         media_type=media,
         headers=headers,
