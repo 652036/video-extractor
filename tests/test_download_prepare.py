@@ -18,7 +18,8 @@ SYNTHETIC_MP4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 48
 
 @pytest.fixture(autouse=True)
 def _fresh_download_rate(monkeypatch):
-    monkeypatch.setattr(main_mod, "DOWNLOAD_RATE", SlidingWindowRateLimiter(limit=100, window=60.0))
+    for limiter in ("DOWNLOAD_RATE", "DOWNLOAD_PREPARE_RATE", "DOWNLOAD_MATERIALIZE_RATE"):
+        monkeypatch.setattr(main_mod, limiter, SlidingWindowRateLimiter(limit=100, window=60.0))
 
 
 def _create_job(filepath: Path | None = None):
@@ -90,18 +91,64 @@ def test_download_prepare_expired_job_returns_404():
     assert "重新解析" in resp.json()["detail"]
 
 
+def test_prepare_does_not_spend_the_attachment_request_budget(tmp_path, monkeypatch):
+    path = tmp_path / "ready.mp4"
+    path.write_bytes(SYNTHETIC_MP4)
+    job = _create_job(filepath=path)
+    monkeypatch.setattr(main_mod, "DOWNLOAD_RATE", SlidingWindowRateLimiter(limit=1, window=60.0))
+
+    with TestClient(main_mod.app, base_url="http://localhost") as client:
+        prepared = client.post("/api/download/prepare", json={"job": job.id})
+        assert prepared.status_code == 200
+        attachment = client.get(prepared.json()["download_url"])
+        assert attachment.status_code == 200
+        assert attachment.content == SYNTHETIC_MP4
+        assert client.get(prepared.json()["download_url"]).status_code == 429
+
+
+def test_prepare_and_direct_download_share_the_materialization_budget(tmp_path, monkeypatch):
+    path = tmp_path / "ready.mp4"
+    path.write_bytes(SYNTHETIC_MP4)
+    first = _create_job()
+    second = _create_job()
+    monkeypatch.setattr(main_mod, "DOWNLOAD_MATERIALIZE_RATE", SlidingWindowRateLimiter(limit=1))
+
+    async def fake_run(_fn, item, **_kwargs):
+        assert item.id == first.id
+        return path
+
+    monkeypatch.setattr(main_mod.DOWNLOAD_PROCESS_WORK, "run", fake_run)
+    with TestClient(main_mod.app, base_url="http://localhost") as client:
+        prepared = client.post("/api/download/prepare", json={"job": first.id})
+        assert prepared.status_code == 200
+        assert client.get(f"/api/download?job={second.id}").status_code == 429
+        assert client.get(prepared.json()["download_url"]).status_code == 200
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_prepare_rejects_an_oversized_body(chunked):
+    body = b'{"job":"job_12345678","unused":"' + b"x" * 8192 + b'"}'
+    with TestClient(main_mod.app, base_url="http://localhost") as client:
+        result = client.post(
+            "/api/download/prepare",
+            content=iter((body[:3000], body[3000:])) if chunked else body,
+            headers={"Content-Type": "application/json"},
+        )
+    assert result.status_code == 413
+
+
 def test_download_prepare_rate_limit_and_busy_return_429(monkeypatch):
     with TestClient(main_mod.app) as client:
         job = _create_job()
 
         # 1. Rate limiter exceeded
         exhausted_rate = SlidingWindowRateLimiter(limit=0, window=60.0)
-        monkeypatch.setattr(main_mod, "DOWNLOAD_RATE", exhausted_rate)
+        monkeypatch.setattr(main_mod, "DOWNLOAD_PREPARE_RATE", exhausted_rate)
         resp = client.post("/api/download/prepare", json={"job": job.id})
         assert resp.status_code == 429
 
         # 2. Transfer admission saturated
-        monkeypatch.setattr(main_mod, "DOWNLOAD_RATE", SlidingWindowRateLimiter(limit=100, window=60.0))
+        monkeypatch.setattr(main_mod, "DOWNLOAD_PREPARE_RATE", SlidingWindowRateLimiter(limit=100, window=60.0))
         busy_transfer = CapacityLimiter(1)
         held = busy_transfer.try_acquire()
         assert held is not None
@@ -135,7 +182,8 @@ def test_download_prepare_upstream_failure_returns_502_and_cleans_up(monkeypatch
     with TestClient(main_mod.app) as client:
         resp = client.post("/api/download/prepare", json={"job": job.id})
     assert resp.status_code == 502
-    assert "upstream reset" in resp.json()["detail"]
+    assert resp.json()["detail"] == "下载失败"
+    assert "upstream reset" not in resp.text
     assert cleaned == [job.id]
 
 

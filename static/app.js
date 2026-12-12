@@ -48,7 +48,7 @@ let currentJob = "";
 let currentThumbnail = "";
 let previewCollapsed = false;
 let isParsing = false;
-let isDownloading = false;
+let activeDownload = null;
 let dlTimer = null;
 
 function setLiveText(el, message) {
@@ -100,8 +100,9 @@ function stopDownloadTimer() {
 }
 
 function resetDownloadFeedback() {
+  activeDownload?.abort();
+  activeDownload = null;
   stopDownloadTimer();
-  isDownloading = false;
   const dl = $("dl");
   dl.removeAttribute("aria-busy");
   dl.removeAttribute("aria-disabled");
@@ -224,7 +225,7 @@ function showDownloadError(message, focusTargetId) {
   $("dlErrorActions").hidden = false;
   setLiveText($("dlError"), message);
   const target = $(focusTargetId || "dlRetry");
-  if (target) target.focus();
+  if (target && document.activeElement === $("dl")) target.focus();
 }
 
 function formatPrepareError(status, detail) {
@@ -259,9 +260,12 @@ function formatPrepareError(status, detail) {
 }
 
 async function startDownload() {
-  if (isDownloading || !currentJob) return;
-  isDownloading = true;
+  if (activeDownload || !currentJob) return;
+  const job = currentJob;
+  const controller = new AbortController();
+  activeDownload = controller;
   const dl = $("dl");
+  if (document.activeElement === $("dlRetry")) dl.focus();
   dl.setAttribute("aria-busy", "true");
   dl.setAttribute("aria-disabled", "true");
   dl.textContent = "正在准备下载…";
@@ -278,12 +282,12 @@ async function startDownload() {
   }, 1000);
   setLiveText($("dlStatus"), "正在服务器准备视频文件，请稍候…");
 
-  let succeeded = false;
   try {
     const r = await fetch("/api/download/prepare", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ job: currentJob }),
+      body: JSON.stringify({ job }),
+      signal: controller.signal,
     });
     let data = null;
     try {
@@ -291,30 +295,36 @@ async function startDownload() {
     } catch {
       data = null;
     }
+    if (activeDownload !== controller) return;
     if (!r.ok || !data || !data.ok) {
       const detail = data && (data.detail || data.error);
       const errInfo = formatPrepareError(r.status, detail);
       showDownloadError(errInfo.message, errInfo.focusTarget);
       return;
     }
-    succeeded = true;
+    const downloadUrl = `/api/download?job=${encodeURIComponent(job)}`;
+    if (data.download_url !== downloadUrl) {
+      showDownloadError("下载地址无效，请重试下载或重新解析", "dlRetry");
+      return;
+    }
     const readyMsg = data.filename
       ? `准备完成，正在保存 ${data.filename}`
       : "准备完成，正在开始下载";
     setLiveText($("dlStatus"), readyMsg);
-    triggerAttachmentDownload(data.download_url, data.filename);
+    triggerAttachmentDownload(downloadUrl, data.filename);
   } catch (err) {
-    showDownloadError("网络错误，无法准备下载：" + err, "dlRetry");
+    if (activeDownload === controller) {
+      showDownloadError("网络错误，无法准备下载：" + err, "dlRetry");
+    }
   } finally {
-    stopDownloadTimer();
-    $("dlProgress").hidden = true;
-    $("dlElapsed").textContent = "";
-    isDownloading = false;
-    dl.removeAttribute("aria-busy");
-    dl.removeAttribute("aria-disabled");
-    dl.textContent = "下载视频";
-    if (succeeded) {
-      dl.focus();
+    if (activeDownload === controller) {
+      activeDownload = null;
+      stopDownloadTimer();
+      $("dlProgress").hidden = true;
+      $("dlElapsed").textContent = "";
+      dl.removeAttribute("aria-busy");
+      dl.removeAttribute("aria-disabled");
+      dl.textContent = "下载视频";
     }
   }
 }
@@ -427,7 +437,11 @@ $("parse").onclick = async () => {
       preview.removeAttribute("poster");
       $("thumb").hidden = true;
     }
-    if (data.preview_available === false) {
+    if (!data.preview_url || data.preview_available !== true) {
+      preview.onerror = null;
+      preview.pause();
+      preview.removeAttribute("src");
+      preview.load();
       preview.hidden = true;
       toggle.hidden = true;
       if (currentThumbnail) $("thumb").hidden = false;
@@ -436,7 +450,7 @@ $("parse").onclick = async () => {
         (data.media_warning || "当前格式没有可用的单文件预览") + "；下载时会重新提取或合并媒体。",
       );
     } else {
-      preview.src = data.preview_url || ("/api/preview?job=" + data.job);
+      preview.src = data.preview_url;
       preview.hidden = false;
       toggle.hidden = false;
       toggle.setAttribute("aria-expanded", "true");

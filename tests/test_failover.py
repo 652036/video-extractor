@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import multiprocessing
+import os
 import time
 from typing import Any, Callable
 
@@ -520,6 +521,7 @@ class _PicklableFastEngine:
             "extractor": self.name,
             "direct_url": "https://cdn.invalid/video.mp4",
             "_media_checked": True,
+            "worker_pid": os.getpid(),
         }
 
 
@@ -565,7 +567,21 @@ def test_process_work_concurrent_win_terminates_loser_and_releases_slots(monkeyp
         ],
     )
 
-    result = asyncio.run(extract.extract_media(NON_CN_URL))
+    async def scenario():
+        try:
+            result = await extract.extract_media(NON_CN_URL)
+            idle_pids = {w.process.pid for w in worker._idle}
+            assert idle_pids == {result["worker_pid"]}
+            active_pids = {child.pid for child in multiprocessing.active_children()}
+            assert active_pids - baseline == idle_pids
+            assert worker._limiter.active == 0
+            assert browser_admission.active == 0
+            _assert_no_pending_tasks()
+            return result
+        finally:
+            await worker.close()
+
+    result = asyncio.run(scenario())
     assert result["ok"] is True
     assert result["extractor"] == "fast-worker"
     assert worker._limiter.active == 0
@@ -596,7 +612,21 @@ def test_process_work_timeout_failover_to_healthy_engine(monkeypatch):
         ],
     )
 
-    result = asyncio.run(extract.extract_media(NON_CN_URL))
+    async def scenario():
+        try:
+            result = await extract.extract_media(NON_CN_URL)
+            idle_pids = {w.process.pid for w in worker._idle}
+            assert idle_pids == {result["worker_pid"]}
+            active_pids = {child.pid for child in multiprocessing.active_children()}
+            assert active_pids - baseline == idle_pids
+            assert worker._limiter.active == 0
+            assert browser_admission.active == 0
+            _assert_no_pending_tasks()
+            return result
+        finally:
+            await worker.close()
+
+    result = asyncio.run(scenario())
     assert result["ok"] is True
     assert result["extractor"] == "yt-dlp"
     assert worker._limiter.active == 0

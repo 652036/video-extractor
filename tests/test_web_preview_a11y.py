@@ -167,6 +167,59 @@ def _launch_browser(playwright):
     return playwright.chromium.launch(headless=True, args=["--no-sandbox"])
 
 
+def test_stale_download_prepare_cannot_download_after_reparse(live_server_url: str):
+    playwright_sync = pytest.importorskip("playwright.sync_api")
+    if _find_chromium_executable() is None:
+        pytest.skip("No Chromium binary available in this environment")
+
+    with playwright_sync.sync_playwright() as playwright:
+        with _launch_browser(playwright) as browser:
+            page = browser.new_page()
+            page.route("**/api/health", lambda route: route.fulfill(json={"engines": []}))
+
+            def parse_job(route):
+                identifier = route.request.post_data_json["url"].rsplit("/", 1)[1]
+                route.fulfill(json={"ok": True, "title": identifier, "job": identifier, "preview_available": False})
+
+            page.route("**/api/parse", parse_job)
+            page.add_init_script("""
+                window.waiting = [];
+                window.saved = [];
+                const originalClick = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function () {
+                    if (this.hasAttribute('download')) window.saved.push(this.getAttribute('href'));
+                    else originalClick.call(this);
+                };
+                const originalFetch = window.fetch.bind(window);
+                window.fetch = (url, args) => {
+                    if (url !== '/api/download/prepare') return originalFetch(url, args);
+                    const { job } = JSON.parse(args.body);
+                    return new Promise((resolve) => {
+                        window.waiting.push(() => resolve(new Response(JSON.stringify({
+                            ok: true, download_url: '/api/download?job=' + job,
+                        }), { headers: { 'Content-Type': 'application/json' } })));
+                    });
+                };
+            """)
+            page.goto(live_server_url)
+            for index, job in enumerate(("old_job_1", "new_job_2"), start=1):
+                page.locator("#url").fill(f"https://www.douyin.com/video/{job}")
+                page.locator("#parse").click()
+                playwright_sync.expect(page.locator("#title")).to_have_text(job)
+                page.locator("#dl").click()
+                page.wait_for_function("count => window.waiting.length === count", arg=index)
+
+            page.evaluate("async () => { window.waiting[0](); await new Promise(requestAnimationFrame); }")
+            assert page.evaluate("window.saved") == []
+            playwright_sync.expect(page.locator("#dl")).to_have_attribute("aria-busy", "true")
+
+            page.locator("#url").focus()
+            page.evaluate("window.waiting[1]()")
+            page.wait_for_function("window.saved.length === 1")
+            assert page.evaluate("window.saved") == ["/api/download?job=new_job_2"]
+            playwright_sync.expect(page.locator("#url")).to_be_focused()
+
+
 def test_browser_a11y_flows_end_to_end(live_server_url: str):
     playwright_sync = pytest.importorskip("playwright.sync_api")
     if _find_chromium_executable() is None:
