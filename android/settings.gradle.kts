@@ -16,3 +16,4 @@ dependencyResolutionManagement {
 
 rootProject.name = "VideoExtractor"
 include(":app")
+include(":macrobenchmark")
