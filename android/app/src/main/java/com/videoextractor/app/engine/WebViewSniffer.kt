@@ -38,18 +38,25 @@ object SniffHelper {
     private val REJECT_WORDS = listOf(
         "punish", "captcha", "passport.", "mini_login", "bixi.alicdn",
         "favicon", ".js", ".css", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".woff",
-        ".vtt", ".srt", ".mpd", ".json", ".xml", ".m4s", ".m4a", ".mp3", ".aac", ".ogg", ".opus",
+        ".vtt", ".srt", ".json", ".xml", ".m4s", ".m4a", ".mp3", ".aac", ".ogg", ".opus",
         "mime=audio", "cmaf_audio", "dash_audio", "/audio/",
         "bytestart=", "byteend=", "range=", "init.mp4",
         "avatar", "logo", "splash", "/ad_", "_ad_", "/ads/", "doubleclick", "googlesyndication",
     )
 
+    private val REDDIT_SILENT_DASH_MP4_RE = Regex("/dash_[^/]*\\.mp4$")
+
     fun looksLikeMediaUrl(url: String?): Boolean {
         if (url == null || !UrlUtils.isHttpsUrl(url)) return false
         val low = url.lowercase()
         if (REJECT_WORDS.any { low.contains(it) }) return false
+        val path = low.substringBefore('?').substringBefore('#')
+        if (UrlUtils.hostMatches(UrlUtils.hostnameOf(url), "v.redd.it") &&
+            REDDIT_SILENT_DASH_MP4_RE.containsMatchIn(path)
+        ) return false
         return low.contains(".mp4") ||
             low.contains(".m3u8") ||
+            low.contains(".mpd") ||
             low.contains("/aweme/v1/play") ||
             low.contains("video_mp4") ||
             low.contains("douyinvod.com/") ||
@@ -200,6 +207,7 @@ object SniffHelper {
                   if (n && (
                     n.indexOf('.mp4') !== -1 ||
                     n.indexOf('.m3u8') !== -1 ||
+                    n.indexOf('.mpd') !== -1 ||
                     n.indexOf('douyinvod.com') !== -1 ||
                     n.indexOf('zjcdn.com') !== -1 ||
                     n.indexOf('/video/tos/') !== -1 ||

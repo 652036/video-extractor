@@ -695,7 +695,10 @@ private fun VideoPreviewPlayer(
                     }
                 })
                 val mediaItem = MediaItem.Builder().setUri(video.directUrl).apply {
-                    if (video.isHls) setMimeType("application/x-mpegURL")
+                    when {
+                        video.isHls -> setMimeType("application/x-mpegURL")
+                        video.isDash -> setMimeType("application/dash+xml")
+                    }
                 }.build()
                 setMediaItem(mediaItem)
                 prepare()
