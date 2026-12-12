@@ -23,8 +23,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from ..config import MOBILE_UA, ROOT, UA
-from ..network import enforce_playwright_route, policy_client
+from ..network import BlockedUrlError, enforce_playwright_route, ensure_allowed_url, policy_client
 from ..media_content import media_kind
+from ..redaction import redact_exception, redact_url
 from ..urls import aweme_id_of, is_douyin
 from ..util import platform_of
 
@@ -152,9 +153,17 @@ def _browser_installed() -> bool:
     return any(path.is_file() for root in roots for pattern in patterns for path in root.glob(pattern))
 
 
-def _verify_httpx(url: str) -> bool:
+_MAX_VERIFY_REDIRECTS = 5
+
+
+def _verify_httpx(url: str, *, apply_cookies=None) -> bool:
     try:
-        with policy_client(follow_redirects=True, timeout=8.0, headers=RANGE_HEADERS) as client:
+        ensure_allowed_url(url)
+        hooks = {"request": [apply_cookies]} if apply_cookies is not None else None
+        with policy_client(
+            follow_redirects=True, max_redirects=_MAX_VERIFY_REDIRECTS,
+            timeout=8.0, headers=RANGE_HEADERS, event_hooks=hooks,
+        ) as client:
             with client.stream("GET", url) as resp:
                 buf = bytearray()
                 for chunk in resp.iter_bytes(2048):
@@ -172,39 +181,36 @@ def _verify_httpx(url: str) -> bool:
             ok,
         )
         return ok
+    except BlockedUrlError:
+        raise
     except Exception as exc:
-        log.info("douyin-browser range fail host=%s err=%s", urlparse(url).hostname, str(exc)[:80])
+        log.info("douyin-browser range fail host=%s err=%s", urlparse(url).hostname, redact_exception(exc))
         return False
 
 
 def _verify_page(page, url: str) -> bool:
+    # Keep verification on the pinned transport even when it needs browser cookies.
+    # Ask Playwright for only the cookies applicable to each particular redirect URL.
+    def scoped_browser_cookies(request) -> None:
+        ensure_allowed_url(str(request.url))
+        request.headers.pop("Cookie", None)
+        cookies = page.context.cookies([str(request.url)])
+        if cookies:
+            request.headers["Cookie"] = "; ".join(f"{row['name']}={row['value']}" for row in cookies)
+
     try:
-        resp = page.request.get(
-            url,
-            headers={
-                "User-Agent": MOBILE_UA,
-                "Referer": "https://www.douyin.com/",
-                "Range": "bytes=0-2047",
-                "Accept": "*/*",
-            },
-            timeout=8000,
-        )
-        body = b""
-        try:
-            body = resp.body() or b""
-        except Exception:
-            body = b""
-        ok = _is_mp4(resp.status, resp.headers.get("content-type") or "", body)
-        log.info("douyin-browser page-range status=%s host=%s ok=%s", resp.status, urlparse(url).hostname, ok)
-        return ok
-    except Exception as exc:
-        log.info("douyin-browser page-range fail host=%s err=%s", urlparse(url).hostname, str(exc)[:80])
+        return _verify_httpx(url, apply_cookies=scoped_browser_cookies)
+    except BlockedUrlError:
         return False
 
 
 def _verify(url: str, page=None) -> bool:
-    if _verify_httpx(url):
-        return True
+    try:
+        ensure_allowed_url(url)
+        if _verify_httpx(url):
+            return True
+    except BlockedUrlError:
+        return False
     if page is not None:
         return _verify_page(page, url)
     return False
@@ -332,7 +338,7 @@ def _launch_browser(p):
     try:
         return p.chromium.launch(channel="chrome", headless=True, args=CHROME_ARGS)
     except Exception as exc:
-        log.info("douyin-browser chrome channel failed: %s; trying bundled chromium", exc)
+        log.info("douyin-browser chrome channel failed: %s; trying bundled chromium", redact_exception(exc))
         return p.chromium.launch(headless=True, args=CHROME_ARGS)
 
 
@@ -353,6 +359,10 @@ def _extract_locked(url: str) -> dict:
         if not u or u in seen:
             return
         if not _looks_video(u, content_type):
+            return
+        try:
+            ensure_allowed_url(u)
+        except BlockedUrlError:
             return
         seen.add(u)
         candidates.append(u)
@@ -399,6 +409,11 @@ def _extract_locked(url: str) -> dict:
         if html_thumb:
             thumb = html_thumb
         for extra in extras:
+            try:
+                ensure_allowed_url(extra)
+            except BlockedUrlError:
+                failed_verify.add(extra)
+                continue
             add(extra)
             if extra not in failed_verify and _verify(extra, page):
                 log.info("douyin-browser html-play ok host=%s", urlparse(extra).hostname)
@@ -444,7 +459,11 @@ def _extract_locked(url: str) -> dict:
                                 timeout=int(max(3.0, min(10.0, deadline - time.monotonic())) * 1000),
                             )
                         except Exception as exc:
-                            log.info("douyin-browser mobile goto fail %s: %s", mt, exc)
+                            log.info(
+                                "douyin-browser mobile goto fail %s: %s",
+                                redact_url(mt),
+                                redact_exception(exc),
+                            )
                             continue
                         page_url = mpage.url or page_url
                         reloaded_share = False
@@ -537,7 +556,7 @@ def _extract_locked(url: str) -> dict:
             finally:
                 browser.close()
     except Exception as exc:
-        last_err = str(exc)[:200]
+        last_err = redact_exception(exc)
         log.info("douyin-browser fail: %s", last_err)
 
     for cand in sorted(candidates, key=_rank):

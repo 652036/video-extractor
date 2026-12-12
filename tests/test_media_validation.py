@@ -7,10 +7,13 @@ import pytest
 
 from app import download, media_validation
 from app.cookies import CookieOpts, cookie_scope, current
-from app.engines import douyin_browser, sharepage, webparser, ytdlp
+from app.engines import douyin_browser, sharepage, webparser, youget, ytdlp
 from app.media_content import media_kind
 from app.network import policy_client
 from app.util import looks_like_login_error
+
+
+pytestmark = pytest.mark.usefixtures("mock_public_dns")
 
 MP4 = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 12
 
@@ -66,6 +69,205 @@ def test_merge_metadata_survives_but_failed_preview_is_not_advertised(monkeypatc
     assert checked["media_verification"] == "preview_unavailable"
     assert checked["preview_available"] is False and checked["preview_direct_url"] is None
     assert "403" in checked["media_warning"]
+
+
+@pytest.mark.parametrize("extractor", ["yt-dlp", "you-get"])
+def test_merge_metadata_without_preview_url_does_not_probe_direct_url(monkeypatch, extractor):
+    probed = []
+
+    def fail_if_probed(request):
+        probed.append(str(request.url))
+        return httpx.Response(200, content=MP4)
+
+    install_transport(monkeypatch, fail_if_probed)
+    with cookie_scope(CookieOpts()):
+        checked = media_validation.validate_result(
+            result(
+                extractor=extractor,
+                direct_url="https://media.test/video_only.mp4",
+                preview_direct_url=None,
+                needs_merge=True,
+            )
+        )
+    assert probed == []
+    assert checked["ok"] is True
+    assert checked["media_verification"] == "requires_merge"
+    assert checked["preview_available"] is False
+    assert checked["preview_direct_url"] is None
+    assert checked.get("media_warning")
+
+
+def test_ytdlp_streaming_primary_selects_and_validates_progressive_preview(monkeypatch):
+    def run_extract_and_validate(info: dict, handler):
+        class FakeYdl:
+            def __init__(self, _opts):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def extract_info(self, _url, download=False):
+                return info
+
+        monkeypatch.setattr(ytdlp.yt_dlp, "YoutubeDL", FakeYdl)
+        install_transport(monkeypatch, handler)
+        with cookie_scope(CookieOpts()):
+            extracted = ytdlp.YtDlpEngine().extract("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            return media_validation.validate_result(extracted)
+
+    # 1. 1080p m3u8_native primary + 720p progressive MP4 -> probes 720p MP4, preview_available=True
+    probed = []
+
+    def mp4_handler(request):
+        probed.append(str(request.url))
+        return httpx.Response(206, headers={"Content-Range": f"bytes 0-{len(MP4) - 1}/{len(MP4)}", "Content-Type": "video/mp4"}, content=MP4)
+
+    checked_hls = run_extract_and_validate(
+        {
+            "title": "HLS + MP4",
+            "url": "https://media.test/master.m3u8",
+            "ext": "mp4",
+            "protocol": "m3u8_native",
+            "vcodec": "avc1",
+            "acodec": "mp4a",
+            "formats": [
+                {"url": "https://media.test/master.m3u8", "ext": "mp4", "protocol": "m3u8_native", "vcodec": "avc1", "acodec": "mp4a", "height": 1080},
+                {"url": "https://media.test/prog720.mp4", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "height": 720},
+            ],
+        },
+        mp4_handler,
+    )
+    assert probed == ["https://media.test/prog720.mp4"]
+    assert checked_hls["ok"] is True
+    assert checked_hls["direct_url"] == "https://media.test/master.m3u8"
+    assert checked_hls["preview_direct_url"] == "https://media.test/prog720.mp4"
+    assert checked_hls["media_verification"] == "header"
+    assert checked_hls["preview_available"] is True
+
+    # 2. Manifest-only HLS/DASH with no progressive fallback -> preview_direct_url=None, requires_merge
+    probed.clear()
+    checked_manifest_only = run_extract_and_validate(
+        {
+            "title": "DASH Only",
+            "url": "https://media.test/manifest.mpd",
+            "ext": "mpd",
+            "protocol": "https",
+            "vcodec": "avc1",
+            "acodec": "mp4a",
+            "formats": [
+                {"url": "https://media.test/manifest.mpd", "ext": "mpd", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "height": 1080},
+            ],
+        },
+        mp4_handler,
+    )
+    assert probed == []
+    assert checked_manifest_only["ok"] is True
+    assert checked_manifest_only["needs_merge"] is True
+    assert checked_manifest_only["preview_direct_url"] is None
+    assert checked_manifest_only["media_verification"] == "requires_merge"
+    assert checked_manifest_only["preview_available"] is False
+
+    # 3. Normal progressive MP4 primary keeps needs_merge=False and validates direct_url
+    probed.clear()
+    checked_prog = run_extract_and_validate(
+        {
+            "title": "Progressive",
+            "url": "https://media.test/direct.mp4",
+            "ext": "mp4",
+            "protocol": "https",
+            "vcodec": "avc1",
+            "acodec": "mp4a",
+            "formats": [
+                {"url": "https://media.test/direct.mp4", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "height": 720},
+            ],
+        },
+        mp4_handler,
+    )
+    assert probed == ["https://media.test/direct.mp4"]
+    assert checked_prog["ok"] is True
+    assert checked_prog["needs_merge"] is False
+    assert checked_prog["media_verification"] == "header"
+    assert checked_prog["preview_available"] is True
+
+
+def test_youget_rejects_m4a_and_gates_multipart_streams(monkeypatch):
+    # Larger m4a audio stream must not beat smaller mp4 video stream
+    streams = {
+        "audio": {"container": "m4a", "size": 5000, "src": ["https://media.test/audio.m4a"]},
+        "video": {"container": "mp4", "size": 1000, "src": ["https://media.test/video.mp4"]},
+    }
+    picked = youget._pick_stream(streams)
+    assert picked is not None
+    assert picked["container"] == "mp4"
+    assert youget._pick_stream({"audio": streams["audio"]}) is None
+
+    # Multi-part you-get stream sets direct_url=None, needs_merge=True, preview_available=False
+    payload = {
+        "title": "MultiPart",
+        "site": "Bilibili",
+        "streams": {
+            "hd": {
+                "container": "mp4",
+                "size": 2000,
+                "src": ["https://media.test/part1.mp4", "https://media.test/part2.mp4"],
+            }
+        },
+    }
+
+    class FakeProc:
+        stdout = json.dumps(payload)
+        stderr = ""
+
+    monkeypatch.setattr(youget.subprocess, "run", lambda *a, **kw: FakeProc())
+    extracted = youget.YouGetEngine().extract("https://www.bilibili.com/video/BV1xx411c7mD")
+    assert extracted["ok"] is True
+    assert extracted["direct_url"] is None
+    assert extracted["needs_merge"] is True
+    assert extracted["preview_available"] is False
+
+
+def test_sharepage_adaptation_sets_reject_split_dash_and_keep_muxed_kuaishou():
+    # Split video + audio DASH sets must return None
+    split_sets = [
+        {
+            "contentType": "video",
+            "mimeType": "video/mp4",
+            "representation": [{"url": "https://media.test/v_only.mp4", "maxBitrate": 2000}],
+        },
+        {
+            "contentType": "audio",
+            "mimeType": "audio/mp4",
+            "representation": [{"url": "https://media.test/a_only.m4a", "maxBitrate": 128}],
+        },
+    ]
+    assert sharepage._url_from_adaptation_sets(split_sets) is None
+
+    # Split sets detected via representation mimeType alone
+    split_rep_sets = [
+        {"representation": [{"mimeType": "video/mp4", "url": "https://media.test/v_only.mp4", "maxBitrate": 2000}]},
+        {"representation": [{"mimeType": "audio/mp4", "url": "https://media.test/a_only.m4a", "maxBitrate": 128}]},
+    ]
+    assert sharepage._url_from_adaptation_sets(split_rep_sets) is None
+
+    # Audio-only adaptation set returns None
+    audio_only = [
+        {"contentType": "audio", "representation": [{"url": "https://media.test/a_only.m4a", "maxBitrate": 128}]},
+    ]
+    assert sharepage._url_from_adaptation_sets(audio_only) is None
+
+    # Classic Kuaishou muxed set without contentType/mimeType still picks highest bitrate
+    kuaishou_muxed = [
+        {
+            "representation": [
+                {"url": "https://media.test/720.mp4", "maxBitrate": 1000},
+                {"url": "https://media.test/1080.mp4", "maxBitrate": 2500},
+            ]
+        }
+    ]
+    assert sharepage._url_from_adaptation_sets(kuaishou_muxed) == "https://media.test/1080.mp4"
 
 
 def test_browser_cookie_metadata_uses_yt_dlp_download_not_unscoped_cookie_probe(monkeypatch):

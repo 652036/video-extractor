@@ -111,7 +111,6 @@ object ComposeA11yTestHelper {
 
     /**
      * Audit whether any node in the current tree exposes LiveRegion semantics (SC 4.1.3).
-     * Records a documented baseline_gap on build 012a351 when absent instead of masking it.
      */
     fun auditLiveRegions(
         rule: ComposeContentTestRule,
@@ -126,18 +125,19 @@ object ComposeA11yTestHelper {
             flowId = flowId,
             checkName = "LiveRegion semantics in '$stateName' state",
             wcagCriteria = listOf("SC 4.1.3"),
-            status = if (liveCount > 0) "passed" else "baseline_gap",
+            status = if (liveCount > 0) "passed" else "failed",
             details = if (liveCount > 0) {
                 "Found $liveCount LiveRegion node(s)"
             } else {
-                "Baseline 012a351 gap: no LiveRegion modifier on status/error text in '$stateName'"
+                "No live region in '$stateName'"
             },
         )
+        assertTrue("Expected at least one live region in '$stateName'", liveCount > 0)
         return liveCount
     }
 
     /**
-     * Audit whether traversal groups or heading semantics are configured in the tree.
+     * Require heading semantics and record the number of explicit traversal groups.
      */
     fun auditTraversalAndHeadings(
         rule: ComposeContentTestRule,
@@ -150,11 +150,12 @@ object ComposeA11yTestHelper {
         val headings = all.count { it.config.contains(SemanticsProperties.Heading) }
         recordFinding(
             flowId = flowId,
-            checkName = "Traversal groups & headings in '$stateName' state",
+            checkName = "Headings in '$stateName' state",
             wcagCriteria = listOf("SC 1.3.1", "SC 2.4.3"),
-            status = if (traversalGroups > 0 && headings > 0) "passed" else "baseline_gap",
-            details = "traversalGroups=$traversalGroups, headings=$headings (baseline 012a351 tracking)",
+            status = if (headings > 0) "passed" else "failed",
+            details = "traversalGroups=$traversalGroups, headings=$headings",
         )
+        assertTrue("Expected heading semantics in '$stateName'", headings > 0)
         return traversalGroups to headings
     }
 
@@ -177,7 +178,7 @@ object ComposeA11yTestHelper {
                     put("passed", passed)
                     put("baseline_gaps", baselineGaps)
                     put("failed", failed)
-                    put("gate_passed", failed == 0)
+                    put("gate_passed", failed == 0 && baselineGaps == 0)
                 }
             )
             put(

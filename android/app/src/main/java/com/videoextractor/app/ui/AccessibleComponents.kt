@@ -1,0 +1,451 @@
+package com.videoextractor.app.ui
+
+import android.view.View
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonColors
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.videoextractor.app.model.DownloadState
+
+/**
+ * Policy helpers for inline video preview accessibility behavior.
+ */
+object PreviewAccessibilityPolicy {
+    const val DEFAULT_CONTROLLER_TIMEOUT_MS = 5000
+    const val TOUCH_EXPLORATION_CONTROLLER_TIMEOUT_MS = 0
+
+    fun controllerShowTimeoutMs(isTouchExplorationEnabled: Boolean): Int =
+        if (isTouchExplorationEnabled) TOUCH_EXPLORATION_CONTROLLER_TIMEOUT_MS else DEFAULT_CONTROLLER_TIMEOUT_MS
+
+    fun controllerHideOnTouch(isTouchExplorationEnabled: Boolean): Boolean =
+        !isTouchExplorationEnabled
+
+    fun playerImportantForAccessibility(hasPlaybackError: Boolean): Int =
+        if (hasPlaybackError) {
+            View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        } else {
+            View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        }
+}
+
+/**
+ * Tracks download progress milestones so TalkBack announces start, stage transitions,
+ * and 25% progress buckets (25%, 50%, 75%, 100%) without flooding on every byte tick.
+ */
+internal class DownloadMilestoneTracker {
+    companion object {
+        const val MILESTONE_STEP_PERCENT = 25
+
+        fun milestoneBucket(progress: Float): Int {
+            if (progress < 0f) return -1
+            val pct = (progress * 100f).toInt().coerceIn(0, 100)
+            return (pct / MILESTONE_STEP_PERCENT) * MILESTONE_STEP_PERCENT
+        }
+    }
+
+    private var lastStage: String? = null
+    private var lastBucket: Int = -1
+    private var lastAnnouncement: String = ""
+
+    fun reset() {
+        lastStage = null
+        lastBucket = -1
+        lastAnnouncement = ""
+    }
+
+    fun update(state: DownloadState.Downloading): String {
+        val stage = state.stage.ifBlank { "下载中" }
+        val bucket = milestoneBucket(state.progress)
+        val stageChanged = lastStage != stage
+        if (stageChanged) {
+            lastStage = stage
+            lastBucket = bucket
+            lastAnnouncement = if (bucket >= MILESTONE_STEP_PERCENT) {
+                "$stage $bucket%"
+            } else {
+                stage
+            }
+            return lastAnnouncement
+        }
+        if (bucket >= MILESTONE_STEP_PERCENT && bucket > lastBucket) {
+            lastBucket = bucket
+            lastAnnouncement = "$stage $bucket%"
+        }
+        return lastAnnouncement
+    }
+}
+
+@Composable
+fun LabeledOutlinedTextField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    label: String,
+    placeholder: String,
+    modifier: Modifier = Modifier,
+    contentDescription: String = label,
+    minLines: Int = 1,
+    maxLines: Int = Int.MAX_VALUE,
+    shape: Shape = RoundedCornerShape(12.dp),
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier.semantics {
+            this.contentDescription = contentDescription
+        },
+        minLines = minLines,
+        maxLines = maxLines,
+        label = {
+            Text(
+                text = label,
+                fontSize = 13.sp,
+            )
+        },
+        placeholder = {
+            Text(
+                text = placeholder,
+                color = TextMuted.copy(alpha = 0.7f),
+                fontSize = 13.sp,
+            )
+        },
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedBorderColor = AccentSky,
+            unfocusedBorderColor = SurfaceVariantDark,
+            focusedLabelColor = AccentSky,
+            unfocusedLabelColor = TextMuted,
+            focusedTextColor = TextPrimary,
+            unfocusedTextColor = TextPrimary,
+            cursorColor = AccentSky,
+        ),
+        shape = shape,
+    )
+}
+
+@Composable
+fun LoadingActionButton(
+    text: String,
+    isLoading: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    loadingStateDescription: String = "正在处理中",
+    shape: Shape = RoundedCornerShape(12.dp),
+    colors: ButtonColors = ButtonDefaults.buttonColors(containerColor = AccentSky),
+    textColor: Color = BgDark,
+) {
+    Button(
+        onClick = onClick,
+        enabled = enabled && !isLoading,
+        modifier = modifier.semantics {
+            contentDescription = text
+            if (isLoading) {
+                stateDescription = loadingStateDescription
+            }
+        },
+        shape = shape,
+        colors = colors,
+    ) {
+        if (isLoading) {
+            CircularProgressIndicator(
+                modifier = Modifier
+                    .size(18.dp)
+                    .clearAndSetSemantics {},
+                color = textColor,
+                strokeWidth = 2.dp,
+            )
+        } else {
+            Text(text, color = textColor, fontWeight = FontWeight.Bold)
+        }
+    }
+}
+
+@Composable
+fun SectionHeading(
+    text: String,
+    modifier: Modifier = Modifier,
+    color: Color = TextPrimary,
+    fontSize: TextUnit = 16.sp,
+    fontWeight: FontWeight = FontWeight.SemiBold,
+    maxLines: Int = Int.MAX_VALUE,
+    overflow: TextOverflow = TextOverflow.Clip,
+) {
+    Text(
+        text = text,
+        color = color,
+        fontSize = fontSize,
+        fontWeight = fontWeight,
+        maxLines = maxLines,
+        overflow = overflow,
+        modifier = modifier.semantics { heading() },
+    )
+}
+
+@Composable
+fun LiveStatusRegion(
+    liveRegionMode: LiveRegionMode = LiveRegionMode.Polite,
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    Box(
+        modifier = modifier.semantics {
+            liveRegion = liveRegionMode
+        },
+        content = content,
+    )
+}
+
+@Composable
+fun AccessibleStatusText(
+    text: String,
+    modifier: Modifier = Modifier,
+    liveRegionMode: LiveRegionMode = LiveRegionMode.Polite,
+    color: Color = TextPrimary,
+    fontSize: TextUnit = 12.sp,
+    fontWeight: FontWeight? = null,
+    lineHeight: TextUnit = TextUnit.Unspecified,
+) {
+    Text(
+        text = text,
+        color = color,
+        fontSize = fontSize,
+        fontWeight = fontWeight,
+        lineHeight = lineHeight,
+        modifier = modifier.semantics {
+            liveRegion = liveRegionMode
+        },
+    )
+}
+
+@Composable
+fun StatusCard(
+    title: String,
+    message: String,
+    accentColor: Color,
+    modifier: Modifier = Modifier,
+    liveRegionMode: LiveRegionMode = LiveRegionMode.Polite,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+        shape = RoundedCornerShape(16.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .semantics {
+                liveRegion = liveRegionMode
+            },
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            SectionHeading(
+                text = title,
+                color = accentColor,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(text = message, color = TextPrimary, fontSize = 13.sp, lineHeight = 19.sp)
+            if (actionLabel != null && onAction != null) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(
+                    onClick = onAction,
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentSky),
+                ) {
+                    Icon(Icons.Default.Language, contentDescription = null, tint = BgDark, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(actionLabel, color = BgDark, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun DownloadStatusSection(
+    downloadState: DownloadState,
+    onOpenSaved: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val milestoneTracker = remember { DownloadMilestoneTracker() }
+    if (downloadState !is DownloadState.Downloading) {
+        milestoneTracker.reset()
+    }
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        when (downloadState) {
+            is DownloadState.Downloading -> {
+                Spacer(modifier = Modifier.height(12.dp))
+                val milestoneAnnouncement = milestoneTracker.update(downloadState)
+                if (downloadState.progress >= 0f) {
+                    val pct = (downloadState.progress * 100).toInt().coerceIn(0, 100)
+                    LinearProgressIndicator(
+                        progress = { downloadState.progress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(4.dp))
+                            .semantics {
+                                contentDescription = "视频下载进度"
+                                stateDescription = "$pct%"
+                            },
+                        color = SuccessGreen,
+                        trackColor = SurfaceVariantDark,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(4.dp))
+                            .semantics {
+                                contentDescription = "视频下载进度"
+                                stateDescription = downloadState.stage.ifBlank { "正在下载" }
+                            },
+                        color = SuccessGreen,
+                        trackColor = SurfaceVariantDark,
+                    )
+                }
+                // Dedicated milestone-throttled live region; raw speed/bytes text below stays out of liveRegion.
+                Box(
+                    modifier = Modifier
+                        .size(1.dp)
+                        .semantics {
+                            liveRegion = LiveRegionMode.Polite
+                            contentDescription = milestoneAnnouncement
+                        },
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                val pctText = if (downloadState.progress >= 0f) "${(downloadState.progress * 100).toInt()}%" else ""
+                val speedText = if (downloadState.speedBytesPerSec > 0L) " · ${formatSpeed(downloadState.speedBytesPerSec)}" else ""
+                val sizeText = if (downloadState.totalBytes > 0L) {
+                    "${formatBytes(downloadState.bytesRead)} / ${formatBytes(downloadState.totalBytes)}"
+                } else {
+                    "已下载 ${formatBytes(downloadState.bytesRead)}"
+                }
+                Text(
+                    text = "${downloadState.stage} $pctText · $sizeText$speedText",
+                    color = AccentSky,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Text(
+                    text = "已开启前台保活服务：切到后台或锁屏仍会继续下载，通知栏可随时查看或取消",
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                    modifier = Modifier.padding(top = 3.dp),
+                )
+            }
+
+            is DownloadState.Saved -> {
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(SurfaceVariantDark)
+                        .padding(horizontal = 12.dp, vertical = 8.dp)
+                        .semantics {
+                            liveRegion = LiveRegionMode.Polite
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "已保存到相册 (Movies/VideoExtractor)",
+                            color = SuccessGreen,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            downloadState.displayName,
+                            color = TextMuted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TextButton(onClick = { onOpenSaved(downloadState.uriString) }) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = AccentSky, modifier = Modifier.size(16.dp))
+                        Text("打开", color = AccentSky)
+                    }
+                }
+            }
+
+            is DownloadState.Failed -> {
+                Spacer(modifier = Modifier.height(10.dp))
+                AccessibleStatusText(
+                    text = downloadState.error,
+                    liveRegionMode = LiveRegionMode.Assertive,
+                    color = ErrorCoral,
+                    fontSize = 12.sp,
+                )
+            }
+
+            is DownloadState.Cancelled -> {
+                Spacer(modifier = Modifier.height(10.dp))
+                AccessibleStatusText(
+                    text = downloadState.message,
+                    liveRegionMode = LiveRegionMode.Polite,
+                    color = WarningAmber,
+                    fontSize = 12.sp,
+                )
+            }
+
+            DownloadState.Idle -> Unit
+        }
+    }
+}
+
+internal fun formatBytes(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    if (bytes < 1024 * 1024) return "%.1f KB".format(bytes / 1024.0)
+    return "%.1f MB".format(bytes / 1024.0 / 1024.0)
+}
+
+internal fun formatSpeed(bps: Long): String {
+    if (bps < 1024) return "$bps B/s"
+    if (bps < 1024 * 1024) return "%.0f KB/s".format(bps / 1024.0)
+    return "%.1f MB/s".format(bps / 1024.0 / 1024.0)
+}

@@ -53,6 +53,21 @@ class MediaVerificationTest {
         assertFalse(hls.video.canDownload)
     }
 
+    @Test fun dashManifestVerifiesAsPreviewOnly() {
+        val mpd = """<?xml version="1.0" encoding="UTF-8"?><MPD type="static"><Period/></MPD>""".toByteArray()
+        val verified = MediaVerifier.verify(ExtractResult.Success(video()), client(200, mpd)) as ExtractResult.Success
+        assertEquals("mpd", verified.video.ext)
+        assertTrue(verified.video.isDash)
+        assertFalse(verified.video.canDownload)
+    }
+
+    @Test fun snifferRejectsSilentRedditDashMp4AndAcceptsManifests() {
+        assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/DASH_720.mp4"))
+        assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/DASH_1080.mp4?source=fallback"))
+        assertTrue(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/HLSPlaylist.m3u8"))
+        assertTrue(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/DASHPlaylist.mpd"))
+    }
+
     @Test fun sniffedRedditAndBilibiliTracksCannotBypassPlatformCompletenessChecks() {
         for (page in listOf("https://www.reddit.com/comments/abc123", "https://www.bilibili.com/video/BV1xx411c7mD/")) {
             val checked = MediaVerifier.verify(ExtractResult.Success(video(page, "webview-sniff")), client(200, mp4)) as ExtractResult.Success

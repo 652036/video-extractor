@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Repeatable Android TalkBack / Accessibility hierarchy fixture verification script.
+# Verifies initial-screen accessibility hierarchy on Android.
 # Runs offline against an attached Android emulator or device (API 34 recommended).
 
 APP_ID="com.videoextractor.app"
@@ -21,32 +21,21 @@ if ! command -v adb >/dev/null 2>&1; then
 fi
 
 echo "==> Waiting for Android device/emulator..."
-adb wait-for-device
-adb shell settings put global window_animation_scale 0 || true
-adb shell settings put global transition_animation_scale 0 || true
-adb shell settings put global animator_duration_scale 0 || true
+timeout 30s adb wait-for-device
 
 if [ -f "${APK_PATH}" ]; then
   echo "==> Installing debug APK: ${APK_PATH}"
   adb install -r "${APK_PATH}"
 fi
 
-# Check whether Google TalkBack is available on this emulator image
-TALKBACK_COMPONENT="com.google.android.marvin.talkback/com.google.android.marvin.talkback.TalkBackService"
+# Report whether TalkBack is present without changing the device's accessibility settings.
 TALKBACK_INSTALLED="false"
-if adb shell pm list packages | grep -q "com.google.android.marvin.talkback"; then
+packages=$(adb shell pm list packages)
+if grep -Fxq "package:com.google.android.marvin.talkback" <<< "${packages}"; then
   TALKBACK_INSTALLED="true"
-  echo "==> Enabling TalkBack accessibility service..."
-  adb shell settings put secure enabled_accessibility_services "${TALKBACK_COMPONENT}" || true
-  adb shell settings put secure accessibility_enabled 1 || true
-else
-  echo "==> TalkBack package not preinstalled on this AOSP image; verifying accessibility tree via uiautomator."
 fi
 
 cleanup() {
-  if [ "${TALKBACK_INSTALLED}" = "true" ]; then
-    adb shell settings put secure accessibility_enabled 0 || true
-  fi
   # Pull any ATF JSON report produced by connectedDebugAndroidTest
   adb pull "/sdcard/Android/data/${APP_ID}/files/a11y/android_atf_report.json" "${REPORT_DIR}/android_atf_report.json" 2>/dev/null || true
 }
@@ -55,7 +44,7 @@ trap cleanup EXIT
 dump_hierarchy() {
   local attempt=1
   while [ "${attempt}" -le "${MAX_ATTEMPTS}" ]; do
-    if adb shell uiautomator dump /sdcard/window_dump.xml >/dev/null 2>&1 && \
+    if timeout 15s adb shell uiautomator dump /sdcard/window_dump.xml >/dev/null 2>&1 && \
        adb pull /sdcard/window_dump.xml "${DUMP_LOCAL}" >/dev/null 2>&1; then
       return 0
     fi
@@ -117,7 +106,7 @@ for check_id, label, wcag in expected_controls:
     })
 
 report = {
-    "surface": "android-talkback-emulator",
+    "surface": "android-initial-accessibility-hierarchy",
     "generated_at": datetime.now(timezone.utc).isoformat(),
     "talkback_service_installed": talkback_installed,
     "node_count": len(nodes),

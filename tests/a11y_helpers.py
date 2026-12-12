@@ -21,15 +21,7 @@ WCAG_22_TAGS: list[str] = [
     "wcag22aa",
 ]
 
-# Documented pre-existing WCAG 2.2 AA baseline violations on build 012a351.
-# Fixing the underlying Web UI defects is tracked separately; remove entries here
-# as soon as the UI fixes land so the gate enforces zero violations.
-BASELINE_AXE_ALLOWLIST: dict[str, set[str]] = {
-    "color-contrast": {
-        ".off",
-        "#engines > li.off",
-    },
-}
+BASELINE_AXE_ALLOWLIST: dict[str, set[str]] = {}
 
 
 @dataclass
@@ -98,7 +90,7 @@ class WebA11yReportCollector:
                 "flow_checks_passed": passed_flows,
                 "flow_checks_expected_failure": expected_failures,
                 "flow_checks_failed": failed_flows,
-                "gate_passed": unexpected_axe == 0 and failed_flows == 0,
+                "gate_passed": unexpected_axe == 0 and failed_flows == 0 and expected_failures == 0,
             },
             "axe_scans": [asdict(s) for s in self.axe_scans],
             "flow_checks": [asdict(f) for f in self.flow_checks],
@@ -322,10 +314,13 @@ def get_live_region_attributes(page: Page, selector: str) -> dict[str, Any]:
             const role = el.getAttribute("role") || "";
             const ariaLive = el.getAttribute("aria-live") || "";
             const ariaAtomic = el.getAttribute("aria-atomic") || "";
-            const isLive = Boolean(ariaLive && ariaLive !== "off") || role === "status" || role === "alert";
+            const style = getComputedStyle(el);
+            const hidden = Boolean(el.closest("[hidden], [aria-hidden='true']")) ||
+                style.display === "none" || style.visibility === "hidden";
+            const isLive = !hidden && (Boolean(ariaLive && ariaLive !== "off") || role === "status" || role === "alert");
             return {
                 exists: true,
-                hidden: el.hidden,
+                hidden,
                 role,
                 ariaLive,
                 ariaAtomic,

@@ -112,7 +112,8 @@ def offline_web_server() -> Iterator[str]:
 
     def stub_create(**kwargs):
         job = orig_create(**kwargs)
-        STORE.set_path(job.id, _job_copy(job.id))
+        if job.platform != "demo-dl-err":
+            STORE.set_path(job.id, _job_copy(job.id))
         return job
 
     async def stub_download_run(_fn, item, **_kwargs):
@@ -153,6 +154,20 @@ def offline_web_server() -> Iterator[str]:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+@pytest.fixture(autouse=True)
+def restrict_browser_to_local_fixtures(page: Page, offline_web_server: str):
+    def handle(route):
+        url = route.request.url
+        if not url.startswith(offline_web_server + "/"):
+            route.abort()
+        elif url.startswith(offline_web_server + "/api/preview?"):
+            route.fulfill(path=FIXTURE_VIDEO, content_type="video/webm")
+        else:
+            route.continue_()
+
+    page.route("**/*", handle)
+
+
 def _parse_via_ui(page: Page, base_url: str, target_url: str) -> None:
     page.goto(base_url, wait_until="networkidle")
     page.fill("#url", target_url)
@@ -190,7 +205,7 @@ def test_axe_wcag22_initial_parsed_preview_and_error_states(
     # 4. Error state
     page.fill("#url", "https://example.com/video/parse-error")
     page.click("#parse")
-    page.wait_for_selector("#status.err")
+    page.wait_for_function("document.querySelector('#statusError').textContent.trim().length > 0")
     error_scan = run_axe_scan(page, "error", collector=a11y_report)
     assert_no_unexpected_axe_violations(error_scan)
 
@@ -217,7 +232,8 @@ def test_web_a11y_gate_fails_on_injected_regressions(
     focus_info = get_active_element_info(page)
     assert focus_info["hasVisibleFocus"] is False
 
-    # Verify hidden live region detection
+    # Verify hidden live region detection after an injected regression.
+    page.evaluate("document.querySelector('#status').hidden = true")
     live_info = get_live_region_attributes(page, "#status")
     assert live_info["isLive"] is False
 
@@ -251,7 +267,7 @@ def test_flow1_keyboard_input_and_parse(
     page.wait_for_selector("#status.ok")
 
     active_after = get_active_element_info(page)
-    focus_kept = active_after["tag"] != "BODY"
+    focus_kept = active_after["id"] == "title"
     live_info = get_live_region_attributes(page, "#status")
 
     a11y_report.add_flow_check(
@@ -259,7 +275,7 @@ def test_flow1_keyboard_input_and_parse(
             flow_id="flow1",
             step="Focus preserved after keyboard parse activation",
             wcag_criteria=["SC 2.4.3 (G59)"],
-            status="passed" if focus_kept else "expected_failure",
+            status="passed" if focus_kept else "failed",
             details=f"activeElement after parse: {active_after['tag']}#{active_after['id']}",
         )
     )
@@ -268,17 +284,13 @@ def test_flow1_keyboard_input_and_parse(
             flow_id="flow1",
             step="#status exposes live region semantics (ARIA22)",
             wcag_criteria=["SC 4.1.3 (ARIA22)"],
-            status="passed" if live_info["isLive"] else "expected_failure",
+            status="passed" if live_info["isLive"] else "failed",
             details=f"role={live_info['role']!r}, aria-live={live_info['ariaLive']!r}, text={live_info['text']!r}",
         )
     )
 
-    assert live_info["text"], "#status should display parse result message"
-    if not focus_kept or not live_info["isLive"]:
-        pytest.xfail(
-            "Tracked separately (build 012a351 baseline): disabling #parse drops focus to BODY "
-            "and #status lacks role='status'/aria-live='polite'."
-        )
+    assert focus_kept, f"Parse did not transfer focus to the result heading: {active_after}"
+    assert live_info["isLive"] and live_info["text"], "#status must announce the parse result"
 
 
 def test_flow2_keyboard_preview_playback_and_exit(
@@ -286,73 +298,37 @@ def test_flow2_keyboard_preview_playback_and_exit(
     offline_web_server: str,
     a11y_report: WebA11yReportCollector,
 ) -> None:
-    """Flow 2: Tab to #preview, verify accessible name (ARIA14), toggle playback, exit cleanly."""
+    """Verify the named preview, its keyboard toggle, and the route back to download."""
     _parse_via_ui(page, offline_web_server, "https://example.com/video/ok")
     page.wait_for_selector("#result:not([hidden])")
     page.wait_for_function(
-        "() => { const v = document.getElementById('preview'); return v && !v.hidden && v.readyState >= 1; }",
-        timeout=5000,
+        "() => document.querySelector('#preview').readyState >= 1", timeout=5000,
     )
+    assert get_accessible_name(page, "#preview")
 
-    # Focus #parse and Tab forward to reach #preview
-    page.focus("#parse")
-    reached_preview, path_preview = tab_until_selector(page, "#preview", max_tabs=15)
-    a11y_report.add_flow_check(
-        FlowCheckResult(
-            flow_id="flow2",
-            step="Tab to #preview video player",
-            wcag_criteria=["SC 2.1.1 (G202)", "SC 2.4.3"],
-            status="passed" if reached_preview else "failed",
-            details=f"Tab path: {' -> '.join(path_preview)}",
-        )
-    )
-    assert reached_preview, f"Could not Tab to #preview (visited: {path_preview})"
-
-    accessible_name = get_accessible_name(page, "#preview")
-    a11y_report.add_flow_check(
-        FlowCheckResult(
-            flow_id="flow2",
-            step="#preview exposes an accessible name (ARIA14)",
-            wcag_criteria=["SC 4.1.2 (ARIA14)"],
-            status="passed" if bool(accessible_name) else "expected_failure",
-            details=f"accessibleName={accessible_name!r}",
-        )
-    )
-
-    # Toggle playback with Space
-    paused_before = page.evaluate("() => document.getElementById('preview').paused")
+    page.focus("#title")
+    reached_toggle, toggle_path = tab_until_selector(page, "#togglePreview", max_tabs=15)
+    assert reached_toggle, f"Could not Tab to the preview toggle (visited: {toggle_path})"
     page.keyboard.press("Space")
-    page.wait_for_timeout(200)
-    paused_after = page.evaluate("() => document.getElementById('preview').paused")
-    toggled = paused_before != paused_after
+    page.wait_for_selector("#togglePreview[aria-expanded=false]")
+    assert page.locator("#preview").is_hidden()
+    page.keyboard.press("Space")
+    page.wait_for_selector("#togglePreview[aria-expanded=true]")
+    assert page.locator("#preview").is_visible()
+
+    reached_preview, preview_path = tab_until_selector(page, "#preview", max_tabs=15)
+    assert reached_preview, f"Could not Tab to the video (visited: {preview_path})"
+    reached_dl, download_path = tab_until_selector(page, "#dl", max_tabs=15)
     a11y_report.add_flow_check(
         FlowCheckResult(
             flow_id="flow2",
-            step="Toggle #preview playback with Space",
-            wcag_criteria=["SC 2.1.1 (G202)"],
-            status="passed" if toggled else "expected_failure",
-            details=f"paused_before={paused_before}, paused_after={paused_after}",
+            step="Operate preview toggle by keyboard and exit to download",
+            wcag_criteria=["SC 2.1.1 (G202)", "SC 2.1.2", "SC 4.1.2 (ARIA14)"],
+            status="passed" if reached_dl else "failed",
+            details=f"Tab exit path: {' -> '.join(download_path)}",
         )
     )
-
-    # Exit preview without keyboard trap (must reach #dl via Tab)
-    exited_to_dl, exit_path = tab_until_selector(page, "#dl", max_tabs=15)
-    a11y_report.add_flow_check(
-        FlowCheckResult(
-            flow_id="flow2",
-            step="Exit #preview via Tab without keyboard trap",
-            wcag_criteria=["SC 2.1.2", "SC 2.4.7 (G149)"],
-            status="passed" if exited_to_dl else "failed",
-            details=f"Tab exit path: {' -> '.join(exit_path)}",
-        )
-    )
-    assert exited_to_dl, f"Keyboard trap inside #preview; could not Tab to #dl (visited: {exit_path})"
-
-    if not accessible_name or not toggled:
-        pytest.xfail(
-            "Tracked separately (build 012a351 baseline): #preview lacks aria-label/accessible name "
-            "or Space playback toggle on video container."
-        )
+    assert reached_dl, f"Keyboard trap inside the video player (visited: {download_path})"
 
 
 def test_flow3_keyboard_download_and_error_recovery(
@@ -389,24 +365,18 @@ def test_flow3_keyboard_download_and_error_recovery(
     page.wait_for_selector("#result:not([hidden])")
     page.focus("#dl")
     page.keyboard.press("Enter")
-    page.wait_for_timeout(400)
-
+    page.wait_for_selector("#dlErrorActions:not([hidden])")
     stayed_on_app = page.url.rstrip("/") == offline_web_server.rstrip("/")
-    live_info = get_live_region_attributes(page, "#status") if stayed_on_app else {"isLive": False, "text": ""}
-    inline_error_ok = stayed_on_app and live_info["isLive"]
-
+    live_info = get_live_region_attributes(page, "#dlError")
+    retry_focused = get_active_element_info(page)["id"] == "dlRetry"
+    inline_error_ok = stayed_on_app and live_info["isLive"] and bool(live_info["text"]) and retry_focused
     a11y_report.add_flow_check(
         FlowCheckResult(
             flow_id="flow3",
-            step="Download failure stays inline with ARIA19 error announcement",
-            wcag_criteria=["SC 4.1.3 (ARIA19)"],
-            status="passed" if inline_error_ok else "expected_failure",
-            details=f"stayed_on_app={stayed_on_app}, url={page.url}",
+            step="Download failure stays inline, announces the error, and focuses Retry",
+            wcag_criteria=["SC 4.1.3 (ARIA19)", "SC 2.4.3"],
+            status="passed" if inline_error_ok else "failed",
+            details=f"stayed_on_app={stayed_on_app}, retry_focused={retry_focused}",
         )
     )
-
-    if not inline_error_ok:
-        pytest.xfail(
-            "Tracked separately (build 012a351 baseline): clicking #dl on error navigates "
-            "to raw HTTP 502 JSON instead of announcing inline error via live region."
-        )
+    assert inline_error_ok, f"Expected an announced inline error and focused Retry: {live_info}"

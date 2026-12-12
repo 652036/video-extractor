@@ -69,18 +69,26 @@ def validate_result(result: dict) -> dict:
         field, blocked = violation
         return {"ok": False, "blocked": True, "error": f"不支持会员/DRM 平台：{blocked}（{field}）"}
     out = dict(result)
-    # A yt-dlp merge result describes formats, not a verified downloadable single file.
-    merge_metadata = bool(out.get("needs_merge")) and out.get("extractor") == "yt-dlp"
+    # A yt-dlp or you-get merge result describes formats, not a verified downloadable single file.
+    merge_metadata = bool(out.get("needs_merge")) and out.get("extractor") in {"yt-dlp", "you-get"}
     browser_cookie_download = out.get("extractor") == "yt-dlp" and bool(current().cookies_from_browser)
     direct = out.get("direct_url")
-    target = (out.get("preview_direct_url") or direct) if merge_metadata else direct
+    target = out.get("preview_direct_url") if merge_metadata else direct
     if not isinstance(target, str) or not target:
         if merge_metadata:
-            out.update(media_verification="requires_merge", preview_available=False)
+            out.update(
+                media_verification="requires_merge",
+                preview_available=False,
+                preview_direct_url=None,
+                media_warning=out.get("media_warning") or "该视频需要合并音视频轨道，暂无可用的单文件预览",
+            )
             return out
         return {"ok": False, "error": "解析结果缺少可检查的媒体地址", "resolved_url": out.get("resolved_url")}
+    headers = out.get("preview_http_headers") if merge_metadata and target != direct else None
+    if headers is None:
+        headers = out.get("http_headers") if target == direct else None
     try:
-        probe = _probe(target, out.get("page_url"), out.get("http_headers"))
+        probe = _probe(target, out.get("page_url"), headers)
     except BlockedUrlError as error:
         return {"ok": False, "blocked": True, "error": str(error)}
     except Exception:
@@ -113,6 +121,8 @@ def validate_result(result: dict) -> dict:
         _media_checked=True,
     )
     if not merge_metadata:
+        # The verified direct resource is also the progressive preview resource.
+        out["preview_direct_url"] = None if manifest else direct
         if manifest:
             out.update(needs_merge=True, ext="m3u8" if kind == "hls" else "mpd")
         elif out.get("ext") not in {"mp4", "m4v", "mov", "webm", "flv", "ogg"}:

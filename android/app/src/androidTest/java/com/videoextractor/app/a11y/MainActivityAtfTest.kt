@@ -1,18 +1,19 @@
 package com.videoextractor.app.a11y
 
+import android.view.View
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.test.espresso.Espresso.onView
+import androidx.test.espresso.UiController
+import androidx.test.espresso.ViewAction
 import androidx.test.espresso.accessibility.AccessibilityChecks
-import androidx.test.espresso.action.ViewActions.click
-import androidx.test.espresso.assertion.ViewAssertions.matches
+import androidx.test.espresso.action.ViewActions.actionWithAssertions
 import androidx.test.espresso.matcher.ViewMatchers.isDisplayed
 import androidx.test.espresso.matcher.ViewMatchers.isRoot
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
-import com.google.android.apps.common.testing.accessibility.framework.AccessibilityCheckResultUtils.matchesViews
 import com.videoextractor.app.MainActivity
 import org.json.JSONArray
 import org.json.JSONObject
@@ -38,26 +39,40 @@ class MainActivityAtfTest {
     @Test
     fun flow1_initialAndEmptyInputErrorPassAtfAudit() {
         composeRule.onNodeWithText("公开视频提取").assertIsDisplayed()
-        onView(isRoot()).check(matches(isDisplayed()))
+        auditCurrentScreen()
         recordCheck("atf-flow1-initial", "passed", "Initial MainActivity root passed ATF checks")
 
         // Trigger offline validation error (empty input -> local failure card, no network)
         composeRule.onNodeWithText("提取视频").performClick()
         composeRule.onNodeWithText("解析未成功").assertIsDisplayed()
         composeRule.onNodeWithText("请先粘贴分享口令或视频链接").assertIsDisplayed()
-        onView(isRoot()).check(matches(isDisplayed()))
+        auditCurrentScreen()
         recordCheck("atf-flow1-empty-error", "passed", "Empty-input inline error card passed ATF checks")
     }
 
     @Test
     fun flow2_clearAndCookiesActionKeepAccessibleHierarchy() {
         composeRule.onNodeWithText("清空").assertIsDisplayed().performClick()
-        onView(isRoot()).check(matches(isDisplayed()))
+        auditCurrentScreen()
         recordCheck("atf-flow2-clear", "passed", "Clear action kept accessible root hierarchy")
 
         composeRule.onNodeWithText("清除登录态").assertIsDisplayed().performClick()
-        onView(isRoot()).check(matches(isDisplayed()))
+        auditCurrentScreen()
         recordCheck("atf-flow2-cookies", "passed", "Clear cookies snackbar state passed ATF checks")
+    }
+
+    private fun auditCurrentScreen() {
+        onView(isRoot()).perform(
+            actionWithAssertions(
+                object : ViewAction {
+                    override fun getConstraints() = isDisplayed()
+                    override fun getDescription() = "Audit the current screen with ATF"
+                    override fun perform(uiController: UiController, view: View) {
+                        uiController.loopMainThreadUntilIdle()
+                    }
+                },
+            ),
+        )
     }
 
     companion object {

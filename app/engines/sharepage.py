@@ -14,8 +14,10 @@ import httpx
 
 from ..config import MOBILE_UA, SHARE_TIMEOUT, UA
 from ..cookies import current, httpx_cookie_jar
-from ..network import ensure_allowed_url, policy_client
+from ..network import BlockedUrlError, ensure_allowed_url, policy_client, validate_and_resolve_url
+from ..redaction import redact_exception, redact_text, redact_url
 from ..urls import aweme_id_of, expand_share_url, is_douyin, is_kuaishou, photo_id_of
+from ..util import hostname_of
 
 ROUTER_RE = re.compile(r"window\._ROUTER_DATA\s*=\s*(.*?)</script>", re.S | re.I)
 RENDER_RE = re.compile(
@@ -265,26 +267,40 @@ def _fetch(url: str, headers: dict, timeout: float = 8.0, client: httpx.Client |
             resp = c.get(url)
             resp.raise_for_status()
             return resp
+    except BlockedUrlError:
+        raise
     except Exception as exc:
         last_err = exc
     try:
         from curl_cffi import requests as cf
+        from curl_cffi.const import CurlOpt
 
+        origin = httpx.URL(url)
         current_url = url
         for _ in range(5):
-            ensure_allowed_url(current_url)
+            resolved_ips = validate_and_resolve_url(current_url, require_resolution=True)
             cookie_request = httpx.Request("GET", current_url)
             cookies.set_cookie_header(cookie_request)
-            request_headers = dict(merged)
+            target = cookie_request.url
+            same_origin = (origin.scheme, origin.host, origin.port) == (target.scheme, target.host, target.port)
+            if same_origin:
+                request_headers = dict(merged)
+            else:
+                allowed = {"accept", "accept-encoding", "accept-language", "range", "user-agent"}
+                request_headers = {key: value for key, value in merged.items() if key.lower() in allowed}
             if cookie_header := cookie_request.headers.get("Cookie"):
                 request_headers["Cookie"] = cookie_header
-            r = cf.get(
-                current_url,
-                impersonate="chrome131",
-                timeout=timeout,
-                allow_redirects=False,
-                headers=request_headers,
-            )
+            port = target.port or (443 if target.scheme == "https" else 80)
+            pinned_ip = resolved_ips[0]
+            if ":" in pinned_ip:
+                pinned_ip = f"[{pinned_ip}]"
+            # The validated address must be supplied at connection time. A failure
+            # to load or configure libcurl must never fall back to an unpinned call.
+            with cf.Session(
+                impersonate="chrome131", trust_env=False,
+                curl_options={CurlOpt.RESOLVE: [f"{target.raw_host.decode()}:{port}:{pinned_ip}"]},
+            ) as curl:
+                r = curl.get(current_url, timeout=timeout, allow_redirects=False, headers=request_headers)
             if r.status_code in {301, 302, 303, 307, 308}:
                 location = r.headers.get("location")
                 if not location:
@@ -297,6 +313,8 @@ def _fetch(url: str, headers: dict, timeout: float = 8.0, client: httpx.Client |
                 raise RuntimeError(f"HTTP {r.status_code}")
             return _Resp(str(r.url), r.text or "", r.status_code)
         raise RuntimeError("too many redirects")
+    except BlockedUrlError:
+        raise
     except Exception as exc:
         raise last_err or exc
 
@@ -423,7 +441,7 @@ def _extract_douyin(url: str) -> dict:
                     parsed["resolved_url"] = page
                     return parsed
             except Exception as exc:
-                errors.append(f"短链展开失败: {str(exc)[:120]}")
+                errors.append(f"短链展开失败: {redact_exception(exc)}")
         if aid:
             add(f"https://www.iesdouyin.com/share/video/{aid}/")
             add(f"https://m.douyin.com/share/video/{aid}")
@@ -437,13 +455,14 @@ def _extract_douyin(url: str) -> dict:
                 remain = deadline - time.monotonic()
                 if remain <= 0.5:
                     break
-                if not is_douyin(page) and "iesdouyin.com" not in page:
+                host = hostname_of(page)
+                if not is_douyin(page) and not (host == "iesdouyin.com" or host.endswith(".iesdouyin.com")):
                     continue
                 had_ttwid = _has_ttwid_for(client.cookies, page)
                 try:
                     resp = _fetch(page, headers, timeout=min(5.0, remain), client=client)
                 except Exception as exc:
-                    errors.append(f"{page}: {str(exc)[:100]}")
+                    errors.append(f"{redact_url(page)}: {redact_exception(exc)}")
                     continue
                 target = f"https://www.douyin.com/video/{aid}" if aid else str(resp.url)
                 parsed = _parse_douyin_html(target, resp.text)
@@ -462,12 +481,12 @@ def _extract_douyin(url: str) -> dict:
                                 parsed["resolved_url"] = target
                                 return parsed
                         except Exception as exc:
-                            errors.append(f"{page}: {str(exc)[:100]}")
+                            errors.append(f"{redact_url(page)}: {redact_exception(exc)}")
                             continue
-                errors.append(f"{page}: HTML 无 play_addr")
+                errors.append(f"{redact_url(page)}: HTML 无 play_addr")
             if time.monotonic() >= deadline - 0.5:
                 break
-    err = "；".join(dict.fromkeys(errors))[:240] or "iesdouyin 分享页未嵌入视频 JSON"
+    err = redact_text("；".join(dict.fromkeys(errors)), max_len=240) or "iesdouyin 分享页未嵌入视频 JSON"
     return {"ok": False, "error": err, "resolved_url": f"https://www.douyin.com/video/{aid}" if aid else url}
 
 
@@ -559,7 +578,7 @@ def _extract_kuaishou(url: str) -> dict:
                     return parsed
                 add(str(resp.url))
             except Exception as exc:
-                errors.append(f"短链展开失败: {str(exc)[:120]}")
+                errors.append(f"短链展开失败: {redact_exception(exc)}")
         if pid:
             # Prefer mobile share endpoints first: they embed INIT_STATE with playable mainMvUrls MP4.
             add(f"https://v.m.chenzhongtech.com/fw/photo/{pid}")
@@ -576,18 +595,28 @@ def _extract_kuaishou(url: str) -> dict:
                 try:
                     resp = _fetch(page, headers, timeout=min(6.0, remain), client=client)
                 except Exception as exc:
-                    errors.append(f"{page}: {str(exc)[:120]}")
+                    errors.append(f"{redact_url(page)}: {redact_exception(exc)}")
                     continue
                 target = f"https://www.kuaishou.com/short-video/{pid}" if pid else str(resp.url)
                 parsed = _parse_kuaishou_html(target, resp.text)
                 if parsed:
                     parsed["resolved_url"] = target
                     return parsed
-                errors.append(f"{page}: 无 CDN 地址")
+                errors.append(f"{redact_url(page)}: 无 CDN 地址")
             if time.monotonic() >= deadline - 0.5:
                 break
-    err = "；".join(dict.fromkeys(errors))[:240] or "快手分享页未找到播放地址"
+    err = redact_text("；".join(dict.fromkeys(errors)), max_len=240) or "快手分享页未找到播放地址"
     return {"ok": False, "error": err, "resolved_url": f"https://www.kuaishou.com/short-video/{pid}" if pid else expanded}
+
+
+def _adaptation_media_role(obj: dict) -> str | None:
+    ctype = str(obj.get("contentType") or obj.get("content_type") or "").strip().lower()
+    mtype = str(obj.get("mimeType") or obj.get("mime_type") or "").strip().lower()
+    if ctype == "audio" or mtype.startswith("audio/"):
+        return "audio"
+    if ctype == "video" or mtype.startswith("video/"):
+        return "video"
+    return None
 
 
 def _url_from_adaptation_sets(sets: Any) -> str | None:
@@ -598,9 +627,13 @@ def _url_from_adaptation_sets(sets: Any) -> str | None:
     for aset in sets:
         if not isinstance(aset, dict):
             continue
+        if _adaptation_media_role(aset) == "audio":
+            return None
         for rep in aset.get("representation") or []:
             if not isinstance(rep, dict):
                 continue
+            if _adaptation_media_role(rep) == "audio":
+                return None
             u = rep.get("url")
             if not isinstance(u, str) or not u.startswith("http"):
                 continue

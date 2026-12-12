@@ -12,8 +12,11 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -49,9 +52,11 @@ jobs:
 
   web-a11y:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -79,7 +84,7 @@ jobs:
           PYTHONPATH: .
           WEB_A11Y_REPORT_DIR: artifacts/web-a11y
         run: |
-          pytest -v -m web_a11y tests/test_web_a11y.py --junitxml=artifacts/web-a11y/junit.xml
+          pytest -v -m web_a11y tests/ --junitxml=artifacts/web-a11y/junit.xml
       - name: Upload Web accessibility reports
         if: always()
         uses: actions/upload-artifact@v4

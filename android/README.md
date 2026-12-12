@@ -2,6 +2,8 @@
 
 纯手机本地运行的 Android 视频提取应用（Kotlin + Jetpack Compose + OkHttp + 内置 WebView 嗅探 + Media3 ExoPlayer），**不依赖外部服务器**。
 
+解析、下载和媒体预览的 HTTP 客户端直接连接公开地址，并校验实际使用的 DNS 结果和每次重定向。依赖 Android 系统 HTTP 代理的网络可能无法使用这些功能。内置浏览器可拦截回调中可见的非公开地址和不安全链接，Chromium 自行解析 DNS 并管理网络连接。
+
 ## 特性
 
 - **纯本地直接提取**：使用手机自身网络 IP，避免云服务器机房 IP 触发平台风控
@@ -50,3 +52,9 @@ android/app/build/outputs/apk/release/app-release.apk
 ```
 
 > 未配置签名环境变量时，Release 构建默认使用调试签名，方便直接安装测试；如需正式签名，设置环境变量 `ANDROID_KEYSTORE_PATH`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、`ANDROID_KEY_PASSWORD`。
+
+### CI 发布签名
+
+普通推送和 PR 只生成测试 APK。发布或从 `main` 手动签名时，工作流从与测试相同的提交构建发布 APK。手动指定标签会从该标签重新构建。
+
+将 `ANDROID_KEYSTORE_BASE64`、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS` 和 `ANDROID_KEY_PASSWORD` 迁移到受保护的 GitHub Actions 环境 `android-release`，并移除同名的仓库级密钥。为环境限定 `main` 与获准的发布标签。发布步骤单独持有附件写权限。

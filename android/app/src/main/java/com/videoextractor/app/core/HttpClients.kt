@@ -1,16 +1,78 @@
 package com.videoextractor.app.core
 
 import android.webkit.CookieManager
+import com.videoextractor.app.BuildConfig
+import okhttp3.Dns
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
+import java.net.InetAddress
 import java.net.ProtocolException
+import java.net.Proxy
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 object HttpClients {
     internal const val NO_POLICY_REDIRECT_HEADER = "X-VideoExtractor-No-Policy-Redirect"
+    internal const val COOKIE_CACHE_TTL_MS = 30_000L
+    private const val MAX_COOKIE_CACHE_ENTRIES = 128
+    internal const val BENCHMARK_MP4_PATH = "/fixtures/sample_720p.mp4"
+    internal const val BENCHMARK_HLS_PATH = "/fixtures/hls/master.m3u8"
+    private val benchmarkPaths = setOf(
+        BENCHMARK_MP4_PATH, BENCHMARK_HLS_PATH,
+        "/fixtures/hls/segment_000.ts", "/fixtures/hls/segment_001.ts",
+    )
+
+    internal fun isBenchmarkFixtureUrl(url: HttpUrl): Boolean =
+        BuildConfig.ALLOW_LOOPBACK_FIXTURES &&
+            url.scheme == "http" && url.host == "127.0.0.1" &&
+            url.username.isEmpty() && url.password.isEmpty() && url.query == null &&
+            url.fragment == null && url.encodedPath in benchmarkPaths
+
+    internal val benchmarkPlayback: OkHttpClient by lazy {
+        check(BuildConfig.ALLOW_LOOPBACK_FIXTURES)
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .proxy(Proxy.NO_PROXY)
+            .addInterceptor { chain ->
+                val request = chain.request()
+                if (!isBenchmarkFixtureUrl(request.url)) {
+                    throw ProtocolException("Unsupported benchmark fixture")
+                }
+                chain.proceed(request)
+            }
+            .build()
+    }
+
+    private data class CookieCacheKey(
+        val scheme: String,
+        val host: String,
+        val port: Int,
+        val encodedPath: String,
+    )
+
+    private data class CachedCookieEntry(
+        val cookie: String?,
+        val expiresAtMs: Long,
+    )
+
+    @Volatile
+    private var cookieCache = ConcurrentHashMap<CookieCacheKey, CachedCookieEntry>()
+
+    @Volatile
+    internal var cookieProviderOverride: ((String) -> String?)? = null
+        set(value) {
+            field = value
+            invalidateCookieCache()
+        }
+
+    @Volatile
+    internal var clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 
     const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -26,6 +88,8 @@ object HttpClients {
 
     val default: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .dns(PublicOnlyDns())
             .addInterceptor(PolicyRedirectInterceptor())
             .followRedirects(false)
             .followSslRedirects(false)
@@ -35,12 +99,25 @@ object HttpClients {
             .build()
     }
 
+    /**
+     * Shared preview playback client derived from [default] so it reuses the warm
+     * ConnectionPool and Dispatcher from [com.videoextractor.app.engine.MediaVerifier].
+     * Attaches WebView cookies in a single pass before [PolicyRedirectInterceptor] runs.
+     */
+    internal fun playback(mediaUrl: String): OkHttpClient = default.newBuilder().apply {
+        interceptors().add(0, PlaybackCookieInterceptor(mediaUrl))
+    }
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
     val download: OkHttpClient by lazy {
         val dispatcher = okhttp3.Dispatcher().apply {
             maxRequests = 32
             maxRequestsPerHost = 16
         }
         OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .dns(PublicOnlyDns())
             .dispatcher(dispatcher)
             .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
             .addInterceptor(PolicyRedirectInterceptor())
@@ -63,6 +140,8 @@ object HttpClients {
             maxRequestsPerHost = 16
         }
         OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .dns(PublicOnlyDns())
             .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
             .dispatcher(dispatcher)
             .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
@@ -74,13 +153,62 @@ object HttpClients {
             .build()
     }
 
-    /** Safely reads cookies stored in local Android WebView CookieManager for a URL. */
+    /** Safely reads cookies stored in local Android WebView CookieManager for a URL with short-lived caching. */
     fun webViewCookiesFor(url: String): String? {
-        return try {
-            CookieManager.getInstance().getCookie(url)?.takeIf { it.isNotBlank() }
-        } catch (_: Throwable) {
-            null
+        val parsed = url.toHttpUrlOrNull() ?: return null
+        if (!UrlUtils.isHttpsUrl(url) || UrlUtils.isNonPublicHost(parsed.host) ||
+            UrlUtils.checkBlocked(url) != null
+        ) return null
+        val key = CookieCacheKey(parsed.scheme, parsed.host, parsed.port, parsed.encodedPath)
+        val cache = cookieCache
+        val now = clockMs()
+        cache[key]?.let { cached ->
+            if (now < cached.expiresAtMs) return cached.cookie
         }
+        val fresh = readCookieValue(url)
+        if (cache.size >= MAX_COOKIE_CACHE_ENTRIES) {
+            cache.entries.removeIf { it.value.expiresAtMs <= now }
+            if (cache.size >= MAX_COOKIE_CACHE_ENTRIES) {
+                cache.clear()
+            }
+        }
+        cache[key] = CachedCookieEntry(fresh, now + COOKIE_CACHE_TTL_MS)
+        return fresh
+    }
+
+    /** Clears all cached WebView cookie lookups immediately. */
+    fun invalidateCookieCache() {
+        // An in-flight lookup may finish after invalidation. It only updates the retired cache.
+        cookieCache = ConcurrentHashMap()
+    }
+
+    internal fun resetCookieLookupForTest() {
+        cookieProviderOverride = null
+        clockMs = { System.nanoTime() / 1_000_000L }
+    }
+
+    private fun readCookieValue(url: String): String? = try {
+        val provider = cookieProviderOverride
+        val value = if (provider != null) provider(url) else CookieManager.getInstance().getCookie(url)
+        value?.takeIf { it.isNotBlank() }
+    } catch (_: Exception) {
+        null
+    }
+
+    /** Gives manifests and their resources credentials only on the initial media origin. */
+    internal fun scopedPlaybackRequest(request: Request, mediaUrl: String): Request {
+        val builder = request.newBuilder()
+            .tag(PlaybackOrigin::class.java, PlaybackOrigin(mediaUrl))
+            .removeHeader("Cookie")
+        val origin = mediaUrl.toHttpUrlOrNull()
+        if (origin != null && origin.hasSameOrigin(request.url)) {
+            webViewCookiesFor(request.url.toString())?.let { builder.header("Cookie", it) }
+        } else {
+            builder.removeHeader("Authorization")
+                .removeHeader("Proxy-Authorization")
+                .removeHeader("Referer")
+        }
+        return builder.build()
     }
 
     /** Parses a Cookie header string (`a=1; b=2`) into a mutable key-value map. */
@@ -98,7 +226,31 @@ object HttpClients {
     }
 }
 
+private fun HttpUrl.hasSameOrigin(other: HttpUrl): Boolean =
+    scheme == other.scheme && host == other.host && port == other.port
+
 internal class BlockedUrlException(message: String) : IOException(message)
+
+/** Rejects hostnames and DNS responses that resolve to any non-public IP address. */
+internal class PublicOnlyDns(private val delegate: Dns = Dns.SYSTEM) : Dns {
+    override fun lookup(hostname: String): List<InetAddress> {
+        if (hostname.isBlank() || UrlUtils.isNonPublicHost(hostname)) {
+            throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
+        }
+        val addresses = delegate.lookup(hostname)
+        if (addresses.any { UrlUtils.isNonPublicAddress(it) }) {
+            throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
+        }
+        return addresses
+    }
+}
+
+private data class PlaybackOrigin(val url: String)
+
+internal class PlaybackCookieInterceptor(private val mediaUrl: String) : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response =
+        chain.proceed(HttpClients.scopedPlaybackRequest(chain.request(), mediaUrl))
+}
 
 /** Follows redirects explicitly so every target is checked before OkHttp opens its connection. */
 internal class PolicyRedirectInterceptor : Interceptor {
@@ -108,7 +260,8 @@ internal class PolicyRedirectInterceptor : Interceptor {
         request = request.newBuilder().removeHeader(HttpClients.NO_POLICY_REDIRECT_HEADER).build()
 
         repeat(MAX_REDIRECTS + 1) { hop ->
-            if (!request.url.isHttps) throw ProtocolException("仅支持 HTTPS 请求")
+            if (!UrlUtils.isHttpsUrl(request.url.toString())) throw ProtocolException("仅支持无用户凭据的 HTTPS 请求")
+            if (UrlUtils.isNonPublicHost(request.url.host)) throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
             UrlUtils.checkBlocked(request.url.toString())?.let { throw BlockedUrlException(it) }
             val response = chain.proceed(request)
             if (!followRedirects) return response
@@ -130,7 +283,8 @@ internal class PolicyRedirectInterceptor : Interceptor {
         if (response.code !in REDIRECT_CODES) return null
         val location = response.header("Location") ?: return null
         val nextUrl = response.request.url.resolve(location) ?: return null
-        if (!nextUrl.isHttps) throw ProtocolException("链接跳转到了不安全的 HTTP 地址")
+        if (!UrlUtils.isHttpsUrl(nextUrl.toString())) throw ProtocolException("链接跳转到了不安全的地址")
+        if (UrlUtils.isNonPublicHost(nextUrl.host)) throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
 
         UrlUtils.checkBlocked(nextUrl.toString())?.let { throw BlockedUrlException(it) }
 
@@ -142,14 +296,20 @@ internal class PolicyRedirectInterceptor : Interceptor {
             builder.removeHeader("Content-Length")
             builder.removeHeader("Content-Type")
         }
-        if (original.url.scheme != nextUrl.scheme || original.url.host != nextUrl.host || original.url.port != nextUrl.port) {
+        val sameOrigin = original.url.hasSameOrigin(nextUrl)
+        if (!sameOrigin) {
             builder.removeHeader("Authorization")
             builder.removeHeader("Proxy-Authorization")
+        }
+        original.tag(PlaybackOrigin::class.java)?.let { origin ->
+            return HttpClients.scopedPlaybackRequest(builder.build(), origin.url)
         }
         // Cookie path and Secure scope can change even on the same host. Ask CookieManager
         // for this exact target, never forward a flattened Cookie header to a new URL.
         builder.removeHeader("Cookie")
-        HttpClients.webViewCookiesFor(nextUrl.toString())?.let { builder.header("Cookie", it) }
+        if (sameOrigin && original.header("Cookie") != null) {
+            HttpClients.webViewCookiesFor(nextUrl.toString())?.let { builder.header("Cookie", it) }
+        }
         return builder.build()
     }
 
