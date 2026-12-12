@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 import uuid
@@ -98,27 +99,40 @@ class JobStore:
         """Remove old files not referenced by a live job, including crash leftovers."""
         ts = time.time() if now is None else now
         age = self._ttl if max_age is None else max_age
-        root = self._download_dir.resolve()
+        root_str = str(self._download_dir.resolve())
+        gitkeep_str = os.path.join(root_str, ".gitkeep")
         with self._lock:
-            active: set[Path] = set()
+            active: set[str] = set()
             for job in self._jobs.values():
                 if job.filepath:
-                    active.add(Path(job.filepath).resolve())
+                    active.add(os.path.realpath(job.filepath))
                 uploaded = (job.extra or {}).get("uploaded_cookiefile")
                 if uploaded:
-                    active.add(Path(uploaded).resolve())
+                    active.add(os.path.realpath(uploaded))
         removed = 0
-        if not root.is_dir():
+        if not os.path.isdir(root_str):
             return removed
-        for path in root.rglob("*"):
+        stack = [root_str]
+        while stack:
+            current_dir = stack.pop()
             try:
-                resolved = path.resolve()
-                if not path.is_file() or resolved == root / ".gitkeep" or root not in resolved.parents:
-                    continue
-                if resolved in active or ts - path.stat().st_mtime <= age:
-                    continue
-                path.unlink(missing_ok=True)
-                removed += 1
+                with os.scandir(current_dir) as it:
+                    for entry in it:
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(entry.path)
+                                continue
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            path_str = entry.path
+                            if path_str == gitkeep_str or path_str in active:
+                                continue
+                            if ts - entry.stat(follow_symlinks=False).st_mtime <= age:
+                                continue
+                            os.unlink(path_str)
+                            removed += 1
+                        except OSError:
+                            continue
             except OSError:
                 continue
         return removed

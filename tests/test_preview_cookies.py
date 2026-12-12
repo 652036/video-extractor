@@ -458,6 +458,7 @@ def test_upstream_get_206_normalization(
         {"Content-Range": "bytes 0-0/*", "Content-Length": "1"},
         {"Content-Length": "1"},
         {"Content-Range": "bytes 0-0", "Content-Length": "1"},
+        {"Content-Range": "bytes 1-0/8", "Content-Length": "1"},
     ],
 )
 def test_head_probe_unknown_total_omits_content_length_and_range(harness, upstream_headers):
@@ -504,6 +505,18 @@ def test_head_bypasses_max_preview_bytes_and_preserves_or_omits_200_length(harne
     asyncio.run(scenario_no_length())
 
 
+def test_head_probe_empty_resource_reports_zero_length(harness):
+    stream = TrackedStream(b"")
+    harness.install(lambda req: httpx.Response(416, headers={"Content-Range": "bytes */0"}, stream=stream))
+    item = harness.job()
+
+    response = asyncio.run(preview.preview(request("HEAD"), item.id))
+    assert response.status_code == 200
+    assert response.headers["content-length"] == "0"
+    assert "content-range" not in response.headers
+    assert stream.closed and harness.limiter.active == 0
+
+
 def test_ranged_head_preserves_206_and_slice_headers(harness):
     stream = TrackedStream(b"0123456789")
     seen = []
@@ -529,4 +542,3 @@ def test_ranged_head_preserves_206_and_slice_headers(harness):
 
     asyncio.run(scenario())
     assert seen[0].headers["range"] == "bytes=0-9"
-

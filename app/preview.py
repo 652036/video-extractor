@@ -181,6 +181,12 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
         resp = transfer.response
 
         if resp.status_code == 416:
+            content_range = resp.headers.get("content-range", "")
+            if request.method == "HEAD" and not rng and content_range.strip().lower() == "bytes */0":
+                return Response(
+                    media_type=_media_type(resp.headers.get("content-type"), item.ext),
+                    headers={"Content-Length": "0", "Accept-Ranges": "bytes", "Cache-Control": "no-store"},
+                )
             err_headers = {}
             if resp.headers.get("content-range"):
                 err_headers["Content-Range"] = resp.headers["content-range"]
@@ -209,10 +215,9 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
         if request.method == "HEAD":
             # If we probed with Range: bytes=0-0, derive full Content-Length from Content-Range.
             if not rng and resp.status_code == 206:
-                content_range = resp.headers.get("content-range") or ""
-                total_text = content_range.rsplit("/", 1)[-1].strip() if "/" in content_range else ""
-                if total_text.isdigit():
-                    out["Content-Length"] = total_text
+                content_range = _parse_content_range(resp.headers.get("content-range"))
+                if content_range is not None:
+                    out["Content-Length"] = str(content_range[2])
                 else:
                     out.pop("Content-Length", None)
                 out.pop("Content-Range", None)
@@ -287,7 +292,7 @@ def _bounded_range(raw: str | None) -> str:
 
 def _parse_content_range(raw: str | None) -> tuple[int, int, int] | None:
     """Parse 'bytes <start>-<end>/<total>' into (start, end, total), or None if invalid/unknown."""
-    if not raw:
+    if not raw or not raw.isascii():
         return None
     text = raw.strip()
     if not text.lower().startswith("bytes "):
@@ -301,7 +306,10 @@ def _parse_content_range(raw: str | None) -> tuple[int, int, int] | None:
     start_part, end_part = (part.strip() for part in range_part.split("-", 1))
     if not start_part.isdigit() or not end_part.isdigit():
         return None
-    start, end, total = int(start_part), int(end_part), int(total_part)
+    try:
+        start, end, total = int(start_part), int(end_part), int(total_part)
+    except ValueError:
+        return None
     if total <= 0 or start > end or end >= total:
         return None
     return start, end, total
