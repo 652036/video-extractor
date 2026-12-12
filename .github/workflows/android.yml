@@ -84,6 +84,26 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
+      # Robolectric 4.13, @Config(sdk = [34]). Keep this in sync with the test SDK.
+      - name: Fetch and verify the Robolectric SDK before starting tests
+        shell: bash
+        run: |
+          version=14-robolectric-10818077-i6
+          jar=android-all-instrumented-$version.jar
+          path=org/robolectric/android-all-instrumented/$version/$jar
+          sha256=7d7c075c4194778786c3e00e7aaa4f44feb6a5be68c0b194f5043a762c3f0927
+          dir="$RUNNER_TEMP/robolectric-sdk"
+          mkdir -p "$dir"
+          for repo in https://maven-central.storage-download.googleapis.com/maven2 https://repo.maven.apache.org/maven2; do
+            if curl --fail --show-error --silent --retry 2 --max-time 120 "$repo/$path" -o "$dir/$jar" &&
+              echo "$sha256  $dir/$jar" | sha256sum --check; then
+              echo "ROBOLECTRIC_SDK_DIR=$dir" >> "$GITHUB_ENV"
+              exit 0
+            fi
+          done
+          echo "Could not obtain a verified Robolectric SDK" >&2
+          exit 1
+
       - name: Run unit and Compose semantics tests and compile ATF tests
         run: ./gradlew :app:testDebugUnitTest :app:assembleDebugAndroidTest --stacktrace
 

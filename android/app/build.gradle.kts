@@ -72,9 +72,8 @@ android {
         unitTests {
             isReturnDefaultValues = true
             isIncludeAndroidResources = true
-            // Resolve Robolectric's SDK from the same Maven Central endpoint as Gradle.
-            all {
-                it.systemProperty("robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2")
+            providers.environmentVariable("ROBOLECTRIC_SDK_DIR").orNull?.let { sdkDir ->
+                all { it.systemProperty("robolectric.dependency.dir", sdkDir) }
             }
         }
     }
