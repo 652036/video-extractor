@@ -61,6 +61,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
@@ -71,6 +72,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -89,12 +93,41 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import androidx.tracing.Trace
 import coil.ImageLoader
 import coil.compose.AsyncImage
+import com.videoextractor.app.BuildConfig
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+internal const val PREVIEW_TRACE_SECTION = "preview_tap_to_first_frame"
+internal const val PREVIEW_PLAY_BUTTON_TAG = "preview_play_button"
+internal const val VIDEO_PREVIEW_PLAYER_TAG = "video_preview_player"
+internal const val PREVIEW_FIRST_FRAME_DESC = "preview_first_frame_rendered"
+
+private val previewTraceCookieCounter = AtomicInteger(0)
+
+private class PreviewStartupTrace {
+    private val cookie = previewTraceCookieCounter.incrementAndGet()
+    private val closed = AtomicBoolean(false)
+
+    init {
+        Trace.beginAsyncSection(PREVIEW_TRACE_SECTION, cookie)
+    }
+
+    fun finish() {
+        if (closed.compareAndSet(false, true)) {
+            Trace.endAsyncSection(PREVIEW_TRACE_SECTION, cookie)
+        }
+    }
+}
+
+private fun ExtractedVideo.isBenchmarkFixture(): Boolean =
+    BuildConfig.ALLOW_LOOPBACK_FIXTURES && engine == "local-fixture"
 
 @kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -211,7 +244,7 @@ fun MainScreen(viewModel: ExtractorViewModel) {
     )
 }
 
-@kotlin.OptIn(ExperimentalLayoutApi::class)
+@kotlin.OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 internal fun MainScreenContent(
     state: ExtractorUiState,
@@ -230,6 +263,11 @@ internal fun MainScreenContent(
     onOpenInteractiveBrowser: (String) -> Unit = {},
 ) {
     Scaffold(
+        modifier = if (BuildConfig.ALLOW_LOOPBACK_FIXTURES) {
+            Modifier.semantics { testTagsAsResourceId = true }
+        } else {
+            Modifier
+        },
         containerColor = BgDark,
         snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
@@ -459,6 +497,11 @@ internal fun ResultSuccessCard(
     onOpenSaved: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    val fixture = video.isBenchmarkFixture()
+    var previewTrace by remember(video.directUrl) { mutableStateOf<PreviewStartupTrace?>(null) }
+    DisposableEffect(video.directUrl) {
+        onDispose { previewTrace?.finish() }
+    }
     val imageLoader = remember(context) {
         ImageLoader.Builder(context)
             .okHttpClient(HttpClients.default)
@@ -567,6 +610,7 @@ internal fun ResultSuccessCard(
                 }
                 VideoPreviewPlayer(
                     video = video,
+                    previewTrace = previewTrace,
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(16f / 9f)
@@ -598,9 +642,14 @@ internal fun ResultSuccessCard(
                     Button(
                         onClick = {
                             hasToggledPreview = true
+                            if (fixture) {
+                                previewTrace?.finish()
+                                previewTrace = PreviewStartupTrace()
+                            }
                             onEnablePreview()
                         },
-                        modifier = Modifier.focusRequester(openPreviewFocusRequester),
+                        modifier = Modifier.focusRequester(openPreviewFocusRequester)
+                            .then(if (fixture) Modifier.testTag(PREVIEW_PLAY_BUTTON_TAG) else Modifier),
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = SurfaceDark.copy(alpha = 0.9f)),
                     ) {
@@ -699,6 +748,7 @@ internal fun buildPreviewLoadControl(): DefaultLoadControl = DefaultLoadControl.
 @Composable
 private fun VideoPreviewPlayer(
     video: ExtractedVideo,
+    previewTrace: PreviewStartupTrace?,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -706,6 +756,8 @@ private fun VideoPreviewPlayer(
     val playbackKey = video.toPreviewPlaybackKey()
     val latestDownloadUnavailableReason by rememberUpdatedState(video.downloadUnavailableReason)
     var playbackError by remember(playbackKey) { mutableStateOf<String?>(null) }
+    var firstFrameRendered by remember(playbackKey) { mutableStateOf(false) }
+    val fixture = video.isBenchmarkFixture()
 
     val accessibilityManager = remember(context) {
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
@@ -724,16 +776,23 @@ private fun VideoPreviewPlayer(
         }
     }
 
-    val player = remember(playbackKey) {
-        val dataSourceFactory = OkHttpDataSource.Factory(HttpClients.playback(playbackKey.directUrl))
-            .setDefaultRequestProperties(playbackKey.headers)
+    val player = remember(playbackKey, fixture, previewTrace) {
+        val playbackClient = if (fixture) HttpClients.benchmarkPlayback else HttpClients.playback(playbackKey.directUrl)
+        val dataSourceFactory = OkHttpDataSource.Factory(playbackClient)
+            .setDefaultRequestProperties(if (fixture) emptyMap() else playbackKey.headers)
         ExoPlayer.Builder(context)
             .setLoadControl(buildPreviewLoadControl())
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
             .apply {
                 addListener(object : Player.Listener {
+                    override fun onRenderedFirstFrame() {
+                        if (fixture) firstFrameRendered = true
+                        previewTrace?.finish()
+                    }
+
                     override fun onPlayerError(error: PlaybackException) {
+                        previewTrace?.finish()
                         playbackError = "预览加载失败 (${error.errorCodeName})。" +
                             (latestDownloadUnavailableReason ?: "可以尝试重新解析或下载，结果以实际下载为准。")
                     }
@@ -758,12 +817,20 @@ private fun VideoPreviewPlayer(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            previewTrace?.finish()
             lifecycleOwner.lifecycle.removeObserver(observer)
             player.release()
         }
     }
 
-    Box(modifier = modifier.background(Color.Black)) {
+    val fixtureSemantics = if (fixture) {
+        Modifier.testTag(VIDEO_PREVIEW_PLAYER_TAG).semantics {
+            if (firstFrameRendered) contentDescription = PREVIEW_FIRST_FRAME_DESC
+        }
+    } else {
+        Modifier
+    }
+    Box(modifier = modifier.then(fixtureSemantics).background(Color.Black)) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->

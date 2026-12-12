@@ -1,6 +1,7 @@
 package com.videoextractor.app.core
 
 import android.webkit.CookieManager
+import com.videoextractor.app.BuildConfig
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -19,6 +20,34 @@ object HttpClients {
     internal const val NO_POLICY_REDIRECT_HEADER = "X-VideoExtractor-No-Policy-Redirect"
     internal const val COOKIE_CACHE_TTL_MS = 30_000L
     private const val MAX_COOKIE_CACHE_ENTRIES = 128
+    internal const val BENCHMARK_MP4_PATH = "/fixtures/sample_720p.mp4"
+    internal const val BENCHMARK_HLS_PATH = "/fixtures/hls/master.m3u8"
+    private val benchmarkPaths = setOf(
+        BENCHMARK_MP4_PATH, BENCHMARK_HLS_PATH,
+        "/fixtures/hls/segment_000.ts", "/fixtures/hls/segment_001.ts",
+    )
+
+    internal fun isBenchmarkFixtureUrl(url: HttpUrl): Boolean =
+        BuildConfig.ALLOW_LOOPBACK_FIXTURES &&
+            url.scheme == "http" && url.host == "127.0.0.1" &&
+            url.username.isEmpty() && url.password.isEmpty() && url.query == null &&
+            url.fragment == null && url.encodedPath in benchmarkPaths
+
+    internal val benchmarkPlayback: OkHttpClient by lazy {
+        check(BuildConfig.ALLOW_LOOPBACK_FIXTURES)
+        OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .proxy(Proxy.NO_PROXY)
+            .addInterceptor { chain ->
+                val request = chain.request()
+                if (!isBenchmarkFixtureUrl(request.url)) {
+                    throw ProtocolException("Unsupported benchmark fixture")
+                }
+                chain.proceed(request)
+            }
+            .build()
+    }
 
     private data class CookieCacheKey(
         val scheme: String,
