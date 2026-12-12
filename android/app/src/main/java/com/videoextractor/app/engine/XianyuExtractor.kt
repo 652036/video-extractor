@@ -324,11 +324,7 @@ object XianyuExtractor {
         val pageUrl = "https://h5.m.goofish.com/item?id=$itemId"
 
         val webCookies = HttpClients.parseCookieHeader(
-            listOfNotNull(
-                HttpClients.webViewCookiesFor("https://www.goofish.com/"),
-                HttpClients.webViewCookiesFor("https://h5.m.goofish.com/"),
-                HttpClients.webViewCookiesFor("https://h5api.m.goofish.com/"),
-            ).joinToString("; ")
+            HttpClients.webViewCookiesFor("https://h5api.m.goofish.com/")
         )
         val hasLoginCookies = webCookies.containsKey("cookie2") || webCookies.containsKey("unb")
 

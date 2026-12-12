@@ -74,8 +74,14 @@ object HttpClients {
             .build()
     }
 
+    @Volatile
+    internal var cookieProviderOverride: ((String) -> String?)? = null
+
     /** Safely reads cookies stored in local Android WebView CookieManager for a URL. */
     fun webViewCookiesFor(url: String): String? {
+        cookieProviderOverride?.let { provider ->
+            return provider(url)?.takeIf { it.isNotBlank() }
+        }
         return try {
             CookieManager.getInstance().getCookie(url)?.takeIf { it.isNotBlank() }
         } catch (_: Throwable) {
