@@ -13,6 +13,7 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.view.accessibility.AccessibilityManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.videoextractor.app.MainActivity
@@ -90,7 +91,11 @@ internal class DownloadCoordinator(
     internal var activeJob: Job? = null
         private set
 
-    fun handleCancel(startId: Int, preAdvancedGen: Long = -1L): Job? {
+    fun handleCancel(
+        startId: Int,
+        preAdvancedGen: Long = -1L,
+        onCancelled: () -> Unit = {},
+    ): Job? {
         val cancelGen = if (preAdvancedGen < 0L) {
             val next = DownloadBus.currentGen.incrementAndGet()
             pendingQueue.clear()
@@ -101,8 +106,6 @@ internal class DownloadCoordinator(
                 // A newer download generation was already requested after cancel(context).
                 return null
             }
-            pendingQueue.clear()
-            DownloadBus.setActive(null, DownloadState.Idle)
             preAdvancedGen
         }
 
@@ -116,6 +119,7 @@ internal class DownloadCoordinator(
             }
             if (DownloadBus.currentGen.get() == cancelGen) {
                 onStopForegroundAndSelf(startId)
+                onCancelled()
             }
         }
     }
@@ -192,6 +196,48 @@ internal class DownloadCoordinator(
 }
 
 /**
+ * Adaptive throttle for download progress notifications so TalkBack users can focus
+ * and activate the notification cancel action without constant focus resets.
+ */
+internal class DownloadNotificationThrottle {
+    companion object {
+        const val DEFAULT_INTERVAL_MS = 2000L
+        const val TALKBACK_INTERVAL_MS = 5000L
+    }
+
+    private var lastNotifyMs: Long = 0L
+    private var lastStage: String? = null
+    private var hasNotified: Boolean = false
+
+    @Synchronized
+    fun reset() {
+        lastNotifyMs = 0L
+        lastStage = null
+        hasNotified = false
+    }
+
+    @Synchronized
+    fun shouldNotify(
+        nowMs: Long,
+        progressPercent: Int,
+        stage: String,
+        isTouchExplorationEnabled: Boolean,
+    ): Boolean {
+        val intervalMs = if (isTouchExplorationEnabled) TALKBACK_INTERVAL_MS else DEFAULT_INTERVAL_MS
+        val stageChanged = !hasNotified || stage != lastStage
+        val completed = progressPercent >= 100
+        val intervalElapsed = nowMs - lastNotifyMs >= intervalMs
+        if (stageChanged || completed || intervalElapsed) {
+            lastNotifyMs = nowMs
+            lastStage = stage
+            hasNotified = true
+            return true
+        }
+        return false
+    }
+}
+
+/**
  * Foreground Service keeping video downloads alive in the background with a real-time
  * progress notification (percentage, speed MB/s, thread count, and Cancel action).
  */
@@ -206,7 +252,20 @@ class DownloadService : Service() {
         const val ACTION_CANCEL = "com.videoextractor.app.action.DOWNLOAD_CANCEL"
         private const val EXTRA_DOWNLOAD_GEN = "extra_download_gen"
 
-        private val pendingQueue = ConcurrentHashMap<Long, ExtractedVideo>()
+        internal val pendingQueue = ConcurrentHashMap<Long, ExtractedVideo>()
+
+        internal fun cancelSynchronously(emitCancelledState: Boolean = true): String? {
+            val active = DownloadBus.activeVideo.value
+            // Advance generation immediately so any in-flight progress callbacks are ignored synchronously.
+            DownloadBus.currentGen.incrementAndGet()
+            pendingQueue.clear()
+            if (emitCancelledState) {
+                DownloadBus.setActive(active, DownloadState.Cancelled())
+            } else {
+                DownloadBus.setActive(null, DownloadState.Idle)
+            }
+            return active?.title
+        }
 
         fun start(context: Context, video: ExtractedVideo) {
             video.downloadUnavailableReason?.let { reason ->
@@ -237,14 +296,11 @@ class DownloadService : Service() {
             }
         }
 
-        fun cancel(context: Context) {
-            // Advance generation immediately so any in-flight progress callbacks are ignored synchronously.
-            val cancelGen = DownloadBus.currentGen.incrementAndGet()
-            pendingQueue.clear()
-            DownloadBus.setActive(null, DownloadState.Idle)
+        fun cancel(context: Context, emitCancelledState: Boolean = true) {
+            cancelSynchronously(emitCancelledState)
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_CANCEL
-                putExtra(EXTRA_DOWNLOAD_GEN, cancelGen)
+                putExtra(EXTRA_DOWNLOAD_GEN, DownloadBus.currentGen.get())
             }
             runCatching { context.startService(intent) }
         }
@@ -257,7 +313,7 @@ class DownloadService : Service() {
         stopSelf()
     }
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate + exceptionHandler)
-    private val lastNotifyMs = AtomicLong(0L)
+    private val notificationThrottle = DownloadNotificationThrottle()
     private var isInForeground = false
 
     private val coordinator by lazy {
@@ -270,28 +326,22 @@ class DownloadService : Service() {
                 }
             },
             onStartForeground = { title, text, progressPercent ->
-                lastNotifyMs.set(0L)
+                notificationThrottle.reset()
                 startForegroundCompat(buildProgressNotification(title, text, progressPercent))
             },
             onProgressNotification = { title, p ->
-                val now = System.currentTimeMillis()
-                val prev = lastNotifyMs.get()
-                if (now - prev >= 500L || p.progress >= 1f) {
-                    if (lastNotifyMs.compareAndSet(prev, now)) {
-                        val pct = if (p.progress >= 0f) (p.progress * 100).toInt().coerceIn(0, 100) else -1
-                        val speedStr = if (p.speedBytesPerSec > 0L) " · ${formatSpeed(p.speedBytesPerSec)}" else ""
-                        val sizeStr = if (p.totalBytes > 0L) {
-                            "${formatBytes(p.bytesRead)} / ${formatBytes(p.totalBytes)}"
-                        } else {
-                            formatBytes(p.bytesRead)
-                        }
-                        val notif = buildProgressNotification(
-                            title = title,
-                            text = "${p.stage} · $sizeStr$speedStr",
-                            progressPercent = pct,
-                        )
-                        safeNotify(NOTIF_PROGRESS_ID, notif)
+                val pct = if (p.progress >= 0f) (p.progress * 100).toInt().coerceIn(0, 100) else -1
+                if (notificationThrottle.shouldNotify(
+                        android.os.SystemClock.elapsedRealtime(), pct, p.stage, isTouchExplorationEnabled(),
+                    )
+                ) {
+                    val speed = if (p.speedBytesPerSec > 0L) " · ${formatSpeed(p.speedBytesPerSec)}" else ""
+                    val size = if (p.totalBytes > 0L) {
+                        "${formatBytes(p.bytesRead)} / ${formatBytes(p.totalBytes)}"
+                    } else {
+                        formatBytes(p.bytesRead)
                     }
+                    safeNotify(NOTIF_PROGRESS_ID, buildProgressNotification(title, "${p.stage} · $size$speed", pct))
                 }
             },
             onStopForegroundAndSelf = { startId ->
@@ -325,7 +375,14 @@ class DownloadService : Service() {
         when (intent?.action) {
             ACTION_CANCEL -> {
                 val preAdvancedGen = intent.getLongExtra(EXTRA_DOWNLOAD_GEN, -1L)
-                coordinator.handleCancel(startId = startId, preAdvancedGen = preAdvancedGen)
+                if (preAdvancedGen < 0L) {
+                    val title = cancelSynchronously()
+                    coordinator.handleCancel(startId, DownloadBus.currentGen.get()) {
+                        postCancelledNotification(title)
+                    }
+                } else {
+                    coordinator.handleCancel(startId, preAdvancedGen)
+                }
                 return START_NOT_STICKY
             }
 
@@ -470,14 +527,54 @@ class DownloadService : Service() {
         safeNotify(NOTIF_DONE_ID, notif)
     }
 
-    private fun postFailedNotification(title: String, error: String) {
-        val notif = NotificationCompat.Builder(this, CHANNEL_DONE)
+    internal fun buildMainActivityPendingIntent(requestCode: Int): PendingIntent {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        return PendingIntent.getActivity(
+            this,
+            requestCode,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    internal fun buildFailedNotification(title: String, error: String): Notification {
+        return NotificationCompat.Builder(this, CHANNEL_DONE)
             .setSmallIcon(android.R.drawable.stat_notify_error)
             .setContentTitle("下载失败：$title")
             .setContentText(error)
             .setAutoCancel(true)
+            .setContentIntent(buildMainActivityPendingIntent(3))
             .build()
-        safeNotify(NOTIF_DONE_ID, notif)
+    }
+
+    internal fun buildCancelledNotification(title: String?): Notification {
+        val body = if (!title.isNullOrBlank()) {
+            "已取消「${title.take(30)}」的下载并清理临时文件"
+        } else {
+            "已取消下载并清理临时文件"
+        }
+        return NotificationCompat.Builder(this, CHANNEL_DONE)
+            .setSmallIcon(android.R.drawable.ic_menu_close_clear_cancel)
+            .setContentTitle("下载已取消")
+            .setContentText(body)
+            .setAutoCancel(true)
+            .setContentIntent(buildMainActivityPendingIntent(4))
+            .build()
+    }
+
+    private fun postFailedNotification(title: String, error: String) {
+        safeNotify(NOTIF_DONE_ID, buildFailedNotification(title, error))
+    }
+
+    private fun postCancelledNotification(title: String?) {
+        safeNotify(NOTIF_DONE_ID, buildCancelledNotification(title))
+    }
+
+    private fun isTouchExplorationEnabled(): Boolean {
+        val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+        return am?.isTouchExplorationEnabled == true
     }
 
     private fun notifyManager(): NotificationManager =
