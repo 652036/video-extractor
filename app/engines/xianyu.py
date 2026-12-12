@@ -26,6 +26,7 @@ import httpx
 from ..config import BROWSER_TIMEOUT, UA
 from ..cookies import cookie_jar_for_domains, cookie_jar_to_dicts, current
 from ..network import enforce_playwright_route, policy_client
+from ..redaction import redact_exception, redact_url
 from ..urls import expand_share_url, is_xianyu, xianyu_item_id_of
 from ..util import platform_of
 
@@ -301,7 +302,7 @@ def _call_mtop(
             resp = client.post(endpoint, params=params, data={"data": data_str}, timeout=timeout)
             payload = resp.json()
         except Exception as exc:
-            log.info("xianyu mtop %s fail: %s", api, str(exc)[:100])
+            log.info("xianyu mtop %s fail: %s", api, redact_exception(exc))
             return None
         if attempt == 0 and (_needs_token_retry(payload) or not token):
             # If server issued a fresh _m_h5_tk cookie, retry once with signed request.
@@ -534,7 +535,7 @@ def _extract_via_browser(item_id: str, page_url: str, user_cookies: list[dict]) 
                                     try:
                                         ctx.add_cookies(pw_cookies)
                                     except Exception as exc:
-                                        log.info("xianyu browser add_cookies skip: %s", str(exc)[:100])
+                                        log.info("xianyu browser add_cookies skip: %s", redact_exception(exc))
 
                             page = ctx.new_page()
 
@@ -574,7 +575,11 @@ def _extract_via_browser(item_id: str, page_url: str, user_cookies: list[dict]) 
                             try:
                                 page.goto(target_url, wait_until="domcontentloaded", timeout=remain_ms)
                             except Exception as exc:
-                                log.info("xianyu browser goto fail %s: %s", target_url, str(exc)[:100])
+                                log.info(
+                                    "xianyu browser goto fail %s: %s",
+                                    redact_url(target_url),
+                                    redact_exception(exc),
+                                )
                                 continue
 
                             wait_until = min(deadline, time.monotonic() + 5.0)
@@ -640,7 +645,7 @@ def _extract_via_browser(item_id: str, page_url: str, user_cookies: list[dict]) 
                 finally:
                     browser.close()
         except Exception as exc:
-            log.info("xianyu browser fail: %s", str(exc)[:160])
+            log.info("xianyu browser fail: %s", redact_exception(exc))
     finally:
         _LOCK.release()
 

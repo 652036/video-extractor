@@ -6,6 +6,7 @@ import logging
 
 from ..config import DOWNLOAD_DIR, VIDEOFETCH_ALLOW
 from ..cookies import current, httpx_cookie_jar
+from ..redaction import redact_exception
 from ..urls import is_kuaishou, ytdlp_url
 from ..util import looks_like_login_error, platform_of
 
@@ -53,7 +54,7 @@ def _overrides() -> dict:
     try:
         jar = httpx_cookie_jar(current(), domains=KUAISHOU_COOKIE_DOMAINS)
     except ValueError as exc:
-        log.warning("videofetch ignore invalid cookies: %s", exc)
+        log.warning("videofetch ignore invalid cookies: %s", redact_exception(exc))
         return {}
     if len(jar) > 0:
         return {"cookies": jar}

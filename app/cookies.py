@@ -13,6 +13,7 @@ from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from pathlib import Path
 
 from .config import BROWSER_CHOICES, COOKIE_UPLOAD_DIR, COOKIES_FILE, COOKIES_FROM_BROWSER
+from .redaction import redact_exception, redact_text
 
 log = logging.getLogger("video_extractor")
 
@@ -35,13 +36,13 @@ class CookieOpts:
     def from_env(cls) -> CookieOpts:
         path = COOKIES_FILE
         if path and not Path(path).is_file():
-            log.warning("VIDEO_EXTRACTOR_COOKIES path missing: %s", path)
+            log.warning("VIDEO_EXTRACTOR_COOKIES path missing or unreadable")
             path = None
         browser = COOKIES_FROM_BROWSER
         if browser:
             err = validate_browser(browser)
             if err:
-                log.warning("ignore COOKIES_FROM_BROWSER: %s", err)
+                log.warning("ignore COOKIES_FROM_BROWSER: %s", redact_text(err, max_len=120))
                 browser = None
         return cls(cookiefile=path, cookies_from_browser=browser)
 
@@ -237,7 +238,7 @@ def cookie_jar_for_domains(domains: tuple[str, ...], opts: CookieOpts | None = N
         try:
             jar = httpx_cookie_jar(opts, domains=domains)
         except ValueError as exc:
-            log.warning("ignore invalid cookiefile: %s", exc)
+            log.warning("ignore invalid cookiefile: %s", redact_exception(exc))
             jar = _strict_cookie_jar()
 
     if len(jar) == 0 and opts.cookies_from_browser:
@@ -262,7 +263,7 @@ def cookie_jar_for_domains(domains: tuple[str, ...], opts: CookieOpts | None = N
                         jar.set_cookie(cloned)
                 jar.clear_expired_cookies()
         except Exception as exc:
-            log.info("cookies_from_browser extract skip: %s", str(exc)[:120])
+            log.info("cookies_from_browser extract skip: %s", redact_exception(exc))
 
     return jar
 

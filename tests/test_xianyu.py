@@ -483,4 +483,3 @@ def test_build_playwright_cookies_preserves_security_flags_and_host_only():
             "httpOnly": False,
         },
     ]
-
