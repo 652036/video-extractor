@@ -124,8 +124,18 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
 
+      - name: Check out the trusted hierarchy script for a manual release rebuild
+        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: .ci-workflow
+          persist-credentials: false
+
       - name: Run instrumentation and hierarchy checks on an API 34 emulator
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          HIERARCHY_SCRIPT: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' && '.ci-workflow/android/scripts/verify_talkback_flows.sh' || 'android/scripts/verify_talkback_flows.sh' }}
         with:
           api-level: 34
           target: google_apis
@@ -134,7 +144,7 @@ jobs:
           emulator-boot-timeout: 600
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
-          script: (cd android && ./gradlew :app:assembleDebug :app:connectedDebugAndroidTest --stacktrace) && timeout 120s bash android/scripts/verify_talkback_flows.sh
+          script: (cd android && ./gradlew :app:assembleDebug :app:connectedDebugAndroidTest --stacktrace) && timeout 120s bash "$HIERARCHY_SCRIPT"
 
       - name: Upload Android emulator accessibility reports
         if: always()
@@ -221,6 +231,37 @@ jobs:
           }
           ./gradlew :app:assembleRelease --stacktrace
           cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/video-extractor-android.apk
+
+      - name: Verify the APK was signed by the expected release certificate
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          apk="app/build/outputs/apk/release/video-extractor-android.apk"
+          apksigner=$(command -v apksigner || true)
+          if [ -z "$apksigner" ]; then
+            sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+            if [ -n "$sdk" ] && [ -d "$sdk/build-tools" ]; then
+              apksigner=$(find "$sdk/build-tools" -mindepth 2 -maxdepth 2 -name apksigner -type f -executable | sort -V | tail -n 1)
+            fi
+          fi
+          test -n "$apksigner" || { echo "apksigner is required to verify the release APK" >&2; exit 1; }
+
+          if ! expected=$(keytool -exportcert -keystore "$ANDROID_KEYSTORE_PATH" -alias "$ANDROID_KEY_ALIAS" -storepass:env ANDROID_KEYSTORE_PASSWORD 2>/dev/null | sha256sum | awk '{ print tolower($1) }'); then
+            echo "Could not read the expected release signing certificate" >&2
+            exit 1
+          fi
+          if ! verification=$("$apksigner" verify --print-certs "$apk" 2>&1); then
+            echo "Release APK signature verification failed" >&2
+            exit 1
+          fi
+          actual=$(printf '%s\n' "$verification" | awk '/^Signer #[0-9]+ certificate SHA-256 digest: / { print tolower($NF) }')
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$actual" != "$expected" ]]; then
+            echo "Release APK signer does not match the configured keystore alias" >&2
+            exit 1
+          fi
 
       - name: Remove temporary keystore
         if: always()
