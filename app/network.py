@@ -96,7 +96,7 @@ def resolve_allowed_ips(host: str, port: int, *, require_resolution: bool = Fals
     return resolved
 
 
-def validate_and_resolve_url(url: str) -> list[str]:
+def validate_and_resolve_url(url: str, *, require_resolution: bool = False) -> list[str]:
     """Validate URL scheme, authority, blocklist, and resolved IPs; return resolved public IPs."""
     if not isinstance(url, str) or not url.strip():
         raise BlockedUrlError("无效的链接")
@@ -121,7 +121,10 @@ def validate_and_resolve_url(url: str) -> list[str]:
         raise BlockedUrlError(f"不支持会员/DRM 平台：{blocked}")
 
     effective_port = port if port is not None else (443 if scheme == "https" else 80)
-    return resolve_allowed_ips(hostname, effective_port, require_resolution=False)
+    try:
+        return resolve_allowed_ips(hostname, effective_port, require_resolution=require_resolution)
+    except OSError as exc:
+        raise BlockedUrlError(f"无法解析目标地址：{hostname}") from exc
 
 
 def ensure_allowed_url(url: str) -> None:
@@ -225,15 +228,17 @@ class _PinnedAsyncBackend(httpcore.AsyncNetworkBackend):
 class _PolicyHTTPTransport(httpx.HTTPTransport):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        if hasattr(self._pool, "_network_backend"):
-            self._pool._network_backend = _PinnedSyncBackend()
+        if not hasattr(self._pool, "_network_backend"):
+            raise RuntimeError("HTTP transport does not support DNS pinning")
+        self._pool._network_backend = _PinnedSyncBackend()
 
 
 class _PolicyAsyncHTTPTransport(httpx.AsyncHTTPTransport):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        if hasattr(self._pool, "_network_backend"):
-            self._pool._network_backend = _PinnedAsyncBackend()
+        if not hasattr(self._pool, "_network_backend"):
+            raise RuntimeError("HTTP transport does not support DNS pinning")
+        self._pool._network_backend = _PinnedAsyncBackend()
 
 
 def _check_request(request: httpx.Request) -> None:
@@ -241,14 +246,16 @@ def _check_request(request: httpx.Request) -> None:
 
 
 async def _check_async_request(request: httpx.Request) -> None:
-    ensure_allowed_url(str(request.url))
+    await anyio.to_thread.run_sync(ensure_allowed_url, str(request.url))
 
 
 def policy_client(**kwargs: Any) -> httpx.Client:
     """Build a client that checks the initial request and every redirect before sending."""
     hooks = dict(kwargs.pop("event_hooks", {}) or {})
     hooks["request"] = [*hooks.get("request", []), _check_request]
-    if "transport" not in kwargs and "mounts" not in kwargs:
+    if kwargs.get("mounts") or kwargs.get("proxy"):
+        raise ValueError("Outbound policy clients do not support proxy or transport mounts")
+    if "transport" not in kwargs:
         transport_kwargs = {k: kwargs.pop(k) for k in _TRANSPORT_KWARGS if k in kwargs}
         kwargs["transport"] = _PolicyHTTPTransport(**transport_kwargs)
     return httpx.Client(event_hooks=hooks, **kwargs)
@@ -258,7 +265,9 @@ def policy_async_client(**kwargs: Any) -> httpx.AsyncClient:
     """Async equivalent of :func:`policy_client`."""
     hooks = dict(kwargs.pop("event_hooks", {}) or {})
     hooks["request"] = [*hooks.get("request", []), _check_async_request]
-    if "transport" not in kwargs and "mounts" not in kwargs:
+    if kwargs.get("mounts") or kwargs.get("proxy"):
+        raise ValueError("Outbound policy clients do not support proxy or transport mounts")
+    if "transport" not in kwargs:
         transport_kwargs = {k: kwargs.pop(k) for k in _TRANSPORT_KWARGS if k in kwargs}
         kwargs["transport"] = _PolicyAsyncHTTPTransport(**transport_kwargs)
     return httpx.AsyncClient(event_hooks=hooks, **kwargs)
@@ -267,7 +276,7 @@ def policy_async_client(**kwargs: Any) -> httpx.AsyncClient:
 def enforce_playwright_route(route: Any, request: Any) -> None:
     """Abort a blocked Playwright request before Chromium sends it."""
     try:
-        ensure_allowed_url(str(request.url))
+        validate_and_resolve_url(str(request.url), require_resolution=True)
     except BlockedUrlError:
         route.abort("blockedbyclient")
         return
@@ -291,4 +300,3 @@ def blocked_result_url(result: dict) -> tuple[str, str] | None:
         except BlockedUrlError as exc:
             return field, str(exc)
     return None
-

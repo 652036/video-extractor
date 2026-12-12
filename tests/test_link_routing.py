@@ -90,6 +90,7 @@ def test_signed_query_suffix_is_not_trimmed(suffix):
     assert extract_url(url) == url
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_known_content_page_is_not_followed_to_login(monkeypatch):
     short = "https://v.douyin.com/ABC123/"
     detail = "https://www.iesdouyin.com/share/video/7300000000000000001/"
@@ -107,6 +108,7 @@ def test_known_content_page_is_not_followed_to_login(monkeypatch):
     assert seen == [short]
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_short_timeout_gets_one_bounded_alternate_user_agent_attempt(monkeypatch):
     short = "https://www.tiktok.com/t/ZT123abc/"
     detail = "https://www.tiktok.com/@example/video/7073839617288572206"
@@ -130,6 +132,7 @@ def test_short_timeout_gets_one_bounded_alternate_user_agent_attempt(monkeypatch
     "https://arbitrary-redirector.invalid/next",
     "https://douyin.com.attacker.invalid/video/7300000000000000001",
 ])
+@pytest.mark.usefixtures("mock_public_dns")
 def test_short_resolution_does_not_contact_blocked_or_unknown_redirect_targets(target, monkeypatch):
     seen = []
 
@@ -183,6 +186,7 @@ def _inline_extractors(monkeypatch, engines, calls):
     monkeypatch.setattr(extract, "_run_engine", run)
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_failed_share_resolution_activates_core_and_fallback_once(monkeypatch):
     short = "https://v.douyin.com/ABC123/"
     detail = "https://www.douyin.com/video/7300000000000000001"
@@ -264,6 +268,7 @@ def test_worker_validates_media_before_returning_success(monkeypatch):
     assert checked == [engine.result]
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_stage_one_timeout_without_webparser_falls_back_to_core(monkeypatch):
     recorded_timeouts = []
 

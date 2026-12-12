@@ -267,39 +267,40 @@ def _fetch(url: str, headers: dict, timeout: float = 8.0, client: httpx.Client |
             resp = c.get(url)
             resp.raise_for_status()
             return resp
+    except BlockedUrlError:
+        raise
     except Exception as exc:
         last_err = exc
     try:
         from curl_cffi import requests as cf
+        from curl_cffi.const import CurlOpt
 
+        origin = httpx.URL(url)
         current_url = url
         for _ in range(5):
-            resolved_ips = validate_and_resolve_url(current_url)
+            resolved_ips = validate_and_resolve_url(current_url, require_resolution=True)
             cookie_request = httpx.Request("GET", current_url)
             cookies.set_cookie_header(cookie_request)
-            request_headers = dict(merged)
+            target = cookie_request.url
+            same_origin = (origin.scheme, origin.host, origin.port) == (target.scheme, target.host, target.port)
+            if same_origin:
+                request_headers = dict(merged)
+            else:
+                allowed = {"accept", "accept-encoding", "accept-language", "range", "user-agent"}
+                request_headers = {key: value for key, value in merged.items() if key.lower() in allowed}
             if cookie_header := cookie_request.headers.get("Cookie"):
                 request_headers["Cookie"] = cookie_header
-            cf_kwargs: dict[str, Any] = {
-                "impersonate": "chrome131",
-                "timeout": timeout,
-                "allow_redirects": False,
-                "headers": request_headers,
-            }
-            if resolved_ips:
-                parsed = urlsplit(current_url)
-                host = (parsed.hostname or "").lower().rstrip(".")
-                port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
-                pinned_ip = resolved_ips[0]
-                if ":" in pinned_ip and not pinned_ip.startswith("["):
-                    pinned_ip = f"[{pinned_ip}]"
-                try:
-                    from curl_cffi.const import CurlOpt
-
-                    cf_kwargs["curl_options"] = {CurlOpt.RESOLVE: [f"{host}:{port}:{pinned_ip}"]}
-                except Exception:
-                    pass
-            r = cf.get(current_url, **cf_kwargs)
+            port = target.port or (443 if target.scheme == "https" else 80)
+            pinned_ip = resolved_ips[0]
+            if ":" in pinned_ip:
+                pinned_ip = f"[{pinned_ip}]"
+            # The validated address must be supplied at connection time. A failure
+            # to load or configure libcurl must never fall back to an unpinned call.
+            with cf.Session(
+                impersonate="chrome131", trust_env=False,
+                curl_options={CurlOpt.RESOLVE: [f"{target.raw_host.decode()}:{port}:{pinned_ip}"]},
+            ) as curl:
+                r = curl.get(current_url, timeout=timeout, allow_redirects=False, headers=request_headers)
             if r.status_code in {301, 302, 303, 307, 308}:
                 location = r.headers.get("location")
                 if not location:
@@ -608,6 +609,16 @@ def _extract_kuaishou(url: str) -> dict:
     return {"ok": False, "error": err, "resolved_url": f"https://www.kuaishou.com/short-video/{pid}" if pid else expanded}
 
 
+def _adaptation_media_role(obj: dict) -> str | None:
+    ctype = str(obj.get("contentType") or obj.get("content_type") or "").strip().lower()
+    mtype = str(obj.get("mimeType") or obj.get("mime_type") or "").strip().lower()
+    if ctype == "audio" or mtype.startswith("audio/"):
+        return "audio"
+    if ctype == "video" or mtype.startswith("video/"):
+        return "video"
+    return None
+
+
 def _url_from_adaptation_sets(sets: Any) -> str | None:
     if not isinstance(sets, list):
         return None
@@ -616,9 +627,13 @@ def _url_from_adaptation_sets(sets: Any) -> str | None:
     for aset in sets:
         if not isinstance(aset, dict):
             continue
+        if _adaptation_media_role(aset) == "audio":
+            return None
         for rep in aset.get("representation") or []:
             if not isinstance(rep, dict):
                 continue
+            if _adaptation_media_role(rep) == "audio":
+                return None
             u = rep.get("url")
             if not isinstance(u, str) or not u.startswith("http"):
                 continue

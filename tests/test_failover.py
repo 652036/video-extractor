@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import multiprocessing
+import os
 import time
 from typing import Any, Callable
 
@@ -134,6 +135,7 @@ def _patch_async_orchestration(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_async_engine_exception_and_error_dict_failover(monkeypatch):
     engines = [
         _AsyncFakeEngine("share-page", stage=extract.SHARE_STAGE, raise_exc=RuntimeError("network reset")),
@@ -294,6 +296,7 @@ def test_async_overall_timeout_exhaustion_cancels_hanging_engines(monkeypatch):
 
 
 @pytest.mark.parametrize("bad_result", [None, {}, {"ok": False}, "bad-string", ["unexpected"], 42])
+@pytest.mark.usefixtures("mock_public_dns")
 def test_async_empty_and_malformed_results_isolate_cleanly(monkeypatch, bad_result):
     """Contract test: non-dict and empty results never crash _race and fall back cleanly."""
     engines = [
@@ -316,6 +319,7 @@ def test_async_empty_and_malformed_results_isolate_cleanly(monkeypatch, bad_resu
     assert res["extractor"] == "webparser"
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_async_invalid_media_validation_triggers_failover(monkeypatch):
     """An engine returning ok=True without a direct_url fails validate_result and falls back."""
     engines = [
@@ -520,6 +524,7 @@ class _PicklableFastEngine:
             "extractor": self.name,
             "direct_url": "https://cdn.invalid/video.mp4",
             "_media_checked": True,
+            "worker_pid": os.getpid(),
         }
 
 
@@ -545,6 +550,7 @@ class _PicklableSlowEngine:
         }
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_process_work_concurrent_win_terminates_loser_and_releases_slots(monkeypatch):
     baseline = {c.pid for c in multiprocessing.active_children()}
     worker = ProcessWork(2)
@@ -565,7 +571,21 @@ def test_process_work_concurrent_win_terminates_loser_and_releases_slots(monkeyp
         ],
     )
 
-    result = asyncio.run(extract.extract_media(NON_CN_URL))
+    async def scenario():
+        try:
+            result = await extract.extract_media(NON_CN_URL)
+            idle_pids = {w.process.pid for w in worker._idle}
+            assert idle_pids == {result["worker_pid"]}
+            active_pids = {child.pid for child in multiprocessing.active_children()}
+            assert active_pids - baseline == idle_pids
+            assert worker._limiter.active == 0
+            assert browser_admission.active == 0
+            _assert_no_pending_tasks()
+            return result
+        finally:
+            await worker.close()
+
+    result = asyncio.run(scenario())
     assert result["ok"] is True
     assert result["extractor"] == "fast-worker"
     assert worker._limiter.active == 0
@@ -573,6 +593,7 @@ def test_process_work_concurrent_win_terminates_loser_and_releases_slots(monkeyp
     _assert_no_leaked_children(baseline)
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_process_work_timeout_failover_to_healthy_engine(monkeypatch):
     baseline = {c.pid for c in multiprocessing.active_children()}
     worker = ProcessWork(2)
@@ -596,7 +617,21 @@ def test_process_work_timeout_failover_to_healthy_engine(monkeypatch):
         ],
     )
 
-    result = asyncio.run(extract.extract_media(NON_CN_URL))
+    async def scenario():
+        try:
+            result = await extract.extract_media(NON_CN_URL)
+            idle_pids = {w.process.pid for w in worker._idle}
+            assert idle_pids == {result["worker_pid"]}
+            active_pids = {child.pid for child in multiprocessing.active_children()}
+            assert active_pids - baseline == idle_pids
+            assert worker._limiter.active == 0
+            assert browser_admission.active == 0
+            _assert_no_pending_tasks()
+            return result
+        finally:
+            await worker.close()
+
+    result = asyncio.run(scenario())
     assert result["ok"] is True
     assert result["extractor"] == "yt-dlp"
     assert worker._limiter.active == 0

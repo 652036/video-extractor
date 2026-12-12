@@ -14,6 +14,9 @@ from app.engines import sharepage
 from app.network import BlockedUrlError, policy_client
 
 
+pytestmark = pytest.mark.usefixtures("mock_public_dns")
+
+
 CHAIN = [
     "https://share.test/private/page",
     "https://share.test/public/page",
@@ -62,7 +65,22 @@ def _install_httpx(monkeypatch, handler):
 
 def _install_curl(monkeypatch, get):
     # No import of a real curl transport and no external request is needed.
-    monkeypatch.setitem(sys.modules, "curl_cffi", SimpleNamespace(requests=SimpleNamespace(get=get)))
+    class FakeSession:
+        def __init__(self, *, trust_env, curl_options, **kwargs):
+            assert trust_env is False
+            assert curl_options
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def get(self, *args, **kwargs):
+            return get(*args, **kwargs)
+
+    monkeypatch.setitem(sys.modules, "curl_cffi", SimpleNamespace(requests=SimpleNamespace(Session=FakeSession)))
+    monkeypatch.setitem(sys.modules, "curl_cffi.const", SimpleNamespace(CurlOpt=SimpleNamespace(RESOLVE=10203)))
 
 
 @pytest.mark.parametrize("reuse_client", [False, True])
@@ -150,6 +168,14 @@ def test_both_transports_stop_before_a_blocked_redirect(monkeypatch, synthetic_c
     with cookie_scope(synthetic_cookies), pytest.raises(BlockedUrlError, match="Netflix"):
         sharepage._fetch(CHAIN[0], {})
     assert httpx_seen == [CHAIN[0]]
+    assert curl_seen == []
+
+    def unavailable(request):
+        raise httpx.ConnectError("synthetic unavailable", request=request)
+
+    _install_httpx(monkeypatch, unavailable)
+    with cookie_scope(synthetic_cookies), pytest.raises(BlockedUrlError, match="Netflix"):
+        sharepage._fetch(CHAIN[0], {})
     assert curl_seen == [CHAIN[0]]
 
 

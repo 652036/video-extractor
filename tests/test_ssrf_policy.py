@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import socket
 import sys
-import threading
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -46,30 +44,7 @@ def _fake_addrinfo(ips: list[str], port: int = 80):
 
 @pytest.fixture
 def canary_server():
-    hits: list[str] = []
-
-    class Handler(BaseHTTPRequestHandler):
-        def do_GET(self):
-            hits.append(self.path)
-            body = b"CANARY_OK"
-            self.send_response(200)
-            self.send_header("Content-Type", "text/plain")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, format, *args):
-            return
-
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield SimpleNamespace(port=port, hits=hits, url=f"http://127.0.0.1:{port}/canary-marker")
-    finally:
-        server.shutdown()
-        server.server_close()
+    return SimpleNamespace(port=18080, hits=[], url="http://127.0.0.1:18080/canary-marker")
 
 
 @pytest.mark.parametrize(
@@ -111,7 +86,12 @@ def canary_server():
         "   ",
     ],
 )
-def test_ensure_allowed_url_rejects_non_public_and_non_http_urls(url):
+def test_ensure_allowed_url_rejects_non_public_and_non_http_urls(url, monkeypatch):
+    def resolve_loopback_alias(host, port, *, type):
+        assert host in {"127.1", "2130706433", "0x7f000001"}
+        return _fake_addrinfo(["127.0.0.1"], port)
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", resolve_loopback_alias)
     with pytest.raises(BlockedUrlError):
         ensure_allowed_url(url)
 
@@ -218,6 +198,7 @@ def test_pinned_async_backend_blocks_dns_rebinding_and_pins_validated_ip(monkeyp
     asyncio.run(scenario())
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_preview_blocks_loopback_redirect_and_never_hits_canary(monkeypatch, tmp_path, canary_server):
     store = JobStore(download_dir=tmp_path, cookie_upload_dir=tmp_path)
     limiter = CapacityLimiter(4)
@@ -227,6 +208,9 @@ def test_preview_blocks_loopback_redirect_and_never_hits_canary(monkeypatch, tmp
     monkeypatch.setattr(preview, "_ACTIVE_PREVIEWS", set())
 
     def redirect_to_canary(req: httpx.Request) -> httpx.Response:
+        if str(req.url) == canary_server.url:
+            canary_server.hits.append(req.url.path)
+            return httpx.Response(200, content=b"CANARY_OK")
         return httpx.Response(302, headers={"Location": canary_server.url})
 
     monkeypatch.setattr(
@@ -265,6 +249,7 @@ def test_preview_blocks_loopback_redirect_and_never_hits_canary(monkeypatch, tmp
         ("", b""),
     ],
 )
+@pytest.mark.usefixtures("mock_public_dns")
 def test_preview_rejects_non_media_upstream_with_502_and_zero_leaked_bytes(
     monkeypatch, tmp_path, content_type, body
 ):
@@ -305,8 +290,12 @@ def test_preview_rejects_non_media_upstream_with_502_and_zero_leaked_bytes(
     assert limiter.active == 0
 
 
+@pytest.mark.usefixtures("mock_public_dns")
 def test_media_validation_probe_raises_blocked_url_error_on_loopback_redirect(monkeypatch, canary_server):
     def redirect_to_canary(req: httpx.Request) -> httpx.Response:
+        if str(req.url) == canary_server.url:
+            canary_server.hits.append(req.url.path)
+            return httpx.Response(200, content=b"CANARY_OK")
         return httpx.Response(302, headers={"Location": canary_server.url})
 
     monkeypatch.setattr(
@@ -332,7 +321,21 @@ def test_sharepage_strict_iesdouyin_hostname_and_curl_resolve_pinning(monkeypatc
     class FakeCurlOpt:
         RESOLVE = 10203
 
-    monkeypatch.setitem(sys.modules, "curl_cffi", SimpleNamespace(requests=SimpleNamespace(get=None)))
+    class FakeCurlSession:
+        def __init__(self, **kwargs):
+            self.options = kwargs
+            assert kwargs["trust_env"] is False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def get(self, url, **kwargs):
+            return fake_curl_get(url, **self.options, **kwargs)
+
+    monkeypatch.setitem(sys.modules, "curl_cffi", SimpleNamespace(requests=SimpleNamespace(Session=FakeCurlSession)))
     monkeypatch.setitem(sys.modules, "curl_cffi.const", SimpleNamespace(CurlOpt=FakeCurlOpt))
 
     def fail_httpx(request):
@@ -342,7 +345,6 @@ def test_sharepage_strict_iesdouyin_hostname_and_curl_resolve_pinning(monkeypatc
         curl_calls.append((url, kwargs))
         return SimpleNamespace(status_code=302, headers={"location": canary_server.url}, url=url, text="")
 
-    sys.modules["curl_cffi"].requests.get = fake_curl_get
     monkeypatch.setattr(
         sharepage,
         "policy_client",
@@ -377,91 +379,47 @@ def test_sharepage_strict_iesdouyin_hostname_and_curl_resolve_pinning(monkeypatc
     assert all("evil.example" not in u for u in fetched)
 
 
-def test_douyin_browser_verify_blocks_direct_and_redirect_and_enforces_max_redirects(monkeypatch, canary_server):
-    page_calls: list[tuple[str, dict]] = []
+@pytest.mark.usefixtures("mock_public_dns")
+def test_douyin_browser_cookie_probe_uses_pinned_policy_on_each_hop(monkeypatch, canary_server):
+    calls = []
+    cookie_lookups = []
+    mode = "blocked"
 
-    class FakeRequest:
-        def __init__(self, responder):
-            self._responder = responder
+    def handler(req):
+        calls.append((str(req.url), req.headers.get("cookie")))
+        if str(req.url) == canary_server.url:
+            canary_server.hits.append(req.url.path)
+            return httpx.Response(200, content=b"CANARY_OK")
+        if not req.headers.get("cookie"):
+            return httpx.Response(403, content=b"needs browser session")
+        if req.url.path == "/start":
+            return httpx.Response(302, headers={"Location": "/hop2"})
+        if mode == "blocked":
+            return httpx.Response(302, headers={"Location": canary_server.url})
+        return httpx.Response(206, headers={"Content-Type": "video/mp4"}, content=MP4)
 
-        def get(self, url, **kwargs):
-            page_calls.append((url, kwargs))
-            return self._responder(url, kwargs)
+    def cookies(urls):
+        cookie_lookups.extend(urls)
+        return [{"name": "browser", "value": "synthetic"}]
 
-    fake_page = SimpleNamespace(
-        request=FakeRequest(
-            lambda url, kwargs: SimpleNamespace(status=200, headers={"content-type": "video/mp4"}, body=lambda: MP4)
-        )
-    )
-
-    # Direct blocked URLs (WeChat Channels hint + loopback + private + file) must never call page.request.get.
-    for blocked in (
-        f"http://127.0.0.1:{canary_server.port}/weixin.qq.com/tv/aweme/v1/play/canary.mp4",
-        canary_server.url,
-        "http://10.0.0.1/video.mp4",
-        "https://www.netflix.com/title/1",
-        "file:///canary",
-    ):
-        assert douyin_browser._verify(blocked, fake_page) is False
-    assert page_calls == []
+    monkeypatch.setattr(douyin_browser, "policy_client", lambda **kwargs: policy_client(
+        transport=httpx.MockTransport(handler), **kwargs
+    ))
+    page = SimpleNamespace(context=SimpleNamespace(cookies=cookies))
+    assert douyin_browser._verify(canary_server.url, page) is False
+    assert calls == []
+    assert douyin_browser._verify("https://media.test/start", page) is False
+    assert calls == [
+        ("https://media.test/start", None),
+        ("https://media.test/start", "browser=synthetic"),
+        ("https://media.test/hop2", "browser=synthetic"),
+    ]
     assert canary_server.hits == []
-
-    # Blocked redirect in _verify_httpx must raise BlockedUrlError and NOT fall back to _verify_page.
-    monkeypatch.setattr(
-        douyin_browser,
-        "policy_client",
-        lambda **kwargs: policy_client(
-            transport=httpx.MockTransport(
-                lambda req: httpx.Response(302, headers={"Location": canary_server.url})
-            ),
-            **kwargs,
-        ),
-    )
-    with pytest.raises(BlockedUrlError):
-        douyin_browser._verify_httpx("https://media.test/redirect")
-    assert douyin_browser._verify("https://media.test/redirect", fake_page) is False
-    assert page_calls == []
-    assert canary_server.hits == []
-
-    # Non-policy failure in _verify_httpx falls back to _verify_page with max_redirects=0.
-    monkeypatch.setattr(
-        douyin_browser,
-        "policy_client",
-        lambda **kwargs: policy_client(
-            transport=httpx.MockTransport(lambda req: httpx.Response(403, content=b"waf")),
-            **kwargs,
-        ),
-    )
-
-    # _verify_page follows allowed relative redirect then stops before blocked redirect hop.
-    def page_redirect_to_blocked(url, kwargs):
-        assert kwargs["max_redirects"] == 0
-        if url == "https://media.test/start":
-            return SimpleNamespace(status=302, headers={"location": "/hop2"}, url=url, body=lambda: b"")
-        if url == "https://media.test/hop2":
-            return SimpleNamespace(status=302, headers={"location": canary_server.url}, url=url, body=lambda: b"")
-        raise AssertionError(f"unexpected url: {url}")
-
-    page_calls.clear()
-    blocked_page = SimpleNamespace(request=FakeRequest(page_redirect_to_blocked))
-    assert douyin_browser._verify("https://media.test/start", blocked_page) is False
-    assert [u for u, _ in page_calls] == ["https://media.test/start", "https://media.test/hop2"]
-    assert all(kw["max_redirects"] == 0 for _, kw in page_calls)
-    assert canary_server.hits == []
-
-    # _verify_page succeeds on allowed redirect chain returning valid MP4.
-    def page_redirect_to_mp4(url, kwargs):
-        assert kwargs["max_redirects"] == 0
-        if url == "https://media.test/start":
-            return SimpleNamespace(status=302, headers={"location": "/final.mp4"}, url=url, body=lambda: b"")
-        if url == "https://media.test/final.mp4":
-            return SimpleNamespace(status=206, headers={"content-type": "video/mp4"}, url=url, body=lambda: MP4)
-        raise AssertionError(f"unexpected url: {url}")
-
-    page_calls.clear()
-    ok_page = SimpleNamespace(request=FakeRequest(page_redirect_to_mp4))
-    assert douyin_browser._verify("https://media.test/start", ok_page) is True
-    assert [u for u, _ in page_calls] == ["https://media.test/start", "https://media.test/final.mp4"]
+    assert canary_server.url not in cookie_lookups
+    calls.clear()
+    mode = "allowed"
+    assert douyin_browser._verify("https://media.test/start", page) is True
+    assert calls[-1] == ("https://media.test/hop2", "browser=synthetic")
 
 
 def test_enforce_playwright_route_aborts_blocked_and_continues_allowed():

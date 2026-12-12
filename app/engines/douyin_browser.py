@@ -20,7 +20,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 from ..config import MOBILE_UA, ROOT, UA
 from ..network import BlockedUrlError, enforce_playwright_route, ensure_allowed_url, policy_client
@@ -156,10 +156,14 @@ def _browser_installed() -> bool:
 _MAX_VERIFY_REDIRECTS = 5
 
 
-def _verify_httpx(url: str) -> bool:
+def _verify_httpx(url: str, *, apply_cookies=None) -> bool:
     try:
         ensure_allowed_url(url)
-        with policy_client(follow_redirects=True, timeout=8.0, headers=RANGE_HEADERS) as client:
+        hooks = {"request": [apply_cookies]} if apply_cookies is not None else None
+        with policy_client(
+            follow_redirects=True, max_redirects=_MAX_VERIFY_REDIRECTS,
+            timeout=8.0, headers=RANGE_HEADERS, event_hooks=hooks,
+        ) as client:
             with client.stream("GET", url) as resp:
                 buf = bytearray()
                 for chunk in resp.iter_bytes(2048):
@@ -185,45 +189,18 @@ def _verify_httpx(url: str) -> bool:
 
 
 def _verify_page(page, url: str) -> bool:
-    current_url = url
+    # Keep verification on the pinned transport even when it needs browser cookies.
+    # Ask Playwright for only the cookies applicable to each particular redirect URL.
+    def scoped_browser_cookies(request) -> None:
+        ensure_allowed_url(str(request.url))
+        request.headers.pop("Cookie", None)
+        cookies = page.context.cookies([str(request.url)])
+        if cookies:
+            request.headers["Cookie"] = "; ".join(f"{row['name']}={row['value']}" for row in cookies)
+
     try:
-        for _ in range(_MAX_VERIFY_REDIRECTS + 1):
-            ensure_allowed_url(current_url)
-            resp = page.request.get(
-                current_url,
-                headers={
-                    "User-Agent": MOBILE_UA,
-                    "Referer": "https://www.douyin.com/",
-                    "Range": "bytes=0-2047",
-                    "Accept": "*/*",
-                },
-                timeout=8000,
-                max_redirects=0,
-            )
-            headers = resp.headers or {}
-            if resp.status in {301, 302, 303, 307, 308}:
-                location = headers.get("location") or headers.get("Location")
-                if not location:
-                    return False
-                next_url = urljoin(getattr(resp, "url", None) or current_url, location)
-                ensure_allowed_url(next_url)
-                current_url = next_url
-                continue
-            body = b""
-            try:
-                body = resp.body() or b""
-            except Exception:
-                body = b""
-            ct = headers.get("content-type") or headers.get("Content-Type") or ""
-            ok = _is_mp4(resp.status, ct, body)
-            log.info("douyin-browser page-range status=%s host=%s ok=%s", resp.status, urlparse(current_url).hostname, ok)
-            return ok
-        return False
-    except BlockedUrlError as exc:
-        log.info("douyin-browser page-range blocked host=%s err=%s", urlparse(current_url).hostname, redact_exception(exc))
-        return False
-    except Exception as exc:
-        log.info("douyin-browser page-range fail host=%s err=%s", urlparse(current_url).hostname, redact_exception(exc))
+        return _verify_httpx(url, apply_cookies=scoped_browser_cookies)
+    except BlockedUrlError:
         return False
 
 
