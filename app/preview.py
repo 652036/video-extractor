@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from http.cookiejar import CookieJar, DefaultCookiePolicy
 import logging
 from pathlib import Path
 import time
@@ -13,7 +14,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
-from .config import DOWNLOAD_TIMEOUT, MAX_PREVIEW_BYTES, PREVIEW_TIMEOUT
+from .config import DOWNLOAD_TIMEOUT, MAX_PREVIEW_BYTES, MAX_PREVIEW_STREAMS, PREVIEW_TIMEOUT
 from .cookies import CookieOpts, httpx_cookie_jar
 from .download import _dl_headers
 from .jobs import STORE
@@ -26,38 +27,124 @@ log = logging.getLogger("video_extractor")
 router = APIRouter()
 
 _TIMEOUT = httpx.Timeout(connect=20.0, read=DOWNLOAD_TIMEOUT, write=30.0, pool=20.0)
-# A per-preview client has one active upstream stream; retain only one idle hop.
-_LIMITS = httpx.Limits(max_connections=2, max_keepalive_connections=1)
+_LIMITS = httpx.Limits(
+    max_connections=MAX_PREVIEW_STREAMS * 2,
+    max_keepalive_connections=MAX_PREVIEW_STREAMS,
+    keepalive_expiry=30.0,
+)
+_MAX_REDIRECTS = 20
 _UNSUPPORTED = {"ok": False, "error": "该格式暂不支持预览"}
 _ACTIVE_PREVIEWS: set[_PreviewTransfer] = set()
+_CLIENT: httpx.AsyncClient | None = None
 
 
-def _new_client(opts: CookieOpts) -> httpx.AsyncClient:
-    # Each request owns its jar, including cookies received in redirects. Never let
-    # an authenticated preview or a CDN's Set-Cookie affect another job/request.
-    cookies = httpx.Cookies(httpx_cookie_jar(opts))
+class _NoStoreCookiePolicy(DefaultCookiePolicy):
+    """Prevent the shared preview client from storing or sending any cookies."""
 
-    async def apply_cookie_scope(request: httpx.Request) -> None:
-        # HTTPX rebuilds redirect cookies without the strict host-only policy.
-        # The original jar also preserves same-host path and Secure restrictions.
-        request.headers.pop("Cookie", None)
-        cookies.set_cookie_header(request)
+    def set_ok(self, cookie, request) -> bool:
+        return False
 
-    return policy_async_client(
-        follow_redirects=True,
-        timeout=_TIMEOUT,
-        limits=_LIMITS,
-        cookies=cookies.jar,
-        event_hooks={"request": [apply_cookie_scope]},
+    def return_ok(self, cookie, request) -> bool:
+        return False
+
+
+def _get_client() -> httpx.AsyncClient:
+    global _CLIENT
+    if _CLIENT is None or _CLIENT.is_closed:
+        _CLIENT = policy_async_client(
+            follow_redirects=False,
+            timeout=_TIMEOUT,
+            limits=_LIMITS,
+            cookies=CookieJar(policy=_NoStoreCookiePolicy()),
+        )
+    return _CLIENT
+
+
+def _default_port(url: httpx.URL) -> int | None:
+    if url.port is not None:
+        return url.port
+    if url.scheme == "http":
+        return 80
+    if url.scheme == "https":
+        return 443
+    return None
+
+
+def _same_origin(first: httpx.URL, second: httpx.URL) -> bool:
+    return (
+        first.scheme == second.scheme
+        and first.host == second.host
+        and _default_port(first) == _default_port(second)
     )
 
 
+def _is_https_upgrade(source: httpx.URL, target: httpx.URL) -> bool:
+    return (
+        source.scheme == "http"
+        and target.scheme == "https"
+        and source.host == target.host
+        and _default_port(source) == 80
+        and _default_port(target) == 443
+    )
+
+
+def _resolve_redirect_url(request: httpx.Request, response: httpx.Response) -> httpx.URL:
+    location = response.headers["location"]
+    next_url = httpx.URL(location)
+    if next_url.scheme and not next_url.host:
+        next_url = next_url.copy_with(host=request.url.host)
+    if next_url.is_relative_url:
+        next_url = request.url.join(next_url)
+    if request.url.fragment and not next_url.fragment:
+        next_url = next_url.copy_with(fragment=request.url.fragment)
+    if next_url.scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported redirect scheme: {next_url.scheme}")
+    return next_url
+
+
+def _redirect_headers(request: httpx.Request, next_url: httpx.URL) -> httpx.Headers:
+    headers = httpx.Headers(request.headers)
+    if not _same_origin(request.url, next_url):
+        if not _is_https_upgrade(request.url, next_url):
+            headers.pop("Authorization", None)
+        headers.pop("Host", None)
+    headers.pop("Cookie", None)
+    return headers
+
+
+async def _open_upstream(
+    client: httpx.AsyncClient,
+    url: str,
+    headers: dict[str, str],
+    cookies: httpx.Cookies,
+) -> httpx.Response:
+    current_url: str | httpx.URL = url
+    current_headers = httpx.Headers(headers)
+    for _ in range(_MAX_REDIRECTS + 1):
+        current_headers.pop("Cookie", None)
+        req = client.build_request("GET", current_url, headers=current_headers)
+        req.headers.pop("Cookie", None)
+        cookies.set_cookie_header(req)
+        resp = await client.send(req, stream=True, follow_redirects=False)
+        if not resp.has_redirect_location:
+            return resp
+        try:
+            cookies.extract_cookies(resp)
+            next_url = _resolve_redirect_url(req, resp)
+            current_headers = _redirect_headers(req, next_url)
+            current_url = next_url
+        except BaseException:
+            await resp.aclose()
+            raise
+        await resp.aclose()
+    raise httpx.TooManyRedirects(f"Exceeded {_MAX_REDIRECTS} redirects")
+
+
 class _PreviewTransfer:
-    """One preview owns its upstream connection and admission lease until closed."""
+    """One preview owns its upstream response stream and admission lease until closed."""
 
     def __init__(self, lease) -> None:
         self.lease = lease
-        self.client: httpx.AsyncClient | None = None
         self.response: httpx.Response | None = None
         self.closed = False
         _ACTIVE_PREVIEWS.add(self)
@@ -70,12 +157,8 @@ class _PreviewTransfer:
             # Starlette cancels the response task group on browser disconnect.
             # Cleanup must still finish under that cancelled scope.
             with anyio.CancelScope(shield=True):
-                try:
-                    if self.response is not None:
-                        await self.response.aclose()
-                finally:
-                    if self.client is not None:
-                        await self.client.aclose()
+                if self.response is not None:
+                    await self.response.aclose()
         finally:
             self.lease.release()
             _ACTIVE_PREVIEWS.discard(self)
@@ -94,8 +177,12 @@ class _PreviewStreamingResponse(StreamingResponse):
 
 
 async def close_client() -> None:
-    """Keep the app shutdown hook while closing individually owned previews."""
+    """Close active preview transfers and tear down the shared preview client."""
+    global _CLIENT
     await asyncio.gather(*(transfer.close() for transfer in tuple(_ACTIVE_PREVIEWS)), return_exceptions=True)
+    client, _CLIENT = _CLIENT, None
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 def _media_type(upstream: str | None, ext: str | None) -> str:
@@ -167,9 +254,16 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
         )
         started = time.monotonic()
         try:
-            transfer.client = _new_client(opts)
-            req = transfer.client.build_request("GET", target_url, headers=headers)
-            transfer.response = await asyncio.wait_for(transfer.client.send(req, stream=True), timeout=PREVIEW_TIMEOUT)
+            if opts.cookiefile:
+                jar = await asyncio.to_thread(httpx_cookie_jar, opts)
+            else:
+                jar = httpx_cookie_jar(CookieOpts())
+            cookies = httpx.Cookies(jar)
+            client = _get_client()
+            transfer.response = await asyncio.wait_for(
+                _open_upstream(client, str(target_url), headers, cookies),
+                timeout=PREVIEW_TIMEOUT,
+            )
         except Exception as exc:
             log.warning("preview upstream open failed job=%s error_type=%s", job, type(exc).__name__)
             raise HTTPException(502, "预览失败") from exc

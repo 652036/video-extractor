@@ -6,6 +6,8 @@ import logging
 import os
 import re
 import tempfile
+import threading
+from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -154,20 +156,21 @@ def httpx_cookie_dict(opts: CookieOpts | None = None) -> dict[str, str]:
     return out
 
 
-def httpx_cookie_jar(opts: CookieOpts | None = None) -> CookieJar:
-    """Load file cookies with their scope intact; browser extraction stays yt-dlp-only."""
-    jar = CookieJar(policy=DefaultCookiePolicy(
+_COOKIE_CACHE_MAX = 64
+_COOKIE_CACHE_LOCK = threading.Lock()
+_ParsedCookie = tuple[str, str, str, bool, str, bool, int | None, bool]
+_COOKIE_CACHE: OrderedDict[tuple[str, int, int], tuple[_ParsedCookie, ...]] = OrderedDict()
+
+
+def _new_cookie_jar() -> CookieJar:
+    return CookieJar(policy=DefaultCookiePolicy(
         strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain,
     ))
-    opts = opts or current()
-    if not opts.cookiefile:
-        return jar
-    try:
-        with Path(opts.cookiefile).open("rb") as cookie_file:
-            data = cookie_file.read(MAX_COOKIE_FILE_BYTES + 1)
-    except OSError:
-        return jar
+
+
+def _parse_netscape_cookies(data: bytes) -> tuple[_ParsedCookie, ...]:
     _validate_cookie_data(data)
+    parsed: list[_ParsedCookie] = []
     for raw in data.decode("utf-8", errors="replace").lstrip("\ufeff").splitlines():
         http_only = raw.startswith("#HttpOnly_")
         line = raw[len("#HttpOnly_") :] if http_only else raw
@@ -188,12 +191,61 @@ def httpx_cookie_jar(opts: CookieOpts | None = None) -> CookieJar:
             expiry = None if expires in {"", "0"} else int(expires)
         except ValueError:
             continue
-        domain_cookie = include_subdomains == "TRUE"
+        parsed.append((
+            name,
+            value,
+            domain,
+            include_subdomains == "TRUE",
+            path,
+            secure == "TRUE",
+            expiry,
+            http_only,
+        ))
+    return tuple(parsed)
+
+
+def httpx_cookie_jar(opts: CookieOpts | None = None) -> CookieJar:
+    """Load file cookies with their scope intact; browser extraction stays yt-dlp-only."""
+    jar = _new_cookie_jar()
+    opts = opts or current()
+    if not opts.cookiefile:
+        return jar
+    try:
+        resolved = str(Path(opts.cookiefile).resolve())
+        st = os.stat(resolved)
+    except OSError:
+        return jar
+
+    cache_key = (resolved, st.st_mtime_ns, st.st_size)
+    with _COOKIE_CACHE_LOCK:
+        entries = _COOKIE_CACHE.get(cache_key)
+        if entries is not None:
+            _COOKIE_CACHE.move_to_end(cache_key)
+
+    if entries is None:
+        try:
+            with open(resolved, "rb") as cookie_file:
+                fstat = os.fstat(cookie_file.fileno())
+                data = cookie_file.read(MAX_COOKIE_FILE_BYTES + 1)
+        except OSError:
+            return jar
+        entries = _parse_netscape_cookies(data)
+        final_key = (resolved, fstat.st_mtime_ns, fstat.st_size)
+        with _COOKIE_CACHE_LOCK:
+            stale_keys = [k for k in _COOKIE_CACHE if k[0] == resolved and k != final_key]
+            for stale_key in stale_keys:
+                del _COOKIE_CACHE[stale_key]
+            _COOKIE_CACHE[final_key] = entries
+            _COOKIE_CACHE.move_to_end(final_key)
+            while len(_COOKIE_CACHE) > _COOKIE_CACHE_MAX:
+                _COOKIE_CACHE.popitem(last=False)
+
+    for name, value, domain, domain_cookie, path, secure, expiry, http_only in entries:
         jar.set_cookie(Cookie(
             version=0, name=name, value=value, port=None, port_specified=False,
             domain=("." if domain_cookie else "") + domain,
             domain_specified=domain_cookie, domain_initial_dot=domain_cookie,
-            path=path, path_specified=True, secure=secure == "TRUE",
+            path=path, path_specified=True, secure=secure,
             expires=expiry, discard=expiry is None, comment=None, comment_url=None,
             rest={"HttpOnly": None} if http_only else {},
         ))
