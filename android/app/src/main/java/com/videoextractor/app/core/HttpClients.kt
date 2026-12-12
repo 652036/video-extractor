@@ -2,6 +2,8 @@ package com.videoextractor.app.core
 
 import android.webkit.CookieManager
 import okhttp3.Dns
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -99,6 +101,20 @@ object HttpClients {
         }
     }
 
+    /** Gives manifests and their resources credentials only on the initial media origin. */
+    internal fun scopedPlaybackRequest(request: Request, mediaUrl: String): Request {
+        val builder = request.newBuilder().removeHeader("Cookie")
+        val origin = mediaUrl.toHttpUrlOrNull()
+        if (origin != null && origin.hasSameOrigin(request.url)) {
+            webViewCookiesFor(request.url.toString())?.let { builder.header("Cookie", it) }
+        } else {
+            builder.removeHeader("Authorization")
+                .removeHeader("Proxy-Authorization")
+                .removeHeader("Referer")
+        }
+        return builder.build()
+    }
+
     /** Parses a Cookie header string (`a=1; b=2`) into a mutable key-value map. */
     fun parseCookieHeader(cookieHeader: String?): MutableMap<String, String> {
         val out = linkedMapOf<String, String>()
@@ -113,6 +129,9 @@ object HttpClients {
         return out
     }
 }
+
+private fun HttpUrl.hasSameOrigin(other: HttpUrl): Boolean =
+    scheme == other.scheme && host == other.host && port == other.port
 
 internal class BlockedUrlException(message: String) : IOException(message)
 
@@ -174,8 +193,7 @@ internal class PolicyRedirectInterceptor : Interceptor {
             builder.removeHeader("Content-Length")
             builder.removeHeader("Content-Type")
         }
-        val sameOrigin = original.url.scheme == nextUrl.scheme &&
-            original.url.host == nextUrl.host && original.url.port == nextUrl.port
+        val sameOrigin = original.url.hasSameOrigin(nextUrl)
         if (!sameOrigin) {
             builder.removeHeader("Authorization")
             builder.removeHeader("Proxy-Authorization")

@@ -13,6 +13,7 @@ import org.junit.Test
 class RedditAudioTest {
     private val fallback = "https://v.redd.it/example/DASH_720.mp4"
     private val hls = "https://v.redd.it/example/HLSPlaylist.m3u8"
+    private val dash = "https://v.redd.it/example/DASHPlaylist.mpd"
 
     private fun video(media: String): ExtractedVideo {
         val parsed = JSONObject(media)
@@ -73,5 +74,66 @@ class RedditAudioTest {
         assertEquals("m3u8", result.ext)
         assertTrue(result.isHls)
         assertFalse(result.canDownload)
+    }
+
+    @Test
+    fun crosspostPrefersParentSecureMediaOverOuterVideoPreview() {
+        val previewFallback = "https://v.redd.it/preview/DASH_480.mp4"
+        val json = """
+            [{
+              "data": {
+                "children": [{
+                  "data": {
+                    "title": "Crosspost title",
+                    "preview": {
+                      "reddit_video_preview": {
+                        "has_audio": false,
+                        "is_gif": true,
+                        "fallback_url": "$previewFallback"
+                      }
+                    },
+                    "crosspost_parent_list": [{
+                      "secure_media": {
+                        "reddit_video": {
+                          "has_audio": true,
+                          "fallback_url": "$fallback",
+                          "hls_url": "$hls",
+                          "dash_url": "$dash"
+                        }
+                      }
+                    }]
+                  }
+                }]
+              }
+            }]
+        """.trimIndent()
+        val parsed = RedditExtractor.parseListingJson(json, "https://www.reddit.com/r/test/comments/xyz/crosspost/")
+        assertTrue(parsed is ExtractResult.Success)
+        val result = (parsed as ExtractResult.Success).video
+        assertEquals(hls, result.directUrl)
+        assertEquals("m3u8", result.ext)
+        assertTrue(result.isHls)
+        assertFalse(result.canDownload)
+    }
+
+    @Test
+    fun nonSilentPostFallsBackToDashBeforeSilentFallbackMp4() {
+        val result = video("""{"has_audio":true,"fallback_url":"$fallback","dash_url":"$dash"}""")
+        assertEquals(dash, result.directUrl)
+        assertEquals("mpd", result.ext)
+        assertTrue(result.isDash)
+        assertFalse(result.canDownload)
+        assertNotNull(result.downloadUnavailableReason)
+    }
+
+    @Test
+    fun explicitlySilentPostWithDashStillSelectsDownloadableFallback() {
+        for (flags in listOf("\"has_audio\":false", "\"is_gif\":true")) {
+            val result = video("""{$flags,"fallback_url":"$fallback","dash_url":"$dash"}""")
+            assertEquals(fallback, result.directUrl)
+            assertEquals("mp4", result.ext)
+            assertFalse(result.isDash)
+            assertTrue(result.canDownload)
+        }
     }
 }
