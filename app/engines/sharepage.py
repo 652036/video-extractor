@@ -15,6 +15,7 @@ import httpx
 from ..config import MOBILE_UA, SHARE_TIMEOUT, UA
 from ..cookies import current, httpx_cookie_jar
 from ..network import ensure_allowed_url, policy_client
+from ..redaction import redact_exception, redact_text, redact_url
 from ..urls import aweme_id_of, expand_share_url, is_douyin, is_kuaishou, photo_id_of
 
 ROUTER_RE = re.compile(r"window\._ROUTER_DATA\s*=\s*(.*?)</script>", re.S | re.I)
@@ -423,7 +424,7 @@ def _extract_douyin(url: str) -> dict:
                     parsed["resolved_url"] = page
                     return parsed
             except Exception as exc:
-                errors.append(f"短链展开失败: {str(exc)[:120]}")
+                errors.append(f"短链展开失败: {redact_exception(exc)}")
         if aid:
             add(f"https://www.iesdouyin.com/share/video/{aid}/")
             add(f"https://m.douyin.com/share/video/{aid}")
@@ -443,7 +444,7 @@ def _extract_douyin(url: str) -> dict:
                 try:
                     resp = _fetch(page, headers, timeout=min(5.0, remain), client=client)
                 except Exception as exc:
-                    errors.append(f"{page}: {str(exc)[:100]}")
+                    errors.append(f"{redact_url(page)}: {redact_exception(exc)}")
                     continue
                 target = f"https://www.douyin.com/video/{aid}" if aid else str(resp.url)
                 parsed = _parse_douyin_html(target, resp.text)
@@ -462,12 +463,12 @@ def _extract_douyin(url: str) -> dict:
                                 parsed["resolved_url"] = target
                                 return parsed
                         except Exception as exc:
-                            errors.append(f"{page}: {str(exc)[:100]}")
+                            errors.append(f"{redact_url(page)}: {redact_exception(exc)}")
                             continue
-                errors.append(f"{page}: HTML 无 play_addr")
+                errors.append(f"{redact_url(page)}: HTML 无 play_addr")
             if time.monotonic() >= deadline - 0.5:
                 break
-    err = "；".join(dict.fromkeys(errors))[:240] or "iesdouyin 分享页未嵌入视频 JSON"
+    err = redact_text("；".join(dict.fromkeys(errors)), max_len=240) or "iesdouyin 分享页未嵌入视频 JSON"
     return {"ok": False, "error": err, "resolved_url": f"https://www.douyin.com/video/{aid}" if aid else url}
 
 
@@ -559,7 +560,7 @@ def _extract_kuaishou(url: str) -> dict:
                     return parsed
                 add(str(resp.url))
             except Exception as exc:
-                errors.append(f"短链展开失败: {str(exc)[:120]}")
+                errors.append(f"短链展开失败: {redact_exception(exc)}")
         if pid:
             # Prefer mobile share endpoints first: they embed INIT_STATE with playable mainMvUrls MP4.
             add(f"https://v.m.chenzhongtech.com/fw/photo/{pid}")
@@ -576,17 +577,17 @@ def _extract_kuaishou(url: str) -> dict:
                 try:
                     resp = _fetch(page, headers, timeout=min(6.0, remain), client=client)
                 except Exception as exc:
-                    errors.append(f"{page}: {str(exc)[:120]}")
+                    errors.append(f"{redact_url(page)}: {redact_exception(exc)}")
                     continue
                 target = f"https://www.kuaishou.com/short-video/{pid}" if pid else str(resp.url)
                 parsed = _parse_kuaishou_html(target, resp.text)
                 if parsed:
                     parsed["resolved_url"] = target
                     return parsed
-                errors.append(f"{page}: 无 CDN 地址")
+                errors.append(f"{redact_url(page)}: 无 CDN 地址")
             if time.monotonic() >= deadline - 0.5:
                 break
-    err = "；".join(dict.fromkeys(errors))[:240] or "快手分享页未找到播放地址"
+    err = redact_text("；".join(dict.fromkeys(errors)), max_len=240) or "快手分享页未找到播放地址"
     return {"ok": False, "error": err, "resolved_url": f"https://www.kuaishou.com/short-video/{pid}" if pid else expanded}
 
 

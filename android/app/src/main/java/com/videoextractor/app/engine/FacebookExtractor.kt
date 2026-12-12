@@ -67,7 +67,7 @@ object FacebookExtractor {
 
     fun extract(url: String, client: OkHttpClient = HttpClients.default): ExtractResult? {
         if (!UrlUtils.isFacebook(url)) return null
-        val cookies = HttpClients.webViewCookiesFor("https://www.facebook.com/")
+        val cookies = HttpClients.webViewCookiesFor(url)
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", HttpClients.DESKTOP_UA)
