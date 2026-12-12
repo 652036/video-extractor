@@ -81,18 +81,14 @@ class MediaDownloaderMediaStoreTest {
     )
 
     private fun fixtureMp4(totalBytes: Int): ByteArray {
-        val out = ByteArray(totalBytes)
-        val header = byteArrayOf(
-            0, 0, 0, 24, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(),
-            'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
-            0, 0, 0, 0, 'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
-            0, 0, 0, 0,
-        )
-        header.copyInto(out, 0)
-        for (i in header.size until totalBytes) {
-            out[i] = ((i * 19 + 7) and 0xFF).toByte()
-        }
-        return out
+        require(totalBytes >= 49)
+        return java.nio.ByteBuffer.allocate(totalBytes)
+            .putInt(24).put("ftypisom".toByteArray()).putInt(0).put("isommp42".toByteArray())
+            .putInt(16).put("moov".toByteArray()).putInt(8).put("trak".toByteArray())
+            .putInt(totalBytes - 40).put("mdat".toByteArray())
+            .array().also { bytes ->
+                for (i in 48 until totalBytes) bytes[i] = ((i * 31 + 17) and 0xFF).toByte()
+            }
     }
 
     private fun leakedTempFiles(): List<File> =
@@ -160,7 +156,7 @@ class MediaDownloaderMediaStoreTest {
             }
         }
 
-        val url = server.url("/complete.mp4").toString()
+        val url = "http://127.0.0.1:${server.port}/complete.mp4"
         val video = ExtractedVideo(
             title = "VE_AndroidTest_Complete_${UUID.randomUUID().toString().take(8)}",
             directUrl = url,
@@ -204,8 +200,8 @@ class MediaDownloaderMediaStoreTest {
                     MockResponse()
                         .setResponseCode(200)
                         .addHeader("Content-Type", "video/mp4")
-                        .addHeader("Content-Length", payload.size.toString())
                         .setBody(Buffer().write(payload, 0, MediaDownloader.MEDIA_PREFIX_BYTES))
+                        .setHeader("Content-Length", payload.size.toString())
                 } else {
                     streamStarted.countDown()
                     MockResponse()
@@ -219,7 +215,7 @@ class MediaDownloaderMediaStoreTest {
         }
 
         val uniquePrefix = "VE_Cancel_${UUID.randomUUID().toString().take(8)}"
-        val url = server.url("/cancel.mp4").toString()
+        val url = "http://127.0.0.1:${server.port}/cancel.mp4"
         val video = ExtractedVideo(
             title = uniquePrefix,
             directUrl = url,

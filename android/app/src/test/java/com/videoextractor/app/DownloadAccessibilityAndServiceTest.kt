@@ -1,0 +1,170 @@
+package com.videoextractor.app
+
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
+import com.videoextractor.app.download.DownloadBus
+import com.videoextractor.app.download.DownloadNotificationThrottle
+import com.videoextractor.app.download.DownloadService
+import com.videoextractor.app.model.DownloadState
+import com.videoextractor.app.model.ExtractedVideo
+import com.videoextractor.app.ui.DownloadMilestoneTracker
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class DownloadAccessibilityAndServiceTest {
+
+    private fun sampleVideo() = ExtractedVideo(
+        title = "测试视频标题",
+        directUrl = "https://cdn.example.invalid/video.mp4",
+        pageUrl = "https://example.invalid/post/1",
+        platform = "YouTube",
+        engine = "direct",
+    )
+
+    @Before
+    fun setUp() {
+        DownloadService.pendingQueue.clear()
+        DownloadBus.setActive(null, DownloadState.Idle)
+    }
+
+    @Test
+    fun milestoneTrackerBuckets25PercentAndStageTransitions() {
+        val tracker = DownloadMilestoneTracker()
+
+        assertEquals(
+            "正在启动后台下载…",
+            tracker.update(DownloadState.Downloading(-1f, 0L, -1L, 0L, 1, "正在启动后台下载…")),
+        )
+        assertEquals(
+            "多线程下载中",
+            tracker.update(DownloadState.Downloading(0.05f, 50L, 1000L, 100L, 4, "多线程下载中")),
+        )
+        // Raw byte-rate tick below 25% does not change announcement.
+        assertEquals(
+            "多线程下载中",
+            tracker.update(DownloadState.Downloading(0.24f, 240L, 1000L, 200L, 4, "多线程下载中")),
+        )
+        assertEquals(
+            "多线程下载中 25%",
+            tracker.update(DownloadState.Downloading(0.25f, 250L, 1000L, 200L, 4, "多线程下载中")),
+        )
+        assertEquals(
+            "多线程下载中 25%",
+            tracker.update(DownloadState.Downloading(0.49f, 490L, 1000L, 300L, 4, "多线程下载中")),
+        )
+        assertEquals(
+            "多线程下载中 50%",
+            tracker.update(DownloadState.Downloading(0.50f, 500L, 1000L, 300L, 4, "多线程下载中")),
+        )
+        assertEquals(
+            "多线程下载中 75%",
+            tracker.update(DownloadState.Downloading(0.76f, 760L, 1000L, 300L, 4, "多线程下载中")),
+        )
+        assertEquals(
+            "多线程下载中 100%",
+            tracker.update(DownloadState.Downloading(1.0f, 1000L, 1000L, 300L, 4, "多线程下载中")),
+        )
+        assertEquals(
+            "正在写入系统相册… 100%",
+            tracker.update(DownloadState.Downloading(1.0f, 1000L, 1000L, 0L, 1, "正在写入系统相册…")),
+        )
+    }
+
+    @Test
+    fun adaptiveNotificationThrottleEnforces2000msDefaultAnd5000msTalkBack() {
+        val throttle = DownloadNotificationThrottle()
+
+        // First notification is always allowed.
+        assertTrue(throttle.shouldNotify(1000L, 5, "多线程下载中", isTouchExplorationEnabled = false))
+        // Within 2000ms on same stage -> throttled.
+        assertFalse(throttle.shouldNotify(2500L, 20, "多线程下载中", isTouchExplorationEnabled = false))
+        // At 2000ms -> allowed.
+        assertTrue(throttle.shouldNotify(3000L, 30, "多线程下载中", isTouchExplorationEnabled = false))
+
+        // With TalkBack enabled, 4999ms is still throttled; 5000ms is allowed.
+        assertFalse(throttle.shouldNotify(7999L, 60, "多线程下载中", isTouchExplorationEnabled = true))
+        assertTrue(throttle.shouldNotify(8000L, 65, "多线程下载中", isTouchExplorationEnabled = true))
+
+        // Stage change bypasses throttle immediately.
+        assertTrue(throttle.shouldNotify(8100L, 65, "正在写入系统相册…", isTouchExplorationEnabled = true))
+
+        // 100% completion bypasses throttle immediately.
+        assertTrue(throttle.shouldNotify(8200L, 100, "正在写入系统相册…", isTouchExplorationEnabled = true))
+    }
+
+    @Test
+    fun cancelSynchronouslyAdvancesGenClearsQueueAndEmitsCancelledState() {
+        val video = sampleVideo()
+        val initialGen = DownloadBus.currentGen.incrementAndGet()
+        DownloadService.pendingQueue[initialGen] = video
+        DownloadBus.setActive(video, DownloadState.Downloading(0.4f, 400L, 1000L))
+
+        val cancelledTitle = DownloadService.cancelSynchronously(emitCancelledState = true)
+
+        assertEquals(video.title, cancelledTitle)
+        assertTrue(DownloadBus.currentGen.get() > initialGen)
+        assertTrue(DownloadService.pendingQueue.isEmpty())
+        assertTrue(DownloadBus.state.value is DownloadState.Cancelled)
+        assertEquals(video, DownloadBus.activeVideo.value)
+
+        // Stale progress updates for the old generation are ignored.
+        DownloadBus.updateStateIfGen(initialGen, DownloadState.Downloading(0.5f, 500L, 1000L))
+        assertTrue(DownloadBus.state.value is DownloadState.Cancelled)
+    }
+
+    @Test
+    fun actionCancelFromNotificationSynchronouslyCancelsAndPostsConfirmation() {
+        val video = sampleVideo()
+        val gen = DownloadBus.currentGen.incrementAndGet()
+        DownloadService.pendingQueue[gen] = video
+        DownloadBus.setActive(video, DownloadState.Downloading(0.3f, 300L, 1000L))
+
+        val controller = Robolectric.buildService(DownloadService::class.java).create()
+        val service = controller.get()
+
+        val cancelIntent = Intent(RuntimeEnvironment.getApplication(), DownloadService::class.java).apply {
+            action = DownloadService.ACTION_CANCEL
+        }
+        service.onStartCommand(cancelIntent, 0, 1)
+
+        assertTrue(DownloadBus.currentGen.get() > gen)
+        assertTrue(DownloadService.pendingQueue.isEmpty())
+        assertTrue(DownloadBus.state.value is DownloadState.Cancelled)
+
+        val cancelledNotification = service.buildCancelledNotification(video.title)
+        assertNotNull(cancelledNotification.contentIntent)
+        val shadowPi = shadowOf(cancelledNotification.contentIntent)
+        assertEquals(MainActivity::class.java.name, shadowPi.savedIntent.component?.className)
+        assertEquals(
+            Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP,
+            shadowPi.savedIntent.flags,
+        )
+    }
+
+    @Test
+    fun failedNotificationAttachesMainActivityContentIntent() {
+        val service = Robolectric.buildService(DownloadService::class.java).create().get()
+        val failedNotification = service.buildFailedNotification("测试视频", "网络超时")
+
+        assertNotNull(failedNotification.contentIntent)
+        val shadowPi = shadowOf(failedNotification.contentIntent)
+        assertEquals(MainActivity::class.java.name, shadowPi.savedIntent.component?.className)
+        assertEquals(
+            Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP,
+            shadowPi.savedIntent.flags,
+        )
+    }
+}
