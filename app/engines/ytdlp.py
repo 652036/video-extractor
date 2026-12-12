@@ -195,12 +195,36 @@ class _DownloadBudget:
             raise yt_dlp.utils.DownloadError("文件过大")
 
 
+def _literal_template_prefix(name: str) -> str:
+    """Return literal prefix before the first unescaped '%(' token."""
+    out: list[str] = []
+    i = 0
+    n = len(name)
+    while i < n:
+        if name[i] == "%":
+            if i + 1 < n and name[i + 1] == "%":
+                out.append("%")
+                i += 2
+                continue
+            if i + 1 < n and name[i + 1] == "(":
+                break
+        out.append(name[i])
+        i += 1
+    return "".join(out)
+
+
 def _cleanup_download_artifacts(outtmpl: str) -> None:
     template = Path(outtmpl)
-    prefix = template.name.split("%(", 1)[0]
-    if not prefix:
+    prefix = _literal_template_prefix(template.name)
+    if not prefix or not template.parent.is_dir():
         return
-    for path in template.parent.glob(prefix + "*"):
+    try:
+        entries = list(template.parent.iterdir())
+    except OSError:
+        return
+    for path in entries:
+        if not path.name.startswith(prefix):
+            continue
         try:
             if path.is_file():
                 path.unlink(missing_ok=True)
