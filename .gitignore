@@ -35,6 +35,9 @@ smoke_*.py
 .vscode/
 *.swp
 
+# Test and CI accessibility report outputs
+artifacts/
+
 # Android
 android/.gradle/
 android/local.properties

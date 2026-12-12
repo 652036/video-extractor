@@ -1,0 +1,258 @@
+package com.videoextractor.app.a11y
+
+import android.app.Application
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollTo
+import androidx.test.core.app.ApplicationProvider
+import com.videoextractor.app.model.DownloadState
+import com.videoextractor.app.model.ExtractResult
+import com.videoextractor.app.model.ExtractedVideo
+import com.videoextractor.app.ui.ExtractorUiState
+import com.videoextractor.app.ui.ExtractorViewModel
+import com.videoextractor.app.ui.MainScreen
+import com.videoextractor.app.ui.VideoExtractorTheme
+import org.junit.AfterClass
+import org.junit.BeforeClass
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+/**
+ * Fast JVM Robolectric Compose semantics tests covering all 3 Android TalkBack flows
+ * on MainScreen using offline fixture ExtractorUiState values.
+ */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w411dp-h915dp-xxhdpi")
+class MainScreenA11yTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private fun createViewModel(state: ExtractorUiState): ExtractorViewModel {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        return ExtractorViewModel(app).apply {
+            setStateForTesting(state)
+        }
+    }
+
+    private fun sampleVideo(
+        downloadRestriction: String? = null,
+        ext: String = "mp4",
+    ): ExtractedVideo = ExtractedVideo(
+        title = "离线无障碍测试示例视频",
+        directUrl = "https://cdn.example.invalid/sample.$ext",
+        pageUrl = "https://example.invalid/video/123",
+        platform = "演示平台",
+        engine = "fixture",
+        ext = ext,
+        thumbnailUrl = null,
+        filesizeBytes = 4_200_000L,
+        downloadRestriction = downloadRestriction,
+    )
+
+    @Test
+    fun flow1_parseInputProgressAndErrorStatesExposeAccessibleSemantics() {
+        val vm = createViewModel(ExtractorUiState(inputText = "https://example.invalid/video/123"))
+
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreen(viewModel = vm)
+            }
+        }
+
+        // Initial input controls
+        composeRule.onNodeWithText("公开视频提取").assertIsDisplayed()
+        ComposeA11yTestHelper.assertEditableInputPresent(composeRule, flowId = "android-flow1")
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "粘贴", flowId = "android-flow1")
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "清空", flowId = "android-flow1")
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "提取视频", flowId = "android-flow1")
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "清除登录态", flowId = "android-flow1")
+        ComposeA11yTestHelper.auditTraversalAndHeadings(composeRule, flowId = "android-flow1", stateName = "initial")
+
+        // Parsing in-progress state
+        composeRule.runOnIdle {
+            vm.setStateForTesting(
+                ExtractorUiState(
+                    inputText = "https://example.invalid/video/123",
+                    isParsing = true,
+                    stageMessage = "正在识别链接…",
+                )
+            )
+        }
+        composeRule.onNodeWithText("正在识别链接…").assertIsDisplayed()
+        ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow1", stateName = "parsing")
+
+        // Failure state with browser fallback action
+        composeRule.runOnIdle {
+            vm.setStateForTesting(
+                ExtractorUiState(
+                    inputText = "https://example.invalid/video/123",
+                    result = ExtractResult.Failure(
+                        message = "离线示例解析失败",
+                        pageUrl = "https://example.invalid/video/123",
+                        allowBrowserFallback = true,
+                    ),
+                )
+            )
+        }
+        composeRule.onNodeWithText("解析未成功").assertIsDisplayed()
+        composeRule.onNodeWithText("离线示例解析失败").assertIsDisplayed()
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在内置浏览器打开嗅探", flowId = "android-flow1")
+        ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow1", stateName = "failure")
+
+        // NeedsAuth state
+        composeRule.runOnIdle {
+            vm.setStateForTesting(
+                ExtractorUiState(
+                    result = ExtractResult.NeedsAuth(
+                        platform = "抖音",
+                        pageUrl = "https://example.invalid/auth",
+                        message = "需要完成风控验证",
+                    ),
+                )
+            )
+        }
+        composeRule.onNodeWithText("抖音 需要登录或风控验证").assertIsDisplayed()
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在内置浏览器打开", flowId = "android-flow1")
+
+        // Blocked state
+        composeRule.runOnIdle {
+            vm.setStateForTesting(
+                ExtractorUiState(
+                    result = ExtractResult.Blocked("不支持会员/DRM 平台"),
+                )
+            )
+        }
+        composeRule.onNodeWithText("不支持该平台").assertIsDisplayed()
+        composeRule.onNodeWithText("不支持会员/DRM 平台").assertIsDisplayed()
+    }
+
+    @Test
+    fun flow2_previewControlsAndPreviewOnlyRestrictionsExposeAccessibleLabels() {
+        val video = sampleVideo()
+        val vm = createViewModel(
+            ExtractorUiState(
+                inputText = video.pageUrl,
+                elapsedSeconds = 0.8,
+                result = ExtractResult.Success(video),
+                previewEnabled = false,
+            )
+        )
+
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreen(viewModel = vm)
+            }
+        }
+
+        // Metadata and on-demand preview trigger
+        composeRule.onNodeWithText(video.title).assertIsDisplayed()
+        composeRule.onNodeWithText("演示平台").assertIsDisplayed()
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "点击在线预览", flowId = "android-flow2")
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "多线程保存到相册", flowId = "android-flow2")
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "复制直链", flowId = "android-flow2")
+        ComposeA11yTestHelper.auditTraversalAndHeadings(composeRule, flowId = "android-flow2", stateName = "preview-ready")
+
+        // Preview-only HLS stream disables download button and announces restriction reason
+        val hlsVideo = sampleVideo(ext = "m3u8")
+        composeRule.runOnIdle {
+            vm.setStateForTesting(
+                ExtractorUiState(
+                    inputText = hlsVideo.pageUrl,
+                    result = ExtractResult.Success(hlsVideo),
+                    previewEnabled = false,
+                )
+            )
+        }
+        composeRule.onNodeWithText("当前资源仅供预览").assertIsDisplayed().assertIsNotEnabled()
+        composeRule.onNodeWithText("HLS 分段流", substring = true).assertIsDisplayed()
+        ComposeA11yTestHelper.recordFinding(
+            flowId = "android-flow2",
+            checkName = "Preview-only HLS resource announces disabled download state",
+            wcagCriteria = listOf("SC 4.1.2"),
+            status = "passed",
+            details = "Verified disabled '当前资源仅供预览' button and HLS explanation text",
+        )
+    }
+
+    @Test
+    fun flow3_downloadProgressCompletionAndFailureStatesExposeAccessibleStatus() {
+        val video = sampleVideo()
+        val vm = createViewModel(
+            ExtractorUiState(
+                inputText = video.pageUrl,
+                result = ExtractResult.Success(video),
+                downloadState = DownloadState.Downloading(
+                    progress = 0.45f,
+                    bytesRead = 1_890_000L,
+                    totalBytes = 4_200_000L,
+                    speedBytesPerSec = 512_000L,
+                    threads = 4,
+                    stage = "下载中",
+                ),
+            )
+        )
+
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreen(viewModel = vm)
+            }
+        }
+
+        // Downloading state
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "取消下载", flowId = "android-flow3")
+        composeRule.onNodeWithText("下载中 45%", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("已开启前台保活服务", substring = true).assertIsDisplayed()
+        ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow3", stateName = "downloading")
+
+        // Saved completion state
+        composeRule.runOnIdle {
+            vm.setStateForTesting(
+                ExtractorUiState(
+                    inputText = video.pageUrl,
+                    result = ExtractResult.Success(video),
+                    downloadState = DownloadState.Saved(
+                        displayName = "sample_accessible_video.mp4",
+                        uriString = "content://media/external/video/media/42",
+                    ),
+                )
+            )
+        }
+        composeRule.onNodeWithText("已保存到相册 (Movies/VideoExtractor)").assertIsDisplayed()
+        composeRule.onNodeWithText("sample_accessible_video.mp4").assertIsDisplayed()
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "打开", flowId = "android-flow3")
+        ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow3", stateName = "saved")
+
+        // Download failure state
+        composeRule.runOnIdle {
+            vm.setStateForTesting(
+                ExtractorUiState(
+                    inputText = video.pageUrl,
+                    result = ExtractResult.Success(video),
+                    downloadState = DownloadState.Failed("离线模拟下载失败"),
+                )
+            )
+        }
+        composeRule.onNodeWithText("离线模拟下载失败").assertIsDisplayed()
+        ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow3", stateName = "download-failed")
+    }
+
+    companion object {
+        @JvmStatic
+        @BeforeClass
+        fun beforeAll() {
+            ComposeA11yTestHelper.resetReport()
+        }
+
+        @JvmStatic
+        @AfterClass
+        fun afterAll() {
+            ComposeA11yTestHelper.writeReports()
+        }
+    }
+}

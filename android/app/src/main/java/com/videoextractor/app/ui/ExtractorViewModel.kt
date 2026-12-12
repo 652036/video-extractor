@@ -2,6 +2,7 @@ package com.videoextractor.app.ui
 
 import android.app.Application
 import android.webkit.CookieManager
+import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.videoextractor.app.core.UrlUtils
@@ -259,5 +260,10 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun clearSnackbar() {
         _state.update { it.copy(snackbarMessage = null) }
+    }
+
+    @VisibleForTesting
+    internal fun setStateForTesting(state: ExtractorUiState) {
+        _state.value = state
     }
 }
