@@ -6,8 +6,7 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
-
-import requests
+from urllib.request import Request
 
 import app.cookies as cookies_mod
 from app.cookies import CookieOpts, MAX_COOKIE_FILE_BYTES, cookie_scope
@@ -50,9 +49,9 @@ def _install_stub_kuaishou(monkeypatch, *, on_parse, on_download=None):
 
 
 def _cookie_header(jar: CookieJar, url: str) -> str:
-    session = requests.Session()
-    prepared = session.prepare_request(requests.Request("GET", url, cookies=jar))
-    return prepared.headers.get("Cookie", "")
+    req = Request(url)
+    jar.add_cookie_header(req)
+    return req.get_header("Cookie", "")
 
 
 def test_httpx_cookie_dict_is_removed():
