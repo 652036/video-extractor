@@ -15,3 +15,5 @@ def isolate_request_budgets(monkeypatch):
 
     monkeypatch.setattr(main, "PARSE_RATE", SlidingWindowRateLimiter(PARSE_REQUESTS_PER_MINUTE))
     monkeypatch.setattr(main, "DOWNLOAD_RATE", SlidingWindowRateLimiter(DOWNLOAD_REQUESTS_PER_MINUTE))
+    monkeypatch.setattr(main, "DOWNLOAD_PREPARE_RATE", SlidingWindowRateLimiter(DOWNLOAD_REQUESTS_PER_MINUTE))
+    monkeypatch.setattr(main, "DOWNLOAD_MATERIALIZE_RATE", SlidingWindowRateLimiter(DOWNLOAD_REQUESTS_PER_MINUTE))

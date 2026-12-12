@@ -44,8 +44,102 @@ function fmtSize(n) {
 }
 
 let lastDirectUrl = "";
+let currentJob = "";
+let currentThumbnail = "";
+let previewCollapsed = false;
+let isParsing = false;
+let activeDownload = null;
+let dlTimer = null;
+
+function setLiveText(el, message) {
+  if (!el) return;
+  if (message && el.textContent === message) {
+    el.textContent = "";
+    requestAnimationFrame(() => {
+      el.textContent = message;
+    });
+    return;
+  }
+  el.textContent = message || "";
+}
+
+function announceStatus(kind, message) {
+  const polite = $("status");
+  const alertEl = $("statusError");
+  if (kind === "clear") {
+    polite.className = "status";
+    polite.textContent = "";
+    alertEl.textContent = "";
+    return;
+  }
+  if (kind === "error") {
+    polite.className = "status";
+    polite.textContent = "";
+    setLiveText(alertEl, message);
+    return;
+  }
+  alertEl.textContent = "";
+  polite.className = kind === "ok" ? "status ok" : "status";
+  setLiveText(polite, message);
+}
+
+function clearUrlError() {
+  const input = $("url");
+  input.removeAttribute("aria-invalid");
+  input.removeAttribute("aria-describedby");
+  if ($("statusError").textContent === "请先粘贴链接或分享口令") {
+    $("statusError").textContent = "";
+  }
+}
+
+function stopDownloadTimer() {
+  if (dlTimer !== null) {
+    clearInterval(dlTimer);
+    dlTimer = null;
+  }
+}
+
+function resetDownloadFeedback() {
+  activeDownload?.abort();
+  activeDownload = null;
+  stopDownloadTimer();
+  const dl = $("dl");
+  dl.removeAttribute("aria-busy");
+  dl.removeAttribute("aria-disabled");
+  dl.textContent = "下载视频";
+  $("dlProgress").hidden = true;
+  $("dlElapsed").textContent = "";
+  $("dlStatus").textContent = "";
+  $("dlErrorBox").classList.remove("visible");
+  $("dlErrorActions").hidden = true;
+  $("dlError").textContent = "";
+}
+
+function resetPreview() {
+  const preview = $("preview");
+  preview.onerror = null;
+  preview.pause();
+  preview.removeAttribute("src");
+  preview.removeAttribute("poster");
+  preview.setAttribute("aria-label", "视频预览");
+  preview.load();
+  preview.hidden = true;
+  const toggle = $("togglePreview");
+  toggle.hidden = true;
+  toggle.setAttribute("aria-expanded", "true");
+  toggle.textContent = "收起预览";
+  $("previewHint").textContent = "";
+  $("thumb").hidden = true;
+  currentThumbnail = "";
+  previewCollapsed = false;
+}
+
+$("url").addEventListener("input", () => {
+  clearUrlError();
+});
 
 $("paste").onclick = async () => {
+  clearUrlError();
   try {
     $("url").value = await navigator.clipboard.readText();
   } catch {
@@ -54,6 +148,7 @@ $("paste").onclick = async () => {
 };
 
 $("clear").onclick = () => {
+  clearUrlError();
   $("url").value = "";
   $("url").focus();
 };
@@ -61,7 +156,9 @@ $("clear").onclick = () => {
 $("url").addEventListener("keydown", (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
     e.preventDefault();
-    $("parse").click();
+    if (!isParsing) {
+      $("parse").click();
+    }
   }
 });
 
@@ -71,48 +168,204 @@ $("copyDirect").onclick = async () => {
   try {
     await navigator.clipboard.writeText(lastDirectUrl);
     btn.textContent = "已复制";
+    announceStatus("ok", "已复制直链");
     setTimeout(() => {
       btn.textContent = "复制直链";
     }, 1500);
   } catch {
     btn.textContent = "复制失败";
+    announceStatus("info", "复制失败，请手动复制");
     setTimeout(() => {
       btn.textContent = "复制直链";
     }, 1500);
   }
 };
 
-function resetPreview() {
+$("togglePreview").onclick = () => {
   const preview = $("preview");
-  preview.onerror = null;
-  preview.pause();
-  preview.removeAttribute("src");
-  preview.removeAttribute("poster");
-  preview.load();
-  preview.hidden = true;
-  $("previewHint").hidden = true;
-  $("previewHint").textContent = "";
+  const toggle = $("togglePreview");
+  const thumb = $("thumb");
+  if (!previewCollapsed) {
+    previewCollapsed = true;
+    preview.pause();
+    preview.hidden = true;
+    toggle.setAttribute("aria-expanded", "false");
+    toggle.textContent = "展开预览";
+    if (currentThumbnail) {
+      thumb.src = currentThumbnail;
+      thumb.hidden = false;
+    }
+  } else {
+    previewCollapsed = false;
+    preview.hidden = false;
+    toggle.setAttribute("aria-expanded", "true");
+    toggle.textContent = "收起预览";
+    thumb.hidden = true;
+  }
+  toggle.focus();
+};
+
+function triggerAttachmentDownload(url, filename) {
+  const a = document.createElement("a");
+  a.href = url;
+  if (filename) {
+    a.setAttribute("download", filename);
+  } else {
+    a.setAttribute("download", "");
+  }
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
 }
 
+function showDownloadError(message, focusTargetId) {
+  $("dlStatus").textContent = "";
+  $("dlErrorBox").classList.add("visible");
+  $("dlErrorActions").hidden = false;
+  setLiveText($("dlError"), message);
+  const target = $(focusTargetId || "dlRetry");
+  if (target && document.activeElement === $("dl")) target.focus();
+}
+
+function formatPrepareError(status, detail) {
+  if (status === 404) {
+    return {
+      message: detail || "任务不存在或已过期，请重新解析",
+      focusTarget: "dlReparse",
+    };
+  }
+  if (status === 429) {
+    return {
+      message: detail || "当前下载请求较多，请稍后重试",
+      focusTarget: "dlRetry",
+    };
+  }
+  if (status === 502) {
+    return {
+      message: detail || "上游视频下载失败，可重试下载或重新解析",
+      focusTarget: "dlRetry",
+    };
+  }
+  if (status === 504) {
+    return {
+      message: detail || "准备视频超时，请重试下载或重新解析",
+      focusTarget: "dlRetry",
+    };
+  }
+  return {
+    message: detail || `准备下载失败（HTTP ${status}）`,
+    focusTarget: "dlRetry",
+  };
+}
+
+async function startDownload() {
+  if (activeDownload || !currentJob) return;
+  const job = currentJob;
+  const controller = new AbortController();
+  activeDownload = controller;
+  const dl = $("dl");
+  if (document.activeElement === $("dlRetry")) dl.focus();
+  dl.setAttribute("aria-busy", "true");
+  dl.setAttribute("aria-disabled", "true");
+  dl.textContent = "正在准备下载…";
+  $("dlErrorBox").classList.remove("visible");
+  $("dlErrorActions").hidden = true;
+  $("dlError").textContent = "";
+  $("dlProgress").hidden = false;
+  const startedAt = Date.now();
+  $("dlElapsed").textContent = "已等待 0s";
+  stopDownloadTimer();
+  dlTimer = setInterval(() => {
+    const secs = Math.floor((Date.now() - startedAt) / 1000);
+    $("dlElapsed").textContent = `已等待 ${secs}s`;
+  }, 1000);
+  setLiveText($("dlStatus"), "正在服务器准备视频文件，请稍候…");
+
+  try {
+    const r = await fetch("/api/download/prepare", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job }),
+      signal: controller.signal,
+    });
+    let data = null;
+    try {
+      data = await r.json();
+    } catch {
+      data = null;
+    }
+    if (activeDownload !== controller) return;
+    if (!r.ok || !data || !data.ok) {
+      const detail = data && (data.detail || data.error);
+      const errInfo = formatPrepareError(r.status, detail);
+      showDownloadError(errInfo.message, errInfo.focusTarget);
+      return;
+    }
+    const downloadUrl = `/api/download?job=${encodeURIComponent(job)}`;
+    if (data.download_url !== downloadUrl) {
+      showDownloadError("下载地址无效，请重试下载或重新解析", "dlRetry");
+      return;
+    }
+    const readyMsg = data.filename
+      ? `准备完成，正在保存 ${data.filename}`
+      : "准备完成，正在开始下载";
+    setLiveText($("dlStatus"), readyMsg);
+    triggerAttachmentDownload(downloadUrl, data.filename);
+  } catch (err) {
+    if (activeDownload === controller) {
+      showDownloadError("网络错误，无法准备下载：" + err, "dlRetry");
+    }
+  } finally {
+    if (activeDownload === controller) {
+      activeDownload = null;
+      stopDownloadTimer();
+      $("dlProgress").hidden = true;
+      $("dlElapsed").textContent = "";
+      dl.removeAttribute("aria-busy");
+      dl.removeAttribute("aria-disabled");
+      dl.textContent = "下载视频";
+    }
+  }
+}
+
+$("dl").onclick = () => {
+  startDownload();
+};
+
+$("dlRetry").onclick = () => {
+  startDownload();
+};
+
+$("dlReparse").onclick = () => {
+  $("parse").focus();
+  $("parse").click();
+};
+
 $("parse").onclick = async () => {
+  if (isParsing) return;
   const url = $("url").value.trim();
-  const status = $("status");
   const result = $("result");
+  const parseBtn = $("parse");
   result.hidden = true;
   lastDirectUrl = "";
+  currentJob = "";
   $("copyDirect").hidden = true;
   resetPreview();
+  resetDownloadFeedback();
   if (!url) {
-    status.hidden = false;
-    status.className = "status err";
-    status.textContent = "请先粘贴链接或分享口令";
+    $("url").setAttribute("aria-invalid", "true");
+    $("url").setAttribute("aria-describedby", "statusError");
+    announceStatus("error", "请先粘贴链接或分享口令");
+    $("url").focus();
     return;
   }
+  clearUrlError();
   const t0 = performance.now();
-  status.hidden = false;
-  status.className = "status";
-  status.textContent = "正在并行解析…";
-  $("parse").disabled = true;
+  isParsing = true;
+  parseBtn.setAttribute("aria-disabled", "true");
+  parseBtn.setAttribute("aria-busy", "true");
+  announceStatus("progress", "正在并行解析…");
   try {
     const file = $("cookiesFile").files && $("cookiesFile").files[0];
     const browser = $("cookiesBrowser").value;
@@ -134,51 +387,51 @@ $("parse").onclick = async () => {
     try {
       data = await r.json();
     } catch {
-      status.className = "status err";
-      status.textContent = `服务响应异常（HTTP ${r.status}）`;
+      announceStatus("error", `服务响应异常（HTTP ${r.status}）`);
       return;
     }
     const elapsed = ((performance.now() - t0) / 1000).toFixed(1);
     if (!data.ok) {
-      status.className = "status err";
       let msg = data.error || "解析失败";
       if (data.needs_cookie && data.hint) msg += " — " + data.hint;
       else if (data.needs_cookie) msg += " — 可展开上方「本机 Cookies」上传 Netscape 文件";
-      status.textContent = `${msg}（${elapsed}s）`;
+      announceStatus("error", `${msg}（${elapsed}s）`);
       return;
     }
-    status.className = "status ok";
     const verificationText = data.media_verification === "header"
       ? "已取得视频地址并读取媒体头；完整内容以下载结果为准"
       : data.media_verification === "manifest"
         ? "已取得播放清单，下载时需处理分片"
         : "已取得格式信息，尚未验证完整下载";
-    status.textContent = `${verificationText}（${elapsed}s）`;
-    $("title").textContent = data.title || "未命名";
+    announceStatus("ok", `${verificationText}（${elapsed}s）`);
+    const titleText = data.title || "未命名";
+    $("title").textContent = titleText;
     $("platform").textContent = data.platform || "未知平台";
     $("engine").textContent = data.extractor || "";
     $("info").textContent = `${(data.ext || "mp4").toUpperCase()} · ${fmtSize(data.filesize)}`;
-    $("dl").href = data.download_url;
+    currentJob = data.job || "";
     if (data.direct_url) {
       lastDirectUrl = data.direct_url;
       $("copyDirect").hidden = false;
     }
     const preview = $("preview");
     const hint = $("previewHint");
-    hint.hidden = true;
+    const toggle = $("togglePreview");
+    preview.setAttribute("aria-label", data.title ? `视频预览：${data.title}` : "视频预览");
     hint.textContent = "";
+    currentThumbnail = data.thumbnail || "";
     preview.onerror = () => {
       preview.hidden = true;
-      if (data.thumbnail) {
-        $("thumb").src = data.thumbnail;
+      toggle.hidden = true;
+      if (currentThumbnail) {
+        $("thumb").src = currentThumbnail;
         $("thumb").hidden = false;
       }
-      hint.hidden = false;
-      hint.textContent = "当前候选地址无法预览，可尝试下载；下载是否成功以实际结果为准";
+      setLiveText(hint, "当前候选地址无法预览，可尝试下载；下载是否成功以实际结果为准");
     };
-    if (data.thumbnail) {
-      preview.poster = data.thumbnail;
-      $("thumb").src = data.thumbnail;
+    if (currentThumbnail) {
+      preview.poster = currentThumbnail;
+      $("thumb").src = currentThumbnail;
       $("thumb").hidden = true;
     } else {
       preview.removeAttribute("poster");
@@ -190,19 +443,27 @@ $("parse").onclick = async () => {
       preview.removeAttribute("src");
       preview.load();
       preview.hidden = true;
-      if (data.thumbnail) $("thumb").hidden = false;
-      hint.hidden = false;
-      hint.textContent = (data.media_warning || "当前格式没有可用的单文件预览") + "；下载时会重新提取或合并媒体。";
+      toggle.hidden = true;
+      if (currentThumbnail) $("thumb").hidden = false;
+      setLiveText(
+        hint,
+        (data.media_warning || "当前格式没有可用的单文件预览") + "；下载时会重新提取或合并媒体。",
+      );
     } else {
       preview.src = data.preview_url;
       preview.hidden = false;
+      toggle.hidden = false;
+      toggle.setAttribute("aria-expanded", "true");
+      toggle.textContent = "收起预览";
     }
     result.hidden = false;
+    $("title").focus();
   } catch (err) {
-    status.className = "status err";
-    status.textContent = "网络错误：" + err;
+    announceStatus("error", "网络错误：" + err);
   } finally {
-    $("parse").disabled = false;
+    isParsing = false;
+    parseBtn.removeAttribute("aria-disabled");
+    parseBtn.removeAttribute("aria-busy");
   }
 };
 

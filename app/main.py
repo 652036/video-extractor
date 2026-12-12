@@ -47,6 +47,8 @@ from .preview import ManagedStreamingResponse, stream_local_file
 from .preview import close_client as close_preview_client, router as preview_router
 from .redaction import redact_exception, redact_text
 from .resources import (
+    DOWNLOAD_MATERIALIZE_RATE,
+    DOWNLOAD_PREPARE_RATE,
     DOWNLOAD_PROCESS_WORK,
     DOWNLOAD_RATE,
     DOWNLOAD_TRANSFER_ADMISSION,
@@ -63,6 +65,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 log = logging.getLogger("video_extractor")
 
 MAX_PARSE_BODY_BYTES = MAX_COOKIE_FILE_BYTES + 64 * 1024
+MAX_DOWNLOAD_PREPARE_BODY_BYTES = 4096
 _PARSE_INPUT_SLOTS = asyncio.Semaphore(4)
 
 
@@ -71,21 +74,23 @@ class _ParseBodyTooLarge(MultiPartException):
 
 
 class _ParseBodyLimitMiddleware:
-    """Bound /api/parse bodies before multipart or JSON parsing."""
+    """Bound parse and download-prepare bodies before decoding."""
 
     def __init__(self, app: FastAPI, max_body_size: int):
         self.app = app
         self.max_body_size = max_body_size
 
     async def __call__(self, scope, receive, send):
+        path = scope.get("path")
         if (
             scope.get("type") != "http"
             or scope.get("method") != "POST"
-            or scope.get("path") != "/api/parse"
+            or path not in {"/api/parse", "/api/download/prepare"}
         ):
             await self.app(scope, receive, send)
             return
 
+        max_body_size = self.max_body_size if path == "/api/parse" else MAX_DOWNLOAD_PREPARE_BODY_BYTES
         for name, value in scope.get("headers", ()):
             if name != b"content-length":
                 continue
@@ -93,7 +98,7 @@ class _ParseBodyLimitMiddleware:
                 declared_size = int(value)
             except (TypeError, ValueError):
                 continue
-            if declared_size > self.max_body_size:
+            if declared_size > max_body_size:
                 await _empty_fail("请求体过大", status_code=413)(scope, receive, send)
                 return
 
@@ -104,7 +109,9 @@ class _ParseBodyLimitMiddleware:
             message = await receive()
             if message.get("type") == "http.request":
                 received += len(message.get("body", b""))
-                if received > self.max_body_size:
+                if received > max_body_size:
+                    if path == "/api/download/prepare":
+                        raise HTTPException(413, "请求体过大")
                     raise _ParseBodyTooLarge("请求体过大")
             return message
 
@@ -187,7 +194,7 @@ class _TrustedHostMiddleware:
 
 @app.middleware("http")
 async def reject_cross_origin_work(request: Request, call_next):
-    if request.url.path in {"/api/parse", "/api/download", "/api/preview"}:
+    if request.url.path in {"/api/parse", "/api/download", "/api/download/prepare", "/api/preview"}:
         sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
         if sec_fetch_site == "cross-site":
             return JSONResponse({"ok": False, "error": "不允许跨站提交任务"}, status_code=403)
@@ -212,6 +219,10 @@ class ParseBody(BaseModel):
     url: str = Field(..., min_length=1, max_length=8000)
     cookies_from_browser: str | None = Field(default=None, max_length=80)
     cookies_path: str | None = Field(default=None, max_length=512)
+
+
+class DownloadPrepareBody(BaseModel):
+    job: str = Field(..., min_length=8, max_length=64)
 
 
 def _unlink_quiet(path: str | None) -> None:
@@ -416,9 +427,115 @@ async def parse(request: Request):
         lease.release()
 
 
+def _cached_download_path(item) -> Path | None:
+    if not item.filepath:
+        return None
+    path = Path(item.filepath)
+    try:
+        if path.is_file() and 0 < path.stat().st_size <= MAX_DOWNLOAD_BYTES:
+            return path
+    except OSError:
+        return None
+    return None
+
+
+async def _materialize_download_item(item, principal: str) -> Path:
+    cached = _cached_download_path(item)
+    if cached is not None:
+        return cached
+    # Both endpoints share the existing upstream work budget, and cached transfers have their own limit.
+    if not DOWNLOAD_MATERIALIZE_RATE.allow(principal):
+        raise HTTPException(429, "准备下载请求过于频繁，请稍后重试")
+    extra = item.extra or {}
+    opts = CookieOpts(
+        cookiefile=extra.get("cookiefile"),
+        cookies_from_browser=extra.get("cookies_from_browser"),
+    )
+    if not opts.configured():
+        opts = current()
+    try:
+        path = await DOWNLOAD_PROCESS_WORK.run(
+            materialize,
+            item,
+            timeout=DOWNLOAD_TIMEOUT + 5.0,
+            cookie_opts=opts,
+        )
+        path = Path(path)
+        STORE.set_path(item.id, path)
+        return path
+    except ResourceBusy as exc:
+        raise HTTPException(429, str(exc)) from exc
+    except asyncio.TimeoutError as exc:
+        cleanup_job_artifacts(item)
+        raise HTTPException(504, "下载超时") from exc
+    except asyncio.CancelledError:
+        cleanup_job_artifacts(item)
+        raise
+    except DownloadTimedOut as exc:
+        cleanup_job_artifacts(item)
+        log.warning("download timed out job=%s error_type=%s", item.id, redact_exception(exc))
+        raise HTTPException(504, "下载超时") from exc
+    except DownloadLimitExceeded as exc:
+        cleanup_job_artifacts(item)
+        log.warning("download limit exceeded job=%s error_type=%s", item.id, redact_exception(exc))
+        raise HTTPException(502, "下载失败：文件过大或存储空间不足") from exc
+    except Exception as exc:
+        cleanup_job_artifacts(item)
+        msg = str(exc)
+        if msg.startswith("DownloadTimedOut:") or "下载超时" in msg:
+            log.warning("download timed out job=%s error_type=%s", item.id, redact_exception(exc))
+            raise HTTPException(504, "下载超时") from exc
+        if msg.startswith("DownloadLimitExceeded:") or "文件过大" in msg or "容量上限" in msg or "空间不足" in msg:
+            log.warning("download limit exceeded job=%s error_type=%s", item.id, redact_exception(exc))
+            raise HTTPException(502, "下载失败：文件过大或存储空间不足") from exc
+        if msg.startswith("ResourceBusy:"):
+            log.warning("download busy job=%s error_type=%s", item.id, redact_exception(exc))
+            raise HTTPException(429, "服务繁忙，请稍后重试") from exc
+        log.warning("download failed job=%s error_type=%s", item.id, redact_exception(exc))
+        raise HTTPException(502, "下载失败") from exc
+
+
+@app.post("/api/download/prepare")
+async def download_prepare(
+    request: Request,
+    body: DownloadPrepareBody | None = None,
+    job: str | None = Query(default=None, min_length=8, max_length=64),
+):
+    job_id = body.job if body is not None else job
+    if not job_id:
+        raise HTTPException(422, "缺少有效的任务 ID")
+    principal = _principal(request)
+    if not DOWNLOAD_PREPARE_RATE.allow(principal):
+        raise HTTPException(429, "请求过于频繁，请稍后重试")
+    item = STORE.get(job_id)
+    if item is None:
+        raise HTTPException(404, "任务不存在或已过期，请重新解析")
+    transfer_lease = DOWNLOAD_TRANSFER_ADMISSION.try_acquire()
+    if transfer_lease is None:
+        raise HTTPException(429, "下载连接过多，请稍后重试")
+    try:
+        path = await _materialize_download_item(item, principal)
+        filename = sanitize_filename(item.title) + "." + (path.suffix.lstrip(".") or item.ext or "mp4")
+        try:
+            filesize = path.stat().st_size
+        except OSError as exc:
+            raise HTTPException(502, "下载文件不可用，请重试或重新解析") from exc
+        if filesize <= 0 or filesize > MAX_DOWNLOAD_BYTES:
+            raise HTTPException(502, "下载文件大小无效")
+        return {
+            "ok": True,
+            "download_url": f"/api/download?job={item.id}",
+            "filename": filename,
+            "filesize": filesize,
+        }
+    finally:
+        transfer_lease.release()
+
+
 @app.get("/api/download")
 async def download(request: Request, job: str = Query(..., min_length=8, max_length=64)):
-    if not DOWNLOAD_RATE.allow(_principal(request)):
+    principal = _principal(request)
+    if not DOWNLOAD_RATE.allow(principal):
         raise HTTPException(429, "请求过于频繁，请稍后重试")
     item = STORE.get(job)
     if item is None:
@@ -426,67 +543,11 @@ async def download(request: Request, job: str = Query(..., min_length=8, max_len
     transfer_lease = DOWNLOAD_TRANSFER_ADMISSION.try_acquire()
     if transfer_lease is None:
         raise HTTPException(429, "下载连接过多，请稍后重试")
-    path: Path | None = None
-    if item.filepath:
-        candidate = Path(item.filepath)
-        try:
-            if candidate.is_file() and candidate.stat().st_size > 0:
-                path = candidate
-        except OSError:
-            path = None
-    if path is None:
-        extra = item.extra or {}
-        opts = CookieOpts(
-            cookiefile=extra.get("cookiefile"),
-            cookies_from_browser=extra.get("cookies_from_browser"),
-        )
-        if not opts.configured():
-            opts = current()
-        try:
-            path = await DOWNLOAD_PROCESS_WORK.run(
-                materialize,
-                item,
-                timeout=DOWNLOAD_TIMEOUT + 5.0,
-                cookie_opts=opts,
-            )
-            path = Path(path)
-            STORE.set_path(item.id, path)
-        except ResourceBusy as exc:
-            transfer_lease.release()
-            raise HTTPException(429, str(exc)) from exc
-        except asyncio.TimeoutError as exc:
-            cleanup_job_artifacts(item)
-            transfer_lease.release()
-            raise HTTPException(504, "下载超时") from exc
-        except asyncio.CancelledError:
-            cleanup_job_artifacts(item)
-            transfer_lease.release()
-            raise
-        except DownloadTimedOut as exc:
-            cleanup_job_artifacts(item)
-            transfer_lease.release()
-            log.warning("download timed out job=%s error_type=%s", item.id, redact_exception(exc))
-            raise HTTPException(504, "下载超时") from exc
-        except DownloadLimitExceeded as exc:
-            cleanup_job_artifacts(item)
-            transfer_lease.release()
-            log.warning("download limit exceeded job=%s error_type=%s", item.id, redact_exception(exc))
-            raise HTTPException(502, "下载失败：文件过大或存储空间不足") from exc
-        except Exception as exc:
-            cleanup_job_artifacts(item)
-            transfer_lease.release()
-            msg = str(exc)
-            if msg.startswith("DownloadTimedOut:") or "下载超时" in msg:
-                log.warning("download timed out job=%s error_type=%s", item.id, redact_exception(exc))
-                raise HTTPException(504, "下载超时") from exc
-            if msg.startswith("DownloadLimitExceeded:") or "文件过大" in msg or "容量上限" in msg or "空间不足" in msg:
-                log.warning("download limit exceeded job=%s error_type=%s", item.id, redact_exception(exc))
-                raise HTTPException(502, "下载失败：文件过大或存储空间不足") from exc
-            if msg.startswith("ResourceBusy:"):
-                log.warning("download busy job=%s error_type=%s", item.id, redact_exception(exc))
-                raise HTTPException(429, "服务繁忙，请稍后重试") from exc
-            log.warning("download failed job=%s error_type=%s", item.id, redact_exception(exc))
-            raise HTTPException(502, "下载失败") from exc
+    try:
+        path = await _materialize_download_item(item, principal)
+    except BaseException:
+        transfer_lease.release()
+        raise
     filename = sanitize_filename(item.title) + "." + (path.suffix.lstrip(".") or item.ext or "mp4")
     try:
         return await _download_response(path, filename, request.headers.get("range"), transfer_lease)
