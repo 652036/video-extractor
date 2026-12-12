@@ -10,6 +10,7 @@ from .config import BROWSER_TIMEOUT, CN_OVERALL_TIMEOUT, ENGINE_TIMEOUT, OVERALL
 from .cookies import current
 from .engines import load_engines
 from .network import blocked_result_url
+from .redaction import redact_exception, redact_text
 from .resources import BROWSER_ADMISSION, EXTRACT_PROCESS_WORK, ResourceBusy
 from .urls import (
     aweme_id_of, canonical_media_url, expand_share_url, is_cn_short_video,
@@ -69,7 +70,7 @@ def _is_available(engine) -> bool:
     try:
         return bool(engine.available())
     except Exception as exc:
-        log.warning("engine %s availability check failed: %s", getattr(engine, "name", engine), exc)
+        log.warning("engine %s availability check failed: %s", getattr(engine, "name", "unknown"), redact_exception(exc))
         return False
 
 
@@ -159,7 +160,7 @@ async def _race(
                 except asyncio.CancelledError:
                     continue
                 except Exception as exc:
-                    errors.append(f"{name}: {str(exc)[:160]}")
+                    errors.append(f"{name}: {redact_exception(exc)}")
                     continue
                 if not isinstance(result, dict):
                     if result is None:
@@ -198,9 +199,9 @@ async def _race(
                     break
                 if result and result.get("needs_cookie"):
                     needs_cookie = True
-                    errors.append(f"{name}: {result.get('error') or '解析器提示需要登录'}")
+                    errors.append(f"{name}: {redact_text(result.get('error') or '解析器提示需要登录', max_len=160)}")
                 else:
-                    errors.append(f"{name}: {(result or {}).get('error', '失败')}")
+                    errors.append(f"{name}: {redact_text((result or {}).get('error') or '失败', max_len=160)}")
             if winner:
                 break
     finally:
@@ -241,7 +242,7 @@ async def extract_media(url: str) -> dict:
     except ResourceBusy:
         return {"ok": False, "error": "服务繁忙，请稍后重试", "busy": True}
     except Exception as exc:
-        errors.append(f"短链展开: {str(exc)[:80]}")
+        errors.append(f"短链展开: {redact_exception(exc)}")
         resolved = url
 
     blocked = is_blocked(resolved)
@@ -396,7 +397,7 @@ async def extract_media(url: str) -> dict:
         )
         return {
             "ok": False,
-            "error": detail[:400],
+            "error": redact_text(detail, max_len=400),
             "needs_cookie": True,
             "platform": platform_of(resolved),
             "hint": hint,
@@ -410,4 +411,4 @@ async def extract_media(url: str) -> dict:
         "分享短链未能展开，请重试或粘贴平台内的视频详情页链接"
         if is_share_url(resolved) else "所有引擎均未能解析"
     )
-    return {"ok": False, "error": detail[:400], "platform": platform_of(resolved)}
+    return {"ok": False, "error": redact_text(detail, max_len=400), "platform": platform_of(resolved)}

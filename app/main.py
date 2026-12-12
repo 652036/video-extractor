@@ -39,11 +39,12 @@ from .cookies import (
     save_uploaded_cookies,
     validate_browser,
 )
-from .download import cleanup_job_artifacts, materialize
+from .download import DownloadLimitExceeded, DownloadTimedOut, cleanup_job_artifacts, materialize
 from .extract import engines_status, extract_media, normalize_input
 from .jobs import STORE
 from .network import blocked_result_url
 from .preview import close_client as close_preview_client, router as preview_router
+from .redaction import redact_exception, redact_text
 from .resources import (
     DOWNLOAD_PROCESS_WORK,
     DOWNLOAD_RATE,
@@ -277,7 +278,7 @@ async def _parse_core(url_text: str, opts: CookieOpts, uploaded_path: str | None
     if not result.get("ok"):
         _unlink_quiet(uploaded_path)
         return _empty_fail(
-            result.get("error") or "解析失败",
+            redact_text(result.get("error") or "解析失败", max_len=400),
             needs_cookie=bool(result.get("needs_cookie")),
             hint=result.get("hint"),
             platform=result.get("platform"),
@@ -393,7 +394,7 @@ async def _parse_request(request: Request):
         )
     except ValueError as exc:
         _unlink_quiet(uploaded_path)
-        return _empty_fail(str(exc))
+        return _empty_fail(redact_text(str(exc), max_len=400))
 
 
 @app.post("/api/parse")
@@ -446,10 +447,31 @@ async def download(request: Request, job: str = Query(..., min_length=8, max_len
         cleanup_job_artifacts(item)
         transfer_lease.release()
         raise
+    except DownloadTimedOut as exc:
+        cleanup_job_artifacts(item)
+        transfer_lease.release()
+        log.warning("download timed out job=%s error_type=%s", item.id, redact_exception(exc))
+        raise HTTPException(504, "下载超时") from exc
+    except DownloadLimitExceeded as exc:
+        cleanup_job_artifacts(item)
+        transfer_lease.release()
+        log.warning("download limit exceeded job=%s error_type=%s", item.id, redact_exception(exc))
+        raise HTTPException(502, "下载失败：文件过大或存储空间不足") from exc
     except Exception as exc:
         cleanup_job_artifacts(item)
         transfer_lease.release()
-        raise HTTPException(502, f"下载失败：{exc}") from exc
+        msg = str(exc)
+        if msg.startswith("DownloadTimedOut:") or "下载超时" in msg:
+            log.warning("download timed out job=%s error_type=%s", item.id, redact_exception(exc))
+            raise HTTPException(504, "下载超时") from exc
+        if msg.startswith("DownloadLimitExceeded:") or "文件过大" in msg or "容量上限" in msg or "空间不足" in msg:
+            log.warning("download limit exceeded job=%s error_type=%s", item.id, redact_exception(exc))
+            raise HTTPException(502, "下载失败：文件过大或存储空间不足") from exc
+        if msg.startswith("ResourceBusy:"):
+            log.warning("download busy job=%s error_type=%s", item.id, redact_exception(exc))
+            raise HTTPException(429, "服务繁忙，请稍后重试") from exc
+        log.warning("download failed job=%s error_type=%s", item.id, redact_exception(exc))
+        raise HTTPException(502, "下载失败") from exc
     filename = sanitize_filename(item.title) + "." + (path.suffix.lstrip(".") or item.ext or "mp4")
     try:
         return _download_response(path, filename, request.headers.get("range"), transfer_lease)
