@@ -1,6 +1,8 @@
 package com.videoextractor.app.core
 
 import android.webkit.CookieManager
+import com.videoextractor.app.BuildConfig
+import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -101,14 +103,19 @@ object HttpClients {
 internal class BlockedUrlException(message: String) : IOException(message)
 
 /** Follows redirects explicitly so every target is checked before OkHttp opens its connection. */
-internal class PolicyRedirectInterceptor : Interceptor {
+internal class PolicyRedirectInterceptor(
+    private val allowLoopbackFixtures: Boolean = BuildConfig.ALLOW_LOOPBACK_FIXTURES,
+) : Interceptor {
+    private fun isAllowedScheme(url: HttpUrl): Boolean =
+        url.isHttps || (allowLoopbackFixtures && url.scheme == "http" && url.host == "127.0.0.1")
+
     override fun intercept(chain: Interceptor.Chain): Response {
         var request = chain.request()
         val followRedirects = request.header(HttpClients.NO_POLICY_REDIRECT_HEADER) != "1"
         request = request.newBuilder().removeHeader(HttpClients.NO_POLICY_REDIRECT_HEADER).build()
 
         repeat(MAX_REDIRECTS + 1) { hop ->
-            if (!request.url.isHttps) throw ProtocolException("仅支持 HTTPS 请求")
+            if (!isAllowedScheme(request.url)) throw ProtocolException("仅支持 HTTPS 请求")
             UrlUtils.checkBlocked(request.url.toString())?.let { throw BlockedUrlException(it) }
             val response = chain.proceed(request)
             if (!followRedirects) return response
@@ -130,7 +137,7 @@ internal class PolicyRedirectInterceptor : Interceptor {
         if (response.code !in REDIRECT_CODES) return null
         val location = response.header("Location") ?: return null
         val nextUrl = response.request.url.resolve(location) ?: return null
-        if (!nextUrl.isHttps) throw ProtocolException("链接跳转到了不安全的 HTTP 地址")
+        if (!isAllowedScheme(nextUrl)) throw ProtocolException("链接跳转到了不安全的 HTTP 地址")
 
         UrlUtils.checkBlocked(nextUrl.toString())?.let { throw BlockedUrlException(it) }
 

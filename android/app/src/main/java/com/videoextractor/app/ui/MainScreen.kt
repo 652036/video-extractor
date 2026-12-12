@@ -63,11 +63,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -85,14 +90,24 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import androidx.tracing.Trace
 import coil.ImageLoader
 import coil.compose.AsyncImage
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
-@kotlin.OptIn(ExperimentalLayoutApi::class)
+internal const val PREVIEW_TRACE_SECTION = "preview_tap_to_first_frame"
+internal const val PREVIEW_PLAY_BUTTON_TAG = "preview_play_button"
+internal const val VIDEO_PREVIEW_PLAYER_TAG = "video_preview_player"
+internal const val PREVIEW_FIRST_FRAME_DESC = "preview_first_frame_rendered"
+
+private val previewTraceCookieCounter = AtomicInteger(0)
+
+@kotlin.OptIn(ExperimentalLayoutApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun MainScreen(viewModel: ExtractorViewModel) {
     val state by viewModel.state.collectAsState()
@@ -157,6 +172,7 @@ fun MainScreen(viewModel: ExtractorViewModel) {
     }
 
     Scaffold(
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
         containerColor = BgDark,
         snackbarHost = { SnackbarHost(snackbarHostState) },
     ) { padding ->
@@ -433,6 +449,15 @@ private fun ResultSuccessCard(
     onOpenSaved: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    var previewTraceCookie by remember(video.directUrl) { mutableStateOf<Int?>(null) }
+    DisposableEffect(video.directUrl) {
+        onDispose {
+            previewTraceCookie?.let { cookie ->
+                Trace.endAsyncSection(PREVIEW_TRACE_SECTION, cookie)
+                previewTraceCookie = null
+            }
+        }
+    }
     val imageLoader = remember(context) {
         ImageLoader.Builder(context)
             .okHttpClient(HttpClients.default)
@@ -501,6 +526,8 @@ private fun ResultSuccessCard(
             if (previewEnabled) {
                 VideoPreviewPlayer(
                     video = video,
+                    traceCookie = previewTraceCookie,
+                    onTraceFinished = { previewTraceCookie = null },
                     modifier = Modifier
                         .fillMaxWidth()
                         .aspectRatio(16f / 9f)
@@ -530,7 +557,16 @@ private fun ResultSuccessCard(
                         )
                     }
                     Button(
-                        onClick = onEnablePreview,
+                        onClick = {
+                            previewTraceCookie?.let { stale ->
+                                Trace.endAsyncSection(PREVIEW_TRACE_SECTION, stale)
+                            }
+                            val cookie = previewTraceCookieCounter.incrementAndGet()
+                            Trace.beginAsyncSection(PREVIEW_TRACE_SECTION, cookie)
+                            previewTraceCookie = cookie
+                            onEnablePreview()
+                        },
+                        modifier = Modifier.testTag(PREVIEW_PLAY_BUTTON_TAG),
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = SurfaceDark.copy(alpha = 0.9f)),
                     ) {
@@ -667,11 +703,23 @@ private fun ResultSuccessCard(
 @Composable
 private fun VideoPreviewPlayer(
     video: ExtractedVideo,
+    traceCookie: Int? = null,
+    onTraceFinished: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     var playbackError by remember(video.directUrl) { mutableStateOf<String?>(null) }
+    var firstFrameRendered by remember(video.directUrl) { mutableStateOf(false) }
+    val traceClosed = remember(video.directUrl, traceCookie) { AtomicBoolean(false) }
+    val endPreviewTrace = remember(video.directUrl, traceCookie, onTraceFinished) {
+        {
+            if (traceCookie != null && traceClosed.compareAndSet(false, true)) {
+                Trace.endAsyncSection(PREVIEW_TRACE_SECTION, traceCookie)
+                onTraceFinished()
+            }
+        }
+    }
 
     val player = remember(video) {
         val headers = video.headers.filterKeys { !it.equals("Cookie", ignoreCase = true) }
@@ -689,7 +737,13 @@ private fun VideoPreviewPlayer(
             .build()
             .apply {
                 addListener(object : Player.Listener {
+                    override fun onRenderedFirstFrame() {
+                        firstFrameRendered = true
+                        endPreviewTrace()
+                    }
+
                     override fun onPlayerError(error: PlaybackException) {
+                        endPreviewTrace()
                         playbackError = "预览加载失败 (${error.errorCodeName})。" +
                             (video.downloadUnavailableReason ?: "可以尝试重新解析或下载，结果以实际下载为准。")
                     }
@@ -711,12 +765,22 @@ private fun VideoPreviewPlayer(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            endPreviewTrace()
             lifecycleOwner.lifecycle.removeObserver(observer)
             player.release()
         }
     }
 
-    Box(modifier = modifier.background(Color.Black)) {
+    Box(
+        modifier = modifier
+            .testTag(VIDEO_PREVIEW_PLAYER_TAG)
+            .semantics {
+                if (firstFrameRendered) {
+                    contentDescription = PREVIEW_FIRST_FRAME_DESC
+                }
+            }
+            .background(Color.Black),
+    ) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { ctx ->
