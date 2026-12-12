@@ -16,11 +16,12 @@ from yt_dlp.utils import DownloadError
 from app.config import COOKIE_UPLOAD_DIR
 from app.cookies import MAX_COOKIE_FILE_BYTES, resolve_local_path, save_uploaded_cookies
 from app.engines.sharepage import _media_urls, _parse_kuaishou_html
-from app.engines.ytdlp import _DownloadBudget, _pick_preview_format
+from app.engines.ytdlp import YtDlpEngine, _DownloadBudget, _pick_preview_format
 from app.extract import extract_media
 from app.jobs import JobStore
 from app.main import MAX_PARSE_BODY_BYTES, _download_range, app
-from app.network import BlockedUrlError, blocked_result_url, policy_client
+from app.network import BlockedUrlError, blocked_result_url, policy_async_client, policy_client
+from app import preview as preview_mod
 from app.preview import _bounded_range, _local_range
 from app.resources import CapacityLimiter, ProcessWork, SlidingWindowRateLimiter
 from app.urls import aweme_id_of, is_douyin, is_kuaishou, photo_id_of, ytdlp_url
@@ -174,6 +175,305 @@ def test_pick_preview_format_prefers_progressive_mp4():
     url, hdrs = _pick_preview_format(formats)
     assert url == "https://cdn/prog360.mp4"
     assert hdrs == {"Referer": "https://example.com/"}
+
+
+@pytest.mark.parametrize(
+    "formats,expected_url",
+    [
+        # Multi-resolution muxed MP4 picks highest height
+        (
+            [
+                {"url": "https://cdn/360.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 360},
+                {"url": "https://cdn/720.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 720},
+                {"url": "https://cdn/1080.webm", "ext": "webm", "vcodec": "vp9", "acodec": "opus", "height": 1080},
+            ],
+            "https://cdn/720.mp4",
+        ),
+        # Omitted/None codecs allowed when no separate audio-only track exists
+        (
+            [
+                {"url": "https://cdn/prog.mp4", "ext": "mp4", "height": 720},
+                {"url": "https://cdn/prog480.mp4", "ext": "mp4", "vcodec": None, "acodec": None, "height": 480},
+            ],
+            "https://cdn/prog.mp4",
+        ),
+        # Omitted codecs rejected when separate audio-only track indicates split stream
+        (
+            [
+                {"url": "https://cdn/unknown.mp4", "ext": "mp4", "height": 1080},
+                {"url": "https://cdn/audio.m4a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a"},
+            ],
+            None,
+        ),
+        # Confirmed explicit muxed stream outranks unknown-codec MP4
+        (
+            [
+                {"url": "https://cdn/unknown720.mp4", "ext": "mp4", "height": 720},
+                {"url": "https://cdn/muxed360.webm", "ext": "webm", "vcodec": "vp9", "acodec": "opus", "height": 360},
+            ],
+            "https://cdn/muxed360.webm",
+        ),
+        # Genuinely silent source (no audio anywhere) falls back to highest progressive video-only
+        (
+            [
+                {"url": "https://cdn/silent480.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 480},
+                {"url": "https://cdn/silent1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "NONE", "height": 1080},
+            ],
+            "https://cdn/silent1080.mp4",
+        ),
+        # Split tracks without muxed fallback return None
+        (
+            [
+                {"url": "https://cdn/v1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"url": "https://cdn/a.m4a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a"},
+            ],
+            None,
+        ),
+        # Split tracks with muxed WebM fallback return WebM
+        (
+            [
+                {"url": "https://cdn/v1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"url": "https://cdn/a.m4a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a"},
+                {"url": "https://cdn/muxed480.webm", "ext": "webm", "vcodec": "vp9", "acodec": "opus", "height": 480},
+            ],
+            "https://cdn/muxed480.webm",
+        ),
+        # .mpd manifest with protocol=https and non-progressive protocols excluded
+        (
+            [
+                {"url": "https://cdn/manifest.mpd", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "height": 1080},
+                {"url": "https://cdn/hls.mp4", "ext": "mp4", "protocol": "hls", "vcodec": "avc1", "acodec": "mp4a", "height": 1080},
+                {"url": "https://cdn/dash.mp4", "ext": "mp4", "protocol": "dash", "vcodec": "avc1", "acodec": "mp4a", "height": 1080},
+                {"url": "https://cdn/ism.mp4", "ext": "mp4", "protocol": "ism", "vcodec": "avc1", "acodec": "mp4a", "height": 1080},
+                {"url": "https://cdn/f4m.mp4", "ext": "mp4", "protocol": "f4m", "vcodec": "avc1", "acodec": "mp4a", "height": 1080},
+                {"url": "https://cdn/prog360.mp4", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "height": 360},
+            ],
+            "https://cdn/prog360.mp4",
+        ),
+        # Uppercase NONE in vcodec or acodec excluded
+        (
+            [
+                {"url": "https://cdn/v_upper.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "NONE", "height": 1080},
+                {"url": "https://cdn/a_upper.mp4", "ext": "mp4", "vcodec": "NONE", "acodec": "mp4a", "height": 0},
+            ],
+            None,
+        ),
+    ],
+)
+def test_pick_preview_format_matrix(formats, expected_url):
+    url, _hdrs = _pick_preview_format(formats)
+    assert url == expected_url
+
+
+def test_ytdlp_extract_offline_preview_and_merge_classification(monkeypatch):
+    def run_with_info(info: dict) -> dict:
+        class FakeYdl:
+            def __init__(self, _opts):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def extract_info(self, _url, download=False):
+                return info
+
+        monkeypatch.setattr("app.engines.ytdlp.yt_dlp.YoutubeDL", FakeYdl)
+        return YtDlpEngine().extract("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+    # 1. Split-only tracks (including omitted vcodec + uppercase NONE acodec) must NOT leak direct_url
+    split_only = run_with_info(
+        {
+            "title": "Split Only",
+            "url": "https://media.test/video_only.mp4",
+            "ext": "mp4",
+            "vcodec": None,
+            "acodec": "NONE",
+            "formats": [
+                {"url": "https://media.test/video_only.mp4", "ext": "mp4", "vcodec": None, "acodec": "NONE", "height": 1080},
+                {"url": "https://media.test/audio_only.m4a", "ext": "m4a", "vcodec": "NONE", "acodec": "mp4a"},
+            ],
+        }
+    )
+    assert split_only["ok"] is True
+    assert split_only["needs_merge"] is True
+    assert split_only["direct_url"] == "https://media.test/video_only.mp4"
+    assert split_only["preview_direct_url"] is None
+
+    # 2. Split tracks with muxed progressive fallback select the muxed URL
+    split_with_muxed = run_with_info(
+        {
+            "title": "Split With Muxed",
+            "ext": "mp4",
+            "requested_formats": [
+                {"url": "https://media.test/v1080.mp4", "vcodec": "avc1", "acodec": "none"},
+                {"url": "https://media.test/a.m4a", "vcodec": "none", "acodec": "mp4a"},
+            ],
+            "formats": [
+                {"url": "https://media.test/v1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"url": "https://media.test/a.m4a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a"},
+                {
+                    "url": "https://media.test/muxed360.mp4",
+                    "ext": "mp4",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                    "height": 360,
+                    "http_headers": {"Referer": "https://example.test/"},
+                },
+            ],
+        }
+    )
+    assert split_with_muxed["ok"] is True
+    assert split_with_muxed["needs_merge"] is True
+    assert split_with_muxed["preview_direct_url"] == "https://media.test/muxed360.mp4"
+    assert split_with_muxed["http_headers"] == {"Referer": "https://example.test/"}
+
+    # 3. HLS primary selects progressive MP4 preview while keeping manifest in direct_url
+    hls_with_prog = run_with_info(
+        {
+            "title": "HLS Primary",
+            "url": "https://media.test/master.m3u8",
+            "ext": "mp4",
+            "protocol": "m3u8_native",
+            "vcodec": "avc1",
+            "acodec": "mp4a",
+            "formats": [
+                {"url": "https://media.test/master.m3u8", "ext": "mp4", "protocol": "m3u8_native", "vcodec": "avc1", "acodec": "mp4a", "height": 1080},
+                {"url": "https://media.test/prog720.mp4", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "height": 720},
+            ],
+        }
+    )
+    assert hls_with_prog["ok"] is True
+    assert hls_with_prog["needs_merge"] is True
+    assert hls_with_prog["direct_url"] == "https://media.test/master.m3u8"
+    assert hls_with_prog["preview_direct_url"] == "https://media.test/prog720.mp4"
+
+    # 4. Genuinely silent source keeps needs_merge=False and remains previewable
+    silent = run_with_info(
+        {
+            "title": "Silent Clip",
+            "url": "https://media.test/silent.mp4",
+            "ext": "mp4",
+            "protocol": "https",
+            "vcodec": "avc1",
+            "acodec": "none",
+            "formats": [
+                {"url": "https://media.test/silent.mp4", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "none", "height": 720},
+            ],
+        }
+    )
+    assert silent["ok"] is True
+    assert silent["needs_merge"] is False
+    assert silent["preview_direct_url"] == "https://media.test/silent.mp4"
+
+
+def test_preview_endpoint_merge_guards_and_local_fallback(monkeypatch, tmp_path: Path):
+    mp4_bytes = b"\x00\x00\x00\x18ftypisom" + b"\x00" * 16
+    seen_urls: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(req.url))
+        return httpx.Response(
+            206,
+            headers={
+                "Content-Type": "video/mp4",
+                "Content-Range": f"bytes 0-{len(mp4_bytes) - 1}/{len(mp4_bytes)}",
+                "Content-Length": str(len(mp4_bytes)),
+            },
+            content=mp4_bytes,
+        )
+
+    store = JobStore(download_dir=tmp_path, cookie_upload_dir=tmp_path)
+    monkeypatch.setattr(preview_mod, "STORE", store)
+    monkeypatch.setattr(
+        preview_mod,
+        "policy_async_client",
+        lambda **kwargs: policy_async_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+
+    try:
+        # 1. needs_merge=True with preview_direct_url=None returns 415 even if direct_url is set and preview_available is unset
+        job_unmerged = store.create(
+            page_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            title="Unmerged",
+            ext="mp4",
+            filesize=None,
+            thumbnail=None,
+            extractor="yt-dlp",
+            platform="YouTube",
+            direct_url="https://media.test/video_only.mp4",
+            needs_merge=True,
+            extra={"preview_direct_url": None},
+        )
+
+        # 2. preview_available=False returns 415 even with a progressive direct_url
+        job_disabled = store.create(
+            page_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            title="Disabled",
+            ext="mp4",
+            filesize=None,
+            thumbnail=None,
+            extractor="yt-dlp",
+            platform="YouTube",
+            direct_url="https://media.test/prog.mp4",
+            needs_merge=False,
+            extra={"preview_available": False, "preview_direct_url": "https://media.test/prog.mp4"},
+        )
+
+        # 3. needs_merge=True with valid muxed preview_direct_url proxies preview_direct_url (never direct_url)
+        job_muxed = store.create(
+            page_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            title="Muxed",
+            ext="mp4",
+            filesize=None,
+            thumbnail=None,
+            extractor="yt-dlp",
+            platform="YouTube",
+            direct_url="https://media.test/video_only.mp4",
+            needs_merge=True,
+            extra={"preview_available": True, "preview_direct_url": "https://media.test/muxed360.mp4"},
+        )
+
+        # 4. needs_merge=True with local merged file on disk serves 200/206
+        merged_file = tmp_path / "merged.mp4"
+        merged_file.write_bytes(mp4_bytes)
+        job_local = store.create(
+            page_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            title="Merged Local",
+            ext="mp4",
+            filesize=len(mp4_bytes),
+            thumbnail=None,
+            extractor="yt-dlp",
+            platform="YouTube",
+            direct_url="https://media.test/video_only.mp4",
+            filepath=merged_file,
+            needs_merge=True,
+            extra={"preview_available": False, "preview_direct_url": None},
+        )
+
+        with TestClient(app) as client:
+            r1 = client.get(f"/api/preview?job={job_unmerged.id}")
+            assert r1.status_code == 415
+
+            r2 = client.get(f"/api/preview?job={job_disabled.id}")
+            assert r2.status_code == 415
+
+            r3 = client.get(f"/api/preview?job={job_muxed.id}")
+            assert r3.status_code == 206
+            assert r3.content == mp4_bytes
+            assert seen_urls == ["https://media.test/muxed360.mp4"]
+
+            r4 = client.get(f"/api/preview?job={job_local.id}")
+            assert r4.status_code == 200
+            assert r4.content == mp4_bytes
+
+            r4_range = client.get(f"/api/preview?job={job_local.id}", headers={"Range": "bytes=0-7"})
+            assert r4_range.status_code == 206
+            assert r4_range.content == mp4_bytes[:8]
+    finally:
+        store.close()
 
 
 def test_resource_admission_rejects_instead_of_queueing():

@@ -69,14 +69,19 @@ def validate_result(result: dict) -> dict:
         field, blocked = violation
         return {"ok": False, "blocked": True, "error": f"不支持会员/DRM 平台：{blocked}（{field}）"}
     out = dict(result)
-    # A yt-dlp merge result describes formats, not a verified downloadable single file.
-    merge_metadata = bool(out.get("needs_merge")) and out.get("extractor") == "yt-dlp"
+    # A yt-dlp or you-get merge result describes formats, not a verified downloadable single file.
+    merge_metadata = bool(out.get("needs_merge")) and out.get("extractor") in {"yt-dlp", "you-get"}
     browser_cookie_download = out.get("extractor") == "yt-dlp" and bool(current().cookies_from_browser)
     direct = out.get("direct_url")
-    target = (out.get("preview_direct_url") or direct) if merge_metadata else direct
+    target = out.get("preview_direct_url") if merge_metadata else direct
     if not isinstance(target, str) or not target:
         if merge_metadata:
-            out.update(media_verification="requires_merge", preview_available=False)
+            out.update(
+                media_verification="requires_merge",
+                preview_available=False,
+                preview_direct_url=None,
+                media_warning=out.get("media_warning") or "该视频需要合并音视频轨道，暂无可用的单文件预览",
+            )
             return out
         return {"ok": False, "error": "解析结果缺少可检查的媒体地址", "resolved_url": out.get("resolved_url")}
     try:

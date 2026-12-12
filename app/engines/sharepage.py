@@ -590,6 +590,16 @@ def _extract_kuaishou(url: str) -> dict:
     return {"ok": False, "error": err, "resolved_url": f"https://www.kuaishou.com/short-video/{pid}" if pid else expanded}
 
 
+def _adaptation_media_role(obj: dict) -> str | None:
+    ctype = str(obj.get("contentType") or obj.get("content_type") or "").strip().lower()
+    mtype = str(obj.get("mimeType") or obj.get("mime_type") or "").strip().lower()
+    if ctype == "audio" or mtype.startswith("audio/"):
+        return "audio"
+    if ctype == "video" or mtype.startswith("video/"):
+        return "video"
+    return None
+
+
 def _url_from_adaptation_sets(sets: Any) -> str | None:
     if not isinstance(sets, list):
         return None
@@ -598,9 +608,13 @@ def _url_from_adaptation_sets(sets: Any) -> str | None:
     for aset in sets:
         if not isinstance(aset, dict):
             continue
+        if _adaptation_media_role(aset) == "audio":
+            return None
         for rep in aset.get("representation") or []:
             if not isinstance(rep, dict):
                 continue
+            if _adaptation_media_role(rep) == "audio":
+                return None
             u = rep.get("url")
             if not isinstance(u, str) or not u.startswith("http"):
                 continue

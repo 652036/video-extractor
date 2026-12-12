@@ -6,6 +6,7 @@ import asyncio
 import logging
 from pathlib import Path
 import time
+from urllib.parse import urlsplit
 
 import anyio
 import httpx
@@ -141,8 +142,13 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
         extra = item.extra or {}
         if extra.get("preview_available") is False:
             return JSONResponse(_UNSUPPORTED, status_code=415)
-        target_url = extra.get("preview_direct_url") or item.direct_url
-        if not target_url or not str(target_url).startswith("http") or is_hls(target_url):
+        target_url = extra.get("preview_direct_url") if item.needs_merge else (extra.get("preview_direct_url") or item.direct_url)
+        if (
+            not target_url
+            or not str(target_url).startswith("http")
+            or is_hls(target_url)
+            or ".mpd" in (urlsplit(str(target_url)).path or "").lower()
+        ):
             return JSONResponse(_UNSUPPORTED, status_code=415)
         try:
             ensure_allowed_url(str(target_url))
