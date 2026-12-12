@@ -711,6 +711,7 @@ object MediaDownloader {
                         return@executeCancellable DownloadState.Failed("视频文件结构不完整或已截断，已自动清理残余文件，请重试")
                     }
                 }
+                coroutineContext.ensureActive()
                 markComplete(outTarget)
                 completed = true
                 DownloadState.Saved(displayName = displayName, uriString = outTarget.uriString)
@@ -814,6 +815,9 @@ object MediaDownloader {
                         coroutineContext.ensureActive()
                         val n = input.read(buf)
                         if (n <= 0) break
+                        if (n.toLong() > srcLength - copiedBytes) {
+                            return DownloadState.Failed("写入系统相册超出预期，已自动清理残余文件")
+                        }
                         os.write(buf, 0, n)
                         copiedBytes += n.toLong()
                     }
@@ -823,6 +827,7 @@ object MediaDownloader {
             if (copiedBytes != srcLength) {
                 return DownloadState.Failed("写入系统相册不完整（已写入 $copiedBytes / $srcLength 字节），已自动清理残余文件")
             }
+            coroutineContext.ensureActive()
             markComplete(outTarget)
             completed = true
             DownloadState.Saved(displayName = displayName, uriString = outTarget.uriString)
