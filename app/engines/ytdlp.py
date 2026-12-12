@@ -10,6 +10,7 @@ import yt_dlp
 
 from ..config import UA
 from ..cookies import current, ytdlp_cookie_opts
+from ..redaction import redact_text
 from ..util import looks_like_login_error, platform_of
 
 
@@ -268,4 +269,4 @@ def _short_err(msg: str) -> str:
     line = msg.strip().splitlines()[-1] if msg.strip() else "yt-dlp 解析失败"
     if "ERROR:" in line:
         line = line.split("ERROR:", 1)[-1].strip()
-    return line[:240]
+    return redact_text(line, max_len=240)
