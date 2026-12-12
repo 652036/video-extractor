@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import multiprocessing
+from multiprocessing.util import Finalize
 import os
 import signal
+import subprocess
 import threading
 import time
 from typing import Callable, TypeVar
@@ -101,39 +104,251 @@ class SlidingWindowRateLimiter:
             return True
 
 
-def _process_entry(send, fn, args: tuple, kwargs: dict, cookie_opts) -> None:
-    """Run one helper in a fresh process group and return a small pickled result."""
+def _worker_loop(conn) -> None:
+    """Run tasks in a persistent process group over a duplex pipe."""
     try:
         if os.name != "nt":
             os.setsid()
-        send.send(("ready", None))
-        if cookie_opts is None:
-            result = fn(*args, **kwargs)
-        else:
-            from .cookies import cookie_scope
+        conn.send(("ready", None))
+        while True:
+            try:
+                message = conn.recv()
+            except EOFError:
+                break
+            if message is None:
+                break
+            fn, args, kwargs, cookie_opts = message
+            try:
+                if cookie_opts is None:
+                    result = fn(*args, **kwargs)
+                else:
+                    from .cookies import cookie_scope
 
-            with cookie_scope(cookie_opts):
-                result = fn(*args, **kwargs)
-        send.send(("result", result))
-    except BaseException as exc:
+                    with cookie_scope(cookie_opts):
+                        result = fn(*args, **kwargs)
+                dirty = threading.active_count() > 1
+                conn.send(("result", result, dirty))
+                if dirty:
+                    break
+            except BaseException as exc:
+                dirty = threading.active_count() > 1 or isinstance(exc, (KeyboardInterrupt, SystemExit))
+                try:
+                    from .redaction import redact_text
+
+                    safe_msg = redact_text(str(exc), max_len=240)
+                    conn.send(("error", f"{type(exc).__name__}: {safe_msg}", dirty))
+                except BaseException:
+                    break
+                if dirty:
+                    break
+    except BaseException:
+        pass
+    finally:
         try:
-            from .redaction import redact_text
-
-            safe_msg = redact_text(str(exc), max_len=240)
-            payload = f"{type(exc).__name__}: {safe_msg}" if safe_msg else type(exc).__name__
-            send.send(("error", payload))
+            conn.close()
         except BaseException:
             pass
-    finally:
-        send.close()
+
+
+class _WarmWorker:
+    def __init__(self, process, conn) -> None:
+        self.process = process
+        self.conn = conn
+        self.group_ready = False
+        self.closed = False
+        self.close_lock = threading.Lock()
+        self.reaped = threading.Event()
+        self.io_task: asyncio.Future | None = None
+
+    def is_usable(self) -> bool:
+        return not self.closed and self.process.pid is not None and self.process.is_alive()
+
+    def begin_close(self) -> bool:
+        with self.close_lock:
+            if self.closed:
+                return False
+            self.closed = True
+            return True
+
+
+def _terminate_process_sync(process, group_ready: bool) -> None:
+    if process.pid is None:
+        return
+    if os.name != "nt" and group_ready:
+        # The session is created by the worker before acknowledging the handshake. The group can
+        # still contain descendants even when its leader has already exited.
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        process.join(timeout=0.25)
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    elif process.is_alive():
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
+                    check=True,
+                )
+            except (OSError, subprocess.SubprocessError):
+                process.terminate()
+        else:
+            process.terminate()
+    process.join(timeout=0.5)
+    if process.is_alive():
+        process.kill()
+        process.join(timeout=0.5)
+
+
+async def _terminate_process(process, group_ready: bool) -> None:
+    await asyncio.to_thread(_terminate_process_sync, process, group_ready)
+
+
+def _finalize_workers(workers: set[_WarmWorker], lock: threading.Lock) -> None:
+    # multiprocessing runs positive-priority finalizers before joining non-daemon children.
+    with lock:
+        pending = tuple(workers)
+        workers.clear()
+    for worker in pending:
+        if worker.begin_close():
+            try:
+                _terminate_process_sync(worker.process, worker.group_ready)
+            finally:
+                worker.conn.close()
+                worker.reaped.set()
+
+
+async def _finish_cleanup(coro) -> None:
+    """Let reaping finish before a cancelled caller releases its admission slot."""
+    task = asyncio.create_task(coro)
+    cancellation = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+    task.result()
+    if cancellation is not None:
+        raise cancellation
 
 
 class ProcessWork:
-    """Non-queueing killable workers for browser, subprocess, and transfer jobs."""
+    """Non-queueing killable warm worker pool for browser, subprocess, and transfer jobs."""
 
     def __init__(self, capacity: int) -> None:
         self._limiter = CapacityLimiter(capacity)
         self._context = multiprocessing.get_context("spawn")
+        self._io_executor = ThreadPoolExecutor(capacity, thread_name_prefix="process-work-io")
+        self._idle: deque[_WarmWorker] = deque()
+        self._idle_lock = threading.Lock()
+        self._workers: set[_WarmWorker] = set()
+        self._generation = 0
+        Finalize(self, _finalize_workers, (self._workers, self._idle_lock), exitpriority=10)
+
+    async def _pipe_call(self, worker: _WarmWorker, fn: Callable, deadline: float, *args):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError
+        # Readability only guarantees the first bytes of a frame. An entire send or recv can
+        # block; keep it off the event loop, and kill the pipe peer before waiting on a timed-out IO.
+        task = asyncio.get_running_loop().run_in_executor(self._io_executor, fn, *args)
+        worker.io_task = task
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), remaining)
+        finally:
+            if task.done():
+                if not task.cancelled():
+                    task.exception()
+                worker.io_task = None
+
+    async def _receive(self, worker: _WarmWorker, deadline: float):
+        try:
+            return await self._pipe_call(worker, worker.conn.recv, deadline)
+        except asyncio.TimeoutError:
+            raise
+        except (EOFError, OSError) as exc:
+            await asyncio.to_thread(worker.process.join, 0.1)
+            raise RuntimeError(f"helper exited without a result ({worker.process.exitcode})") from exc
+
+    async def _spawn_worker(self, deadline: float, generation: int) -> _WarmWorker:
+        if time.monotonic() >= deadline:
+            raise asyncio.TimeoutError
+        parent_conn, child_conn = self._context.Pipe(duplex=True)
+        process = self._context.Process(target=_worker_loop, args=(child_conn,), daemon=False)
+        try:
+            process.start()
+        except BaseException:
+            parent_conn.close()
+            child_conn.close()
+            raise
+        child_conn.close()
+        worker = _WarmWorker(process, parent_conn)
+        try:
+            with self._idle_lock:
+                if self._generation != generation:
+                    raise RuntimeError("helper pool closed during worker startup")
+                self._workers.add(worker)
+            msg = await self._receive(worker, deadline)
+            if msg[0] != "ready":
+                raise RuntimeError(f"unexpected helper handshake: {msg[0]!r}")
+            worker.group_ready = True
+            return worker
+        except BaseException:
+            await _finish_cleanup(self._discard_request_worker(worker))
+            raise
+
+    async def _acquire_worker(self, deadline: float, generation: int) -> tuple[_WarmWorker, bool]:
+        while True:
+            with self._idle_lock:
+                if self._generation != generation:
+                    raise RuntimeError("helper pool closed during worker startup")
+                worker = self._idle.popleft() if self._idle else None
+            if worker is None:
+                return await self._spawn_worker(deadline, generation), False
+            if worker.is_usable():
+                return worker, True
+            await _finish_cleanup(self._discard_worker(worker))
+
+    async def _discard_worker(self, worker: _WarmWorker) -> None:
+        if not worker.begin_close():
+            await asyncio.to_thread(worker.reaped.wait)
+            return
+        try:
+            if worker.process.pid is not None:
+                await _terminate_process(worker.process, worker.group_ready)
+            else:
+                await asyncio.to_thread(worker.process.join, 0.1)
+        finally:
+            try:
+                worker.conn.close()
+            finally:
+                with self._idle_lock:
+                    self._workers.discard(worker)
+                worker.reaped.set()
+
+    async def _discard_request_worker(self, worker: _WarmWorker) -> None:
+        try:
+            await self._discard_worker(worker)
+        finally:
+            if worker.io_task is not None:
+                await asyncio.gather(worker.io_task, return_exceptions=True)
+
+    async def close(self) -> None:
+        with self._idle_lock:
+            self._generation += 1
+            workers = tuple(self._workers)
+            self._idle.clear()
+        if workers:
+            async def discard_all() -> None:
+                await asyncio.gather(*(self._discard_worker(worker) for worker in workers))
+
+            await _finish_cleanup(discard_all())
 
     async def run(
         self,
@@ -147,98 +362,46 @@ class ProcessWork:
         lease = self._limiter.try_acquire()
         if lease is None:
             raise ResourceBusy("服务繁忙，请稍后重试")
-        receive, send = self._context.Pipe(duplex=False)
-        process = self._context.Process(
-            target=_process_entry,
-            args=(send, fn, args, kwargs, cookie_opts),
-            daemon=False,
-        )
-        ready = False
-        pipe_closed = False
-        result_received = False
-        result = None
+        with self._idle_lock:
+            generation = self._generation
+        deadline = time.monotonic() + timeout
+        worker: _WarmWorker | None = None
+        reusable = False
         try:
+            worker, reused = await self._acquire_worker(deadline, generation)
+            request = (fn, args, kwargs, cookie_opts)
             try:
-                process.start()
-            except BaseException:
-                receive.close()
-                send.close()
+                await self._pipe_call(worker, worker.conn.send, deadline, request)
+            except asyncio.TimeoutError:
                 raise
-            send.close()
-            deadline = time.monotonic() + timeout
-            while True:
-                # Observe exit before draining so a just-sent result is not skipped.
-                exitcode = process.exitcode
-                while not pipe_closed and receive.poll():
-                    try:
-                        kind, payload = receive.recv()
-                    except EOFError:
-                        # EOF is readable too; retain any result already received.
-                        pipe_closed = True
-                        break
-                    if kind == "ready":
-                        ready = True
-                    elif kind == "result":
-                        result_received = True
-                        result = payload
-                    elif kind == "error":
-                        raise RuntimeError(str(payload))
-                if exitcode is not None:
-                    process.join()
-                    if not result_received:
-                        raise RuntimeError(f"helper exited without a result ({exitcode})")
-                if result_received:
-                    # The callable has completed even if its non-daemon threads
-                    # are still holding the helper alive. Return its full result;
-                    # finally terminates remaining work before releasing the slot.
-                    return result
-                if time.monotonic() >= deadline:
-                    raise asyncio.TimeoutError
-                await asyncio.sleep(0.02)
+            except (EOFError, OSError):
+                if not reused:
+                    raise
+                await _finish_cleanup(self._discard_worker(worker))
+                worker = None
+                worker = await self._spawn_worker(deadline, generation)
+                await self._pipe_call(worker, worker.conn.send, deadline, request)
+
+            msg = await self._receive(worker, deadline)
+            kind = msg[0]
+            if kind in ("result", "error"):
+                reusable = not msg[2] and worker.is_usable()
+                if kind == "result":
+                    return msg[1]
+                raise RuntimeError(str(msg[1]))
+            raise RuntimeError(f"unexpected helper message: {kind!r}")
         finally:
             try:
-                if process.pid is not None and process.is_alive():
-                    await _terminate_process(process, ready)
+                if worker is not None:
+                    if reusable:
+                        with self._idle_lock:
+                            if self._generation == generation and worker.is_usable():
+                                self._idle.append(worker)
+                                worker = None
+                    if worker is not None:
+                        await _finish_cleanup(self._discard_request_worker(worker))
             finally:
-                receive.close()
                 lease.release()
-
-
-async def _terminate_process(process, group_ready: bool) -> None:
-    if os.name == "nt":
-        try:
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill",
-                "/PID",
-                str(process.pid),
-                "/T",
-                "/F",
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(killer.wait(), timeout=2.0)
-        except BaseException:
-            process.terminate()
-    elif group_ready:
-        try:
-            os.killpg(process.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    else:
-        process.terminate()
-
-    deadline = time.monotonic() + 0.5
-    while process.is_alive() and time.monotonic() < deadline:
-        await asyncio.sleep(0.02)
-    if process.is_alive():
-        if os.name != "nt" and group_ready:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        else:
-            process.kill()
-    process.join(timeout=0.1)
 
 
 PARSE_ADMISSION = CapacityLimiter(MAX_PARSE_REQUESTS)
