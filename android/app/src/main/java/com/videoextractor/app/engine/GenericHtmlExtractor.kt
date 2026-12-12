@@ -1,5 +1,6 @@
 package com.videoextractor.app.engine
 
+import com.videoextractor.app.core.BlockedUrlException
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.model.ExtractResult
@@ -57,11 +58,17 @@ object GenericHtmlExtractor {
     }
 
     fun extract(url: String, client: OkHttpClient = HttpClients.default): ExtractResult? {
+        if (!UrlUtils.isHttpsUrl(url)) return null
+        if (UrlUtils.isNonPublicUrl(url)) return ExtractResult.Blocked(UrlUtils.NON_PUBLIC_HOST_ERROR)
+        UrlUtils.checkBlocked(url)?.let { return ExtractResult.Blocked(it) }
+
         val reqBuilder = Request.Builder()
             .url(url)
             .header("User-Agent", HttpClients.MOBILE_UA)
             .header("Accept", "text/html,application/xhtml+xml")
-        HttpClients.webViewCookiesFor(url)?.let { reqBuilder.header("Cookie", it) }
+        if (!UrlUtils.isNonPublicUrl(url)) {
+            HttpClients.webViewCookiesFor(url)?.let { reqBuilder.header("Cookie", it) }
+        }
 
         return try {
             client.newCall(reqBuilder.build()).execute().use { resp ->
@@ -82,6 +89,8 @@ object GenericHtmlExtractor {
                 if (!contentType.contains("html") && !contentType.contains("xml")) return null
                 parseHtml(resp.body?.string()?.take(256_000).orEmpty(), resp.request.url.toString())
             }
+        } catch (blocked: BlockedUrlException) {
+            ExtractResult.Blocked(blocked.message ?: UrlUtils.NON_PUBLIC_HOST_ERROR)
         } catch (_: Exception) {
             null
         }

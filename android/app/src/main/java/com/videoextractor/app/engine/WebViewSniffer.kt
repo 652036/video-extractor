@@ -150,6 +150,12 @@ object SniffHelper {
         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
     }
 
+    fun checkWebViewUrlBlocked(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        if (UrlUtils.isNonPublicUrl(url)) return UrlUtils.NON_PUBLIC_HOST_ERROR
+        return UrlUtils.checkBlocked(url)
+    }
+
     /**
      * Passive JS hook injected into WebView pages to report:
      * - Hydrated `window._ROUTER_DATA` (Douyin share page with watermark-free play_addr & title)
@@ -262,6 +268,7 @@ class WebViewSniffer(private val appContext: Context) {
 
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun sniff(canonicalUrl: String, timeoutMs: Long = 18_000L): ExtractResult? {
+        SniffHelper.checkWebViewUrlBlocked(canonicalUrl)?.let { return ExtractResult.Blocked(it) }
         val isX = UrlUtils.isXTwitter(canonicalUrl)
         val targetUrl = if (isX) {
             val id = UrlUtils.tweetIdOf(canonicalUrl) ?: return null
@@ -269,7 +276,7 @@ class WebViewSniffer(private val appContext: Context) {
             "https://x.com/i/status/$id$media"
         } else SniffHelper.buildSniffTargetUrl(canonicalUrl)
         if (!UrlUtils.isHttpsUrl(targetUrl)) return null
-        UrlUtils.checkBlocked(targetUrl)?.let { return ExtractResult.Blocked(it) }
+        SniffHelper.checkWebViewUrlBlocked(targetUrl)?.let { return ExtractResult.Blocked(it) }
         val platform = UrlUtils.platformOf(canonicalUrl)
         val deferred = CompletableDeferred<ExtractResult?>()
         var webView: WebView? = null
@@ -322,7 +329,7 @@ class WebViewSniffer(private val appContext: Context) {
                         engineTag in setOf("webview-dom", "webview-sniff")
                     ) return
                     val clean = if (UrlUtils.isDouyin(canonicalUrl)) DouyinExtractor.dewatermark(rawUrl) else rawUrl
-                    if (!UrlUtils.isHttpsUrl(clean)) return
+                    if (!UrlUtils.isHttpsUrl(clean) || SniffHelper.checkWebViewUrlBlocked(clean) != null) return
                     val headers = linkedMapOf(
                         "User-Agent" to uaString,
                     )
@@ -458,7 +465,7 @@ class WebViewSniffer(private val appContext: Context) {
                     ): Boolean {
                         val scheme = request?.url?.scheme?.lowercase().orEmpty()
                         val nextUrl = request?.url?.toString().orEmpty()
-                        UrlUtils.checkBlocked(nextUrl)?.let {
+                        SniffHelper.checkWebViewUrlBlocked(nextUrl)?.let {
                             if (!deferred.isCompleted) deferred.complete(ExtractResult.Blocked(it))
                             view?.stopLoading()
                             return true
@@ -473,12 +480,10 @@ class WebViewSniffer(private val appContext: Context) {
                             if (!deferred.isCompleted) deferred.complete(null)
                             return
                         }
-                        if (!url.isNullOrBlank()) {
-                            UrlUtils.checkBlocked(url)?.let {
-                                if (!deferred.isCompleted) deferred.complete(ExtractResult.Blocked(it))
-                                view?.stopLoading()
-                                return
-                            }
+                        SniffHelper.checkWebViewUrlBlocked(url)?.let {
+                            if (!deferred.isCompleted) deferred.complete(ExtractResult.Blocked(it))
+                            view?.stopLoading()
+                            return
                         }
                         if (SniffHelper.isAuthWallUrl(url) && !deferred.isCompleted) {
                             deferred.complete(
@@ -498,7 +503,7 @@ class WebViewSniffer(private val appContext: Context) {
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
-                        if (!UrlUtils.isHttpsUrl(url)) return
+                        if (!UrlUtils.isHttpsUrl(url) || SniffHelper.checkWebViewUrlBlocked(url) != null) return
                         try {
                             CookieManager.getInstance().flush()
                         } catch (_: Throwable) {
@@ -586,13 +591,17 @@ class WebViewSniffer(private val appContext: Context) {
                         request: WebResourceRequest?,
                     ): WebResourceResponse? {
                         val reqUrl = request?.url?.toString()
-                        if (!reqUrl.isNullOrBlank() && !deferred.isCompleted) {
-                            UrlUtils.checkBlocked(reqUrl)?.let {
+                        val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                        if (!reqUrl.isNullOrBlank()) {
+                            SniffHelper.checkWebViewUrlBlocked(reqUrl)?.let {
                                 if (!deferred.isCompleted) deferred.complete(ExtractResult.Blocked(it))
                                 view?.let { blockedView -> blockedView.post { blockedView.stopLoading() } }
                                 return SniffHelper.blockedWebResponse()
                             }
-                            if (SniffHelper.looksLikeMediaUrl(reqUrl)) {
+                            if (scheme == "http") {
+                                return SniffHelper.blockedWebResponse()
+                            }
+                            if (!deferred.isCompleted && SniffHelper.looksLikeMediaUrl(reqUrl)) {
                                 val ref = request.requestHeaders?.get("Referer")
                                 completeVideo(reqUrl, "webview-sniff", refererOverride = ref)
                             }
