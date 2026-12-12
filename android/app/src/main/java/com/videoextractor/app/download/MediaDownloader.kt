@@ -1,10 +1,13 @@
 package com.videoextractor.app.download
 
+import android.content.ContentResolver
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
@@ -16,6 +19,7 @@ import com.videoextractor.app.model.ExtractedVideo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -34,6 +38,7 @@ import java.io.IOException
 import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
@@ -57,8 +62,13 @@ object MediaDownloader {
     private const val CACHE_RESERVE_BYTES = 10L * 1024L * 1024L
     private const val PARALLEL_CACHE_RESERVE_BYTES = 20L * 1024L * 1024L
     private const val TMP_PREFIX = "ve_dl_"
+    private const val TMP_SUFFIX = ".tmp"
+    private const val GALLERY_SUBDIR = "VideoExtractor"
     private val CONTENT_RANGE_RE = Regex("""bytes\s+(\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
     private val NON_RETRYABLE_HTTP = setOf(401, 403, 404, 410, 416)
+    private val tempFileSeq = AtomicLong(0L)
+    private val activeTempFiles = ConcurrentHashMap.newKeySet<String>()
+    private val activePendingUris = ConcurrentHashMap.newKeySet<String>()
 
     private class HttpStatusException(val code: Int, message: String) : IOException(message)
     private class InvalidMediaException(message: String) : IOException(message)
@@ -149,17 +159,113 @@ object MediaDownloader {
         return source.buffer.clone().readByteArray(minOf(source.buffer.size, MEDIA_PREFIX_BYTES.toLong()))
     }
 
-    /** Removes orphaned temp files in cacheDir older than [minAgeMs] (or all when 0). */
-    fun cleanupStaleTempFiles(context: Context, minAgeMs: Long = 0L) {
+    internal fun registerActiveTempFile(file: File) {
+        activeTempFiles.add(file.name)
+    }
+
+    internal fun unregisterActiveTempFile(file: File) {
+        activeTempFiles.remove(file.name)
+    }
+
+    internal fun isActiveTempFile(file: File): Boolean = activeTempFiles.contains(file.name)
+
+    internal fun registerActivePendingUri(uriString: String) {
+        activePendingUris.add(uriString)
+    }
+
+    internal fun unregisterActivePendingUri(uriString: String) {
+        activePendingUris.remove(uriString)
+    }
+
+    internal fun isActivePendingUri(uriString: String): Boolean = activePendingUris.contains(uriString)
+
+    internal fun filterOrphanedPendingUris(candidateUris: Iterable<String>): List<String> =
+        candidateUris.filterNot { activePendingUris.contains(it) }
+
+    /** Removes orphaned temp files in [cacheDir] older than [minAgeMs] (or all when 0), skipping active files. */
+    internal fun cleanupStaleTempFilesInDir(cacheDir: File, minAgeMs: Long = 0L): Int {
+        var deleted = 0
         try {
             val cutoff = System.currentTimeMillis() - minAgeMs
-            context.cacheDir.listFiles()?.forEach { f ->
-                if (f.isFile && f.name.startsWith(TMP_PREFIX) && (minAgeMs <= 0L || f.lastModified() < cutoff)) {
-                    f.delete()
+            cacheDir.listFiles()?.forEach { f ->
+                if (f.isFile &&
+                    f.name.startsWith(TMP_PREFIX) &&
+                    f.name.endsWith(TMP_SUFFIX) &&
+                    !activeTempFiles.contains(f.name) &&
+                    (minAgeMs <= 0L || f.lastModified() < cutoff)
+                ) {
+                    if (f.delete()) {
+                        deleted++
+                    }
                 }
             }
         } catch (_: Throwable) {
             // ignore
+        }
+        return deleted
+    }
+
+    /** Removes orphaned temp files in cacheDir older than [minAgeMs] (or all when 0), skipping active files. */
+    fun cleanupStaleTempFiles(context: Context, minAgeMs: Long = 0L) {
+        cleanupStaleTempFilesInDir(context.cacheDir, minAgeMs)
+    }
+
+    /**
+     * Sweeps orphaned `ve_dl_*.tmp` cache files and `IS_PENDING = 1` MediaStore rows under
+     * `Movies/VideoExtractor` (API 29+) off the main thread without touching active downloads
+     * or completed (`IS_PENDING = 0`) videos.
+     */
+    suspend fun recoverOrphanedArtifacts(context: Context) = withContext(Dispatchers.IO) {
+        cleanupStaleTempFiles(context, minAgeMs = 0L)
+        cleanupOrphanedPendingMediaStoreRows(context)
+    }
+
+    private fun cleanupOrphanedPendingMediaStoreRows(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        runCatching {
+            val resolver = context.contentResolver
+            val projection = arrayOf(
+                MediaStore.Video.Media._ID,
+                MediaStore.Video.Media.IS_PENDING,
+            )
+            val relativePathWithSlash = "${Environment.DIRECTORY_MOVIES}/$GALLERY_SUBDIR/"
+            val relativePathNoSlash = "${Environment.DIRECTORY_MOVIES}/$GALLERY_SUBDIR"
+            val selection =
+                "${MediaStore.Video.Media.IS_PENDING} = 1 AND " +
+                    "(${MediaStore.Video.Media.RELATIVE_PATH} = ? OR ${MediaStore.Video.Media.RELATIVE_PATH} = ?)"
+            val selectionArgs = arrayOf(relativePathWithSlash, relativePathNoSlash)
+
+            val cursor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val queryArgs = Bundle().apply {
+                    putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_INCLUDE)
+                    putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
+                    putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, selectionArgs)
+                }
+                resolver.query(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, projection, queryArgs, null)
+            } else {
+                @Suppress("DEPRECATION")
+                val pendingUri = MediaStore.setIncludePending(MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+                resolver.query(pendingUri, projection, selection, selectionArgs, null)
+            }
+
+            val urisToDelete = mutableListOf<Uri>()
+            cursor?.use { c ->
+                val idCol = c.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+                val pendingCol = c.getColumnIndex(MediaStore.Video.Media.IS_PENDING)
+                while (c.moveToNext()) {
+                    if (pendingCol >= 0 && c.getInt(pendingCol) != 1) continue
+                    val id = c.getLong(idCol)
+                    val rowUri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+                    if (!isActivePendingUri(rowUri.toString())) {
+                        urisToDelete.add(rowUri)
+                    }
+                }
+            }
+            for (uri in urisToDelete) {
+                if (!isActivePendingUri(uri.toString())) {
+                    runCatching { resolver.delete(uri, null, null) }
+                }
+            }
         }
     }
 
@@ -191,7 +297,7 @@ object MediaDownloader {
     }
 
     /** Executes an OkHttp request while binding cancellation directly to `call.cancel()`. */
-    private suspend inline fun <T> executeCancellable(
+    internal suspend inline fun <T> executeCancellable(
         client: OkHttpClient,
         req: Request,
         block: (Response) -> T,
@@ -208,6 +314,11 @@ object MediaDownloader {
                 coroutineContext.ensureActive()
                 block(resp)
             }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: IOException) {
+            coroutineContext.ensureActive()
+            throw e
         } finally {
             handle?.dispose()
         }
@@ -259,6 +370,7 @@ object MediaDownloader {
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Exception) {
+            coroutineContext.ensureActive()
             ProbeInfo(resolvedUrl = video.directUrl, totalBytes = -1L, supportsRange = false)
         }
     }
@@ -349,7 +461,11 @@ object MediaDownloader {
         var fallbackCookies = effectiveCookies
 
         if (threads > 1 && probeInfo.totalBytes >= MIN_PARALLEL_BYTES) {
-            val tmpFile = File(context.cacheDir, "${TMP_PREFIX}${System.currentTimeMillis()}_${Thread.currentThread().id}.$ext.tmp")
+            val tmpFile = File(
+                context.cacheDir,
+                "${TMP_PREFIX}${System.currentTimeMillis()}_${tempFileSeq.incrementAndGet()}.$ext$TMP_SUFFIX",
+            )
+            registerActiveTempFile(tmpFile)
             try {
                 downloadParallelToFile(
                     targetUrl = effectiveUrl,
@@ -393,7 +509,10 @@ object MediaDownloader {
             } catch (_: Exception) {
                 coroutineContext.ensureActive()
             } finally {
-                tmpFile.delete()
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { tmpFile.delete() }
+                    unregisterActiveTempFile(tmpFile)
+                }
             }
         }
 
@@ -552,12 +671,32 @@ object MediaDownloader {
         displayName: String,
         mimeType: String,
         onProgress: (DownloadState.Downloading) -> Unit,
+    ): DownloadState = downloadSingleStreamInternal(
+        client = HttpClients.downloadH1,
+        targetUrl = targetUrl,
+        headers = headers,
+        cookieHeader = cookieHeader,
+        displayName = displayName,
+        onProgress = onProgress,
+        openTarget = { openOutputStream(context, displayName, mimeType) },
+        markComplete = { target -> markMediaStoreComplete(context, target, mimeType) },
+    )
+
+    internal suspend fun downloadSingleStreamInternal(
+        client: OkHttpClient,
+        targetUrl: String,
+        headers: Map<String, String>,
+        cookieHeader: String?,
+        displayName: String,
+        onProgress: (DownloadState.Downloading) -> Unit,
+        openTarget: () -> OutputTarget?,
+        markComplete: (OutputTarget) -> Unit,
     ): DownloadState = withContext(Dispatchers.IO) {
         var target: OutputTarget? = null
         var completed = false
         try {
             val req = baseRequestBuilder(targetUrl, headers, cookieHeader).get().build()
-            executeCancellable(HttpClients.downloadH1, req) { resp ->
+            executeCancellable(client, req) { resp ->
                 if (!resp.isSuccessful) {
                     return@executeCancellable DownloadState.Failed("下载失败（HTTP ${resp.code}）")
                 }
@@ -579,7 +718,7 @@ object MediaDownloader {
                 mediaPrefixError(responsePrefix(body), ct)?.let {
                     return@executeCancellable DownloadState.Failed(it)
                 }
-                val outTarget = openOutputStream(context, displayName, mimeType)
+                val outTarget = openTarget()
                     ?: return@executeCancellable DownloadState.Failed("无法创建系统相册视频文件（请检查存储权限）")
                 target = outTarget
 
@@ -628,17 +767,20 @@ object MediaDownloader {
                     }
                 }
                 coroutineContext.ensureActive()
-                markMediaStoreComplete(context, outTarget, mimeType)
+                markComplete(outTarget)
                 completed = true
-                DownloadState.Saved(displayName = displayName, uriString = outTarget.uri.toString())
+                DownloadState.Saved(displayName = displayName, uriString = outTarget.uriString)
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
+            coroutineContext.ensureActive()
             DownloadState.Failed("网络下载失败：${e.message ?: "未知错误"}")
         } finally {
             if (!completed) {
-                target?.cleanup()
+                withContext(NonCancellable + Dispatchers.IO) {
+                    target?.cleanup?.invoke()
+                }
             }
         }
     }
@@ -648,6 +790,18 @@ object MediaDownloader {
         srcFile: File,
         displayName: String,
         mimeType: String,
+    ): DownloadState = saveTempFileToGalleryInternal(
+        srcFile = srcFile,
+        displayName = displayName,
+        openTarget = { openOutputStream(context, displayName, mimeType) },
+        markComplete = { target -> markMediaStoreComplete(context, target, mimeType) },
+    )
+
+    internal suspend fun saveTempFileToGalleryInternal(
+        srcFile: File,
+        displayName: String,
+        openTarget: () -> OutputTarget?,
+        markComplete: (OutputTarget) -> Unit,
     ): DownloadState {
         var target: OutputTarget? = null
         var completed = false
@@ -667,7 +821,7 @@ object MediaDownloader {
                 bytes.copyOf(count)
             }
             mediaPrefixError(prefix, null)?.let { return DownloadState.Failed(it) }
-            val outTarget = openOutputStream(context, displayName, mimeType)
+            val outTarget = openTarget()
                 ?: return DownloadState.Failed("无法创建系统相册视频文件（请检查存储权限）")
             target = outTarget
             outTarget.stream.use { os ->
@@ -682,28 +836,34 @@ object MediaDownloader {
                     os.flush()
                 }
             }
-            markMediaStoreComplete(context, outTarget, mimeType)
+            coroutineContext.ensureActive()
+            markComplete(outTarget)
             completed = true
-            DownloadState.Saved(displayName = displayName, uriString = outTarget.uri.toString())
+            DownloadState.Saved(displayName = displayName, uriString = outTarget.uriString)
         } catch (ce: CancellationException) {
             throw ce
         } catch (e: Exception) {
+            coroutineContext.ensureActive()
             DownloadState.Failed("写入相册失败：${e.message ?: "未知错误"}")
         } finally {
             if (!completed) {
-                target?.cleanup()
+                withContext(NonCancellable + Dispatchers.IO) {
+                    target?.cleanup?.invoke()
+                }
             }
         }
     }
 
     private fun markMediaStoreComplete(context: Context, target: OutputTarget, mimeType: String) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val uri = target.uri ?: throw IOException("系统相册未能完成文件发布")
             val doneValues = ContentValues().apply {
                 put(MediaStore.Video.Media.IS_PENDING, 0)
             }
-            if (context.contentResolver.update(target.uri, doneValues, null, null) != 1) {
+            if (context.contentResolver.update(uri, doneValues, null, null) != 1) {
                 throw IOException("系统相册未能完成文件发布")
             }
+            unregisterActivePendingUri(target.uriString)
         } else {
             target.legacyFile?.let { file ->
                 MediaScannerConnection.scanFile(context, arrayOf(file.absolutePath), arrayOf(mimeType), null)
@@ -711,9 +871,10 @@ object MediaDownloader {
         }
     }
 
-    private data class OutputTarget(
+    internal data class OutputTarget(
         val stream: OutputStream,
-        val uri: Uri,
+        val uri: Uri?,
+        val uriString: String = uri?.toString().orEmpty(),
         val legacyFile: File? = null,
         val cleanup: () -> Unit,
     )
@@ -724,29 +885,33 @@ object MediaDownloader {
                 val values = ContentValues().apply {
                     put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
                     put(MediaStore.Video.Media.MIME_TYPE, mimeType)
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/VideoExtractor")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/$GALLERY_SUBDIR")
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
                 val resolver = context.contentResolver
                 val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values) ?: return null
                 val stream = resolver.openOutputStream(uri) ?: run {
-                    resolver.delete(uri, null, null)
+                    runCatching { resolver.delete(uri, null, null) }
                     return null
                 }
-                OutputTarget(stream, uri) {
+                val uriStr = uri.toString()
+                registerActivePendingUri(uriStr)
+                OutputTarget(stream, uri, uriString = uriStr) {
                     runCatching { stream.close() }
                     runCatching { resolver.delete(uri, null, null) }
+                    unregisterActivePendingUri(uriStr)
                 }
             } else {
                 @Suppress("DEPRECATION")
                 val dir = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
-                    "VideoExtractor",
+                    GALLERY_SUBDIR,
                 )
                 if (!dir.exists()) dir.mkdirs()
                 val file = File(dir, displayName)
                 val stream = FileOutputStream(file)
-                OutputTarget(stream, Uri.fromFile(file), legacyFile = file) {
+                val uri = Uri.fromFile(file)
+                OutputTarget(stream, uri, uriString = uri.toString(), legacyFile = file) {
                     runCatching { stream.close() }
                     runCatching { file.delete() }
                 }
