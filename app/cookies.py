@@ -6,6 +6,8 @@ import logging
 import os
 import re
 import tempfile
+import threading
+from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -132,6 +134,17 @@ def ytdlp_cookie_opts(opts: CookieOpts | None = None) -> dict:
     return out
 
 
+_COOKIE_CACHE_MAX = 64
+_COOKIE_CACHE_LOCK = threading.Lock()
+_ParsedCookie = tuple[str, str, str, bool, str, bool, int | None, bool]
+_CookieFingerprint = tuple[int, int, int, int, int]
+_COOKIE_CACHE: OrderedDict[str, tuple[_CookieFingerprint, tuple[_ParsedCookie, ...]]] = OrderedDict()
+
+
+def _cookie_fingerprint(stat: os.stat_result) -> _CookieFingerprint:
+    return stat.st_dev, stat.st_ino, stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size
+
+
 def _strict_cookie_jar() -> CookieJar:
     return CookieJar(policy=DefaultCookiePolicy(
         strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain,
@@ -172,21 +185,9 @@ def _clone_cookie(cookie: Cookie) -> Cookie | None:
     )
 
 
-def httpx_cookie_jar(
-    opts: CookieOpts | None = None,
-    domains: tuple[str, ...] | None = None,
-) -> CookieJar:
-    """Load file cookies with their scope intact; browser extraction stays yt-dlp-only."""
-    jar = _strict_cookie_jar()
-    opts = opts or current()
-    if not opts.cookiefile:
-        return jar
-    try:
-        with Path(opts.cookiefile).open("rb") as cookie_file:
-            data = cookie_file.read(MAX_COOKIE_FILE_BYTES + 1)
-    except OSError:
-        return jar
+def _parse_netscape_cookies(data: bytes) -> tuple[_ParsedCookie, ...]:
     _validate_cookie_data(data)
+    parsed: list[_ParsedCookie] = []
     for raw in data.decode("utf-8", errors="replace").lstrip("\ufeff").splitlines():
         http_only = raw.startswith("#HttpOnly_")
         line = raw[len("#HttpOnly_") :] if http_only else raw
@@ -202,19 +203,68 @@ def httpx_cookie_jar(
                 or include_subdomains not in {"TRUE", "FALSE"}
                 or secure not in {"TRUE", "FALSE"}):
             continue
-        if domains is not None and not _domain_matches(domain, domains):
-            continue
         try:
             # Netscape exports commonly use zero (or an empty field) for sessions.
             expiry = None if expires in {"", "0"} else int(expires)
         except ValueError:
             continue
-        domain_cookie = include_subdomains == "TRUE"
+        parsed.append((
+            name,
+            value,
+            domain,
+            include_subdomains == "TRUE",
+            path,
+            secure == "TRUE",
+            expiry,
+            http_only,
+        ))
+    return tuple(parsed)
+
+
+def httpx_cookie_jar(
+    opts: CookieOpts | None = None,
+    domains: tuple[str, ...] | None = None,
+) -> CookieJar:
+    """Load file cookies with their scope intact; browser extraction stays yt-dlp-only."""
+    jar = _strict_cookie_jar()
+    opts = opts or current()
+    if not opts.cookiefile:
+        return jar
+    try:
+        resolved = str(Path(opts.cookiefile).resolve())
+        with open(resolved, "rb") as cookie_file:
+            fingerprint = _cookie_fingerprint(os.fstat(cookie_file.fileno()))
+            with _COOKIE_CACHE_LOCK:
+                cached = _COOKIE_CACHE.get(resolved)
+                if cached is not None and cached[0] == fingerprint:
+                    _COOKIE_CACHE.move_to_end(resolved)
+                    entries = cached[1]
+                else:
+                    entries = None
+            if entries is None:
+                data = cookie_file.read(MAX_COOKIE_FILE_BYTES + 1)
+                stable = fingerprint == _cookie_fingerprint(os.fstat(cookie_file.fileno()))
+    except OSError:
+        return jar
+
+    if entries is None:
+        if not stable:
+            return jar
+        entries = _parse_netscape_cookies(data)
+        with _COOKIE_CACHE_LOCK:
+            _COOKIE_CACHE[resolved] = (fingerprint, entries)
+            _COOKIE_CACHE.move_to_end(resolved)
+            while len(_COOKIE_CACHE) > _COOKIE_CACHE_MAX:
+                _COOKIE_CACHE.popitem(last=False)
+
+    for name, value, domain, domain_cookie, path, secure, expiry, http_only in entries:
+        if domains is not None and not _domain_matches(domain, domains):
+            continue
         jar.set_cookie(Cookie(
             version=0, name=name, value=value, port=None, port_specified=False,
             domain=("." if domain_cookie else "") + domain,
             domain_specified=domain_cookie, domain_initial_dot=domain_cookie,
-            path=path, path_specified=True, secure=secure == "TRUE",
+            path=path, path_specified=True, secure=secure,
             expires=expiry, discard=expiry is None, comment=None, comment_url=None,
             rest={"HttpOnly": None} if http_only else {},
         ))
