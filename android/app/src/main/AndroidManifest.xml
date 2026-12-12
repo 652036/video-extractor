@@ -20,6 +20,8 @@
         android:theme="@style/Theme.VideoExtractor"
         android:usesCleartextTraffic="false">
 
+        <profileable android:shell="true" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"

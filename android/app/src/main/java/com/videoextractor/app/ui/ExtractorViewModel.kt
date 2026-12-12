@@ -4,6 +4,7 @@ import android.app.Application
 import android.webkit.CookieManager
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.videoextractor.app.BuildConfig
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.download.DownloadBus
 import com.videoextractor.app.download.DownloadService
@@ -75,6 +76,21 @@ class ExtractorViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun enablePreview() {
         _state.update { it.copy(previewEnabled = true) }
+    }
+
+    internal fun loadBenchmarkFixture(video: ExtractedVideo) {
+        if (!BuildConfig.ALLOW_LOOPBACK_FIXTURES) return
+        parseJob?.cancel()
+        _state.update {
+            it.copy(
+                inputText = video.directUrl,
+                isParsing = false,
+                stageMessage = "",
+                elapsedSeconds = 0.0,
+                result = ExtractResult.Success(video),
+                previewEnabled = false,
+            )
+        }
     }
 
     fun clearInput() {
