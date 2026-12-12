@@ -673,12 +673,14 @@ internal const val PREVIEW_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 1_000
 internal data class PreviewPlaybackKey(
     val directUrl: String,
     val isHls: Boolean,
+    val isDash: Boolean,
     val headers: Map<String, String>,
 )
 
 internal fun ExtractedVideo.toPreviewPlaybackKey(): PreviewPlaybackKey = PreviewPlaybackKey(
     directUrl = directUrl,
     isHls = isHls,
+    isDash = isDash,
     headers = headers.filterKeys { !it.equals("Cookie", ignoreCase = true) },
 )
 
@@ -703,10 +705,10 @@ private fun VideoPreviewPlayer(
     val lifecycleOwner = LocalLifecycleOwner.current
     val playbackKey = video.toPreviewPlaybackKey()
     val latestDownloadUnavailableReason by rememberUpdatedState(video.downloadUnavailableReason)
-    var playbackError by remember(playbackKey.directUrl) { mutableStateOf<String?>(null) }
+    var playbackError by remember(playbackKey) { mutableStateOf<String?>(null) }
 
     val player = remember(playbackKey) {
-        val dataSourceFactory = OkHttpDataSource.Factory(HttpClients.playback)
+        val dataSourceFactory = OkHttpDataSource.Factory(HttpClients.playback(playbackKey.directUrl))
             .setDefaultRequestProperties(playbackKey.headers)
         ExoPlayer.Builder(context)
             .setLoadControl(buildPreviewLoadControl())
@@ -720,7 +722,10 @@ private fun VideoPreviewPlayer(
                     }
                 })
                 val mediaItem = MediaItem.Builder().setUri(playbackKey.directUrl).apply {
-                    if (playbackKey.isHls) setMimeType("application/x-mpegURL")
+                    when {
+                        playbackKey.isDash -> setMimeType("application/dash+xml")
+                        playbackKey.isHls -> setMimeType("application/x-mpegURL")
+                    }
                 }.build()
                 setMediaItem(mediaItem)
                 prepare()

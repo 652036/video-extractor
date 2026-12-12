@@ -94,6 +94,27 @@ class WebViewCookieScopingTest {
         .build()
 
     @Test
+    fun playbackCookiesAreScopedToEachResourceOnTheInitialMediaOrigin() {
+        val initial = "https://media.example/manifest.mpd"
+        cm.setHostOnlyCookie("media.example", "media=allowed", "/segments")
+        cm.setHostOnlyCookie("other.example", "other=private")
+        val matching = Request.Builder()
+            .url("https://media.example/segments/chunk.m4s")
+            .header("Cookie", "old=stale")
+            .build()
+        val unrelated = matching.newBuilder()
+            .url("https://other.example/chunk.m4s")
+            .header("Authorization", "Bearer test")
+            .header("Referer", "https://media.example/private")
+            .build()
+        assertEquals("media=allowed", HttpClients.scopedPlaybackRequest(matching, initial).header("Cookie"))
+        val foreignRequest = HttpClients.scopedPlaybackRequest(unrelated, initial)
+        assertNull(foreignRequest.header("Cookie"))
+        assertNull(foreignRequest.header("Authorization"))
+        assertNull(foreignRequest.header("Referer"))
+    }
+
+    @Test
     fun xianyuDoesNotLeakWwwOrH5HostOnlyCookiesToMtopEndpoint() {
         cm.setHostOnlyCookie("www.goofish.com", "HOST_ONLY_GOOFISH_WWW=marker_www")
         cm.setHostOnlyCookie("h5.m.goofish.com", "HOST_ONLY_GOOFISH_H5=marker_h5")
