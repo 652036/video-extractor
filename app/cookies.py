@@ -13,6 +13,7 @@ from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from pathlib import Path
 
 from .config import BROWSER_CHOICES, COOKIE_UPLOAD_DIR, COOKIES_FILE, COOKIES_FROM_BROWSER
+from .redaction import redact_exception, redact_text
 
 log = logging.getLogger("video_extractor")
 
@@ -35,13 +36,13 @@ class CookieOpts:
     def from_env(cls) -> CookieOpts:
         path = COOKIES_FILE
         if path and not Path(path).is_file():
-            log.warning("VIDEO_EXTRACTOR_COOKIES path missing: %s", path)
+            log.warning("VIDEO_EXTRACTOR_COOKIES path missing or unreadable")
             path = None
         browser = COOKIES_FROM_BROWSER
         if browser:
             err = validate_browser(browser)
             if err:
-                log.warning("ignore COOKIES_FROM_BROWSER: %s", err)
+                log.warning("ignore COOKIES_FROM_BROWSER: %s", redact_text(err, max_len=120))
                 browser = None
         return cls(cookiefile=path, cookies_from_browser=browser)
 
@@ -131,34 +132,52 @@ def ytdlp_cookie_opts(opts: CookieOpts | None = None) -> dict:
     return out
 
 
-def httpx_cookie_dict(opts: CookieOpts | None = None) -> dict[str, str]:
-    """Name->value from a Netscape file only. Browser extract is yt-dlp-only."""
-    opts = opts or current()
-    if not opts.cookiefile:
-        return {}
-    out: dict[str, str] = {}
-    try:
-        text = Path(opts.cookiefile).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return {}
-    for raw in text.splitlines():
-        line = raw[len("#HttpOnly_") :] if raw.startswith("#HttpOnly_") else raw
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split("\t")
-        if len(parts) < 7:
-            continue
-        name, value = parts[5], parts[6]
-        if name:
-            out[name] = value
-    return out
-
-
-def httpx_cookie_jar(opts: CookieOpts | None = None) -> CookieJar:
-    """Load file cookies with their scope intact; browser extraction stays yt-dlp-only."""
-    jar = CookieJar(policy=DefaultCookiePolicy(
+def _strict_cookie_jar() -> CookieJar:
+    return CookieJar(policy=DefaultCookiePolicy(
         strict_ns_domain=DefaultCookiePolicy.DomainStrictNonDomain,
     ))
+
+
+def _is_http_only(cookie: Cookie) -> bool:
+    rest = getattr(cookie, "_rest", None) or {}
+    return any(str(k).lower() == "httponly" for k in rest)
+
+
+def _clone_cookie(cookie: Cookie) -> Cookie | None:
+    name = (cookie.name or "").strip()
+    raw_domain = (cookie.domain or "").strip().lower()
+    host = raw_domain.lstrip(".")
+    path = cookie.path or "/"
+    if not name or not host or not path.startswith("/"):
+        return None
+    domain_cookie = bool(cookie.domain_specified and raw_domain.startswith("."))
+    expires = cookie.expires
+    return Cookie(
+        version=0,
+        name=name,
+        value=cookie.value or "",
+        port=None,
+        port_specified=False,
+        domain=("." if domain_cookie else "") + host,
+        domain_specified=domain_cookie,
+        domain_initial_dot=domain_cookie,
+        path=path,
+        path_specified=True,
+        secure=bool(cookie.secure),
+        expires=expires,
+        discard=expires is None,
+        comment=None,
+        comment_url=None,
+        rest={"HttpOnly": None} if _is_http_only(cookie) else {},
+    )
+
+
+def httpx_cookie_jar(
+    opts: CookieOpts | None = None,
+    domains: tuple[str, ...] | None = None,
+) -> CookieJar:
+    """Load file cookies with their scope intact; browser extraction stays yt-dlp-only."""
+    jar = _strict_cookie_jar()
     opts = opts or current()
     if not opts.cookiefile:
         return jar
@@ -182,6 +201,8 @@ def httpx_cookie_jar(opts: CookieOpts | None = None) -> CookieJar:
         if (not domain or not name or not path.startswith("/")
                 or include_subdomains not in {"TRUE", "FALSE"}
                 or secure not in {"TRUE", "FALSE"}):
+            continue
+        if domains is not None and not _domain_matches(domain, domains):
             continue
         try:
             # Netscape exports commonly use zero (or an empty field) for sessions.
@@ -208,39 +229,19 @@ def _domain_matches(cookie_domain: str, suffixes: tuple[str, ...]) -> bool:
     return any(host == s or host.endswith("." + s) for s in suffixes)
 
 
-def cookies_for_domains(domains: tuple[str, ...], opts: CookieOpts | None = None) -> list[dict]:
-    """Load structured cookies ({name, value, domain, path}) matching domain suffixes.
-
-    Supports both Netscape cookiefile and local cookies_from_browser (via yt-dlp).
-    """
+def cookie_jar_for_domains(domains: tuple[str, ...], opts: CookieOpts | None = None) -> CookieJar:
+    """Load a domain-filtered strict CookieJar from Netscape file or local browser."""
     opts = opts or current()
-    out: list[dict] = []
-    seen: set[tuple[str, str, str]] = set()
-
-    def push(name: str, value: str, domain: str, path: str = "/") -> None:
-        if not name or not _domain_matches(domain, domains):
-            return
-        key = (domain.lower(), path or "/", name)
-        if key in seen:
-            return
-        seen.add(key)
-        out.append({"name": name, "value": value, "domain": domain, "path": path or "/"})
+    jar = _strict_cookie_jar()
 
     if opts.cookiefile:
         try:
-            text = Path(opts.cookiefile).read_text(encoding="utf-8", errors="replace")
-            for raw in text.splitlines():
-                line = raw[len("#HttpOnly_") :] if raw.startswith("#HttpOnly_") else raw
-                if not line or line.startswith("#"):
-                    continue
-                parts = line.split("\t")
-                if len(parts) < 7:
-                    continue
-                push(parts[5], parts[6], parts[0], parts[2])
-        except OSError:
-            pass
+            jar = httpx_cookie_jar(opts, domains=domains)
+        except ValueError as exc:
+            log.warning("ignore invalid cookiefile: %s", redact_exception(exc))
+            jar = _strict_cookie_jar()
 
-    if not out and opts.cookies_from_browser:
+    if len(jar) == 0 and opts.cookies_from_browser:
         try:
             from yt_dlp.cookies import extract_cookies_from_browser
 
@@ -250,10 +251,58 @@ def cookies_for_domains(domains: tuple[str, ...], opts: CookieOpts | None = None
             keyring = spec[2] if len(spec) > 2 else None
             container = spec[3] if len(spec) > 3 else None
             if browser_name:
-                jar = extract_cookies_from_browser(browser_name, profile=profile, keyring=keyring, container=container)
-                for c in jar:
-                    push(c.name, c.value or "", c.domain or "", c.path or "/")
+                browser_jar = extract_cookies_from_browser(
+                    browser_name, profile=profile, keyring=keyring, container=container,
+                )
+                browser_jar.clear_expired_cookies()
+                for c in browser_jar:
+                    if c.is_expired() or not _domain_matches(c.domain or "", domains):
+                        continue
+                    cloned = _clone_cookie(c)
+                    if cloned is not None:
+                        jar.set_cookie(cloned)
+                jar.clear_expired_cookies()
         except Exception as exc:
-            log.info("cookies_from_browser extract skip: %s", str(exc)[:120])
+            log.info("cookies_from_browser extract skip: %s", redact_exception(exc))
 
+    return jar
+
+
+def cookie_jar_to_dicts(jar: CookieJar) -> list[dict]:
+    """Serialize non-expired CookieJar entries while preserving scope and security flags."""
+    jar.clear_expired_cookies()
+    out: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+    for c in jar:
+        if c.is_expired():
+            continue
+        raw_domain = (c.domain or "").strip().lower()
+        host = raw_domain.lstrip(".")
+        path = c.path or "/"
+        if not c.name or not host or not path.startswith("/"):
+            continue
+        host_only = not (c.domain_specified and raw_domain.startswith("."))
+        domain = host if host_only else f".{host}"
+        key = (domain, path, c.name)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "name": c.name,
+            "value": c.value or "",
+            "domain": domain,
+            "path": path,
+            "hostOnly": host_only,
+            "secure": bool(c.secure),
+            "httpOnly": _is_http_only(c),
+            "expires": c.expires,
+        })
     return out
+
+
+def cookies_for_domains(domains: tuple[str, ...], opts: CookieOpts | None = None) -> list[dict]:
+    """Load structured cookies matching domain suffixes with security metadata intact.
+
+    Supports both Netscape cookiefile and local cookies_from_browser (via yt-dlp).
+    """
+    return cookie_jar_to_dicts(cookie_jar_for_domains(domains, opts))

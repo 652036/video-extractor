@@ -8,12 +8,12 @@ from contextlib import suppress
 import logging
 from pathlib import Path
 import shutil
-import time
 from urllib.parse import quote
 
+import anyio
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
@@ -27,6 +27,8 @@ from .config import (
     DOWNLOAD_TIMEOUT,
     MAX_DOWNLOAD_BYTES,
     STATIC_DIR,
+    get_allowed_hosts,
+    parse_host_header,
 )
 from .cookies import (
     CookieOpts,
@@ -37,11 +39,13 @@ from .cookies import (
     save_uploaded_cookies,
     validate_browser,
 )
-from .download import cleanup_job_artifacts, materialize
+from .download import DownloadLimitExceeded, DownloadTimedOut, cleanup_job_artifacts, materialize
 from .extract import engines_status, extract_media, normalize_input
 from .jobs import STORE
 from .network import blocked_result_url
+from .preview import ManagedStreamingResponse, stream_local_file
 from .preview import close_client as close_preview_client, router as preview_router
+from .redaction import redact_exception, redact_text
 from .resources import (
     DOWNLOAD_PROCESS_WORK,
     DOWNLOAD_RATE,
@@ -111,14 +115,14 @@ class _ParseBodyLimitMiddleware:
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
-    STORE.cleanup()
-    STORE.cleanup_orphans()
+    await asyncio.to_thread(STORE.cleanup)
+    await asyncio.to_thread(STORE.cleanup_orphans)
 
     async def cleanup_loop() -> None:
         while True:
             await asyncio.sleep(CLEANUP_INTERVAL)
-            STORE.cleanup()
-            STORE.cleanup_orphans()
+            await asyncio.to_thread(STORE.cleanup)
+            await asyncio.to_thread(STORE.cleanup_orphans)
 
     cleanup_task = asyncio.create_task(cleanup_loop(), name="job-cleanup")
     try:
@@ -129,7 +133,7 @@ async def _lifespan(_app: FastAPI):
             await cleanup_task
         await close_preview_client()
         STORE.close()
-        STORE.cleanup_orphans()
+        await asyncio.to_thread(STORE.cleanup_orphans)
 
 
 app = FastAPI(title="公开视频提取 · video-extractor", version=__version__, docs_url="/api/docs", lifespan=_lifespan)
@@ -148,15 +152,57 @@ app.add_middleware(
 app.include_router(preview_router)
 
 
+class _TrustedHostMiddleware:
+    """Reject requests whose Host header is missing, malformed, or not allowlisted."""
+
+    def __init__(self, app: FastAPI):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        scope_type = scope.get("type")
+        if scope_type not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+
+        host_values = [
+            value.decode("latin-1")
+            for name, value in scope.get("headers", ())
+            if name == b"host"
+        ]
+        host_name = parse_host_header(host_values[0]) if len(host_values) == 1 else None
+        if not host_name or host_name not in get_allowed_hosts():
+            if scope_type == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            await JSONResponse({"ok": False, "error": "不允许的 Host"}, status_code=400)(
+                scope, receive, send
+            )
+            return
+
+        await self.app(scope, receive, send)
+
+
 @app.middleware("http")
 async def reject_cross_origin_work(request: Request, call_next):
     if request.url.path in {"/api/parse", "/api/download", "/api/preview"}:
-        origin = request.headers.get("origin")
-        host = request.headers.get("host")
-        same_origin = f"{request.url.scheme}://{host}" if host else None
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return JSONResponse({"ok": False, "error": "不允许跨站提交任务"}, status_code=403)
+        origin = (request.headers.get("origin") or "").strip().lower()
+        host = (request.headers.get("host") or "").strip()
+        host_name = parse_host_header(host)
+        allowed_hosts = get_allowed_hosts()
+        same_origin = (
+            f"{request.url.scheme}://{host.lower()}"
+            if host and host_name and host_name in allowed_hosts
+            else None
+        )
         if origin and origin not in _TRUSTED_UI_ORIGINS and origin != same_origin:
             return JSONResponse({"ok": False, "error": "不允许跨站提交任务"}, status_code=403)
     return await call_next(request)
+
+
+app.add_middleware(_TrustedHostMiddleware)
 
 
 class ParseBody(BaseModel):
@@ -233,7 +279,7 @@ async def _parse_core(url_text: str, opts: CookieOpts, uploaded_path: str | None
     if not result.get("ok"):
         _unlink_quiet(uploaded_path)
         return _empty_fail(
-            result.get("error") or "解析失败",
+            redact_text(result.get("error") or "解析失败", max_len=400),
             needs_cookie=bool(result.get("needs_cookie")),
             hint=result.get("hint"),
             platform=result.get("platform"),
@@ -349,7 +395,7 @@ async def _parse_request(request: Request):
         )
     except ValueError as exc:
         _unlink_quiet(uploaded_path)
-        return _empty_fail(str(exc))
+        return _empty_fail(redact_text(str(exc), max_len=400))
 
 
 @app.post("/api/parse")
@@ -402,13 +448,34 @@ async def download(request: Request, job: str = Query(..., min_length=8, max_len
         cleanup_job_artifacts(item)
         transfer_lease.release()
         raise
+    except DownloadTimedOut as exc:
+        cleanup_job_artifacts(item)
+        transfer_lease.release()
+        log.warning("download timed out job=%s error_type=%s", item.id, redact_exception(exc))
+        raise HTTPException(504, "下载超时") from exc
+    except DownloadLimitExceeded as exc:
+        cleanup_job_artifacts(item)
+        transfer_lease.release()
+        log.warning("download limit exceeded job=%s error_type=%s", item.id, redact_exception(exc))
+        raise HTTPException(502, "下载失败：文件过大或存储空间不足") from exc
     except Exception as exc:
         cleanup_job_artifacts(item)
         transfer_lease.release()
-        raise HTTPException(502, f"下载失败：{exc}") from exc
+        msg = str(exc)
+        if msg.startswith("DownloadTimedOut:") or "下载超时" in msg:
+            log.warning("download timed out job=%s error_type=%s", item.id, redact_exception(exc))
+            raise HTTPException(504, "下载超时") from exc
+        if msg.startswith("DownloadLimitExceeded:") or "文件过大" in msg or "容量上限" in msg or "空间不足" in msg:
+            log.warning("download limit exceeded job=%s error_type=%s", item.id, redact_exception(exc))
+            raise HTTPException(502, "下载失败：文件过大或存储空间不足") from exc
+        if msg.startswith("ResourceBusy:"):
+            log.warning("download busy job=%s error_type=%s", item.id, redact_exception(exc))
+            raise HTTPException(429, "服务繁忙，请稍后重试") from exc
+        log.warning("download failed job=%s error_type=%s", item.id, redact_exception(exc))
+        raise HTTPException(502, "下载失败") from exc
     filename = sanitize_filename(item.title) + "." + (path.suffix.lstrip(".") or item.ext or "mp4")
     try:
-        return _download_response(path, filename, request.headers.get("range"), transfer_lease)
+        return await _download_response(path, filename, request.headers.get("range"), transfer_lease)
     except ValueError as exc:
         transfer_lease.release()
         raise HTTPException(416, str(exc)) from exc
@@ -417,11 +484,14 @@ async def download(request: Request, job: str = Query(..., min_length=8, max_len
         raise
 
 
-def _download_response(path: Path, filename: str, raw_range: str | None, lease):
-    total = path.stat().st_size
+async def _download_response(path: Path, filename: str, raw_range: str | None, lease):
+    total = (await anyio.to_thread.run_sync(path.stat)).st_size
     if total <= 0 or total > MAX_DOWNLOAD_BYTES:
         raise ValueError("下载文件大小无效")
-    start, end = _download_range(raw_range, total)
+    try:
+        start, end = _download_range(raw_range, total)
+    except ValueError as exc:
+        raise HTTPException(416, str(exc), headers={"Content-Range": f"bytes */{total}"}) from exc
     length = end - start + 1
     partial = raw_range is not None
     headers = {
@@ -433,23 +503,8 @@ def _download_response(path: Path, filename: str, raw_range: str | None, lease):
         headers["Content-Range"] = f"bytes {start}-{end}/{total}"
     media = "video/mp4" if path.suffix.lower() in {".mp4", ".m4v"} else "application/octet-stream"
 
-    async def body():
-        deadline = time.monotonic() + DOWNLOAD_RESPONSE_TIMEOUT
-        remaining = length
-        try:
-            with path.open("rb") as fh:
-                fh.seek(start)
-                while remaining > 0 and time.monotonic() < deadline:
-                    chunk = fh.read(min(64 * 1024, remaining))
-                    if not chunk:
-                        break
-                    remaining -= len(chunk)
-                    yield chunk
-        finally:
-            lease.release()
-
-    return StreamingResponse(
-        body(),
+    return ManagedStreamingResponse(
+        stream_local_file(path, start, length, DOWNLOAD_RESPONSE_TIMEOUT, lease),
         status_code=206 if partial else 200,
         media_type=media,
         headers=headers,

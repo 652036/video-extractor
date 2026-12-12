@@ -1,15 +1,20 @@
 package com.videoextractor.app
 
+import android.webkit.JavascriptInterface
 import com.videoextractor.app.engine.DouyinExtractor
 import com.videoextractor.app.engine.FacebookExtractor
 import com.videoextractor.app.engine.InstagramExtractor
 import com.videoextractor.app.engine.KuaishouExtractor
+import com.videoextractor.app.engine.SniffHelper
 import com.videoextractor.app.engine.TikTokExtractor
+import com.videoextractor.app.engine.WebViewSniffer
 import com.videoextractor.app.engine.XTwitterExtractor
+import com.videoextractor.app.engine.XianyuExtractor
 import com.videoextractor.app.engine.XiaohongshuExtractor
 import com.videoextractor.app.model.ExtractResult
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -238,5 +243,83 @@ class TargetIdentityTest {
         assertEquals(rightUrl, direct(XTwitterExtractor.parseFxTwitterPayload(payload, page)))
         payload.getJSONObject("tweet").getJSONObject("media").remove("all")
         assertNull(XTwitterExtractor.parseFxTwitterPayload(payload, page))
+    }
+
+    @Test
+    fun xianyuDetailRejectsMismatchedOrMissingItemIdAndAcceptsMatchingIdField() {
+        val initialUrl = "https://h5.m.goofish.com/item?id=111111111"
+        val mismatchedDetailJson = JSONObject(
+            """{
+              "data": { "itemDO": { "itemId": "999999999", "title": "Spoofed",
+                "videoPlayInfo": { "playUrl": "https://cdn.example.invalid/spoof.mp4" } } }
+            }"""
+        )
+        assertNull(XianyuExtractor.parseDetailPayload(mismatchedDetailJson, initialUrl).result)
+        assertNull(SniffHelper.parseXianyuDetailForTarget(mismatchedDetailJson, initialUrl))
+
+        val missingIdJson = JSONObject(
+            """{
+              "data": { "itemDO": { "itemId": null, "title": "No ID",
+                "videoPlayInfo": { "playUrl": "https://cdn.example.invalid/noid.mp4" } } }
+            }"""
+        )
+        assertNull(XianyuExtractor.parseDetailPayload(missingIdJson, initialUrl).result)
+        assertNull(SniffHelper.parseXianyuDetailForTarget(missingIdJson, initialUrl))
+
+        val matchingIdAliasJson = JSONObject(
+            """{
+              "data": { "itemDo": { "id": "111111111", "title": "Requested Listing",
+                "videoPlayInfo": { "playUrl": "$rightUrl" } } }
+            }"""
+        )
+        assertEquals(rightUrl, direct(XianyuExtractor.parseDetailPayload(matchingIdAliasJson, initialUrl).result))
+        assertEquals(rightUrl, direct(SniffHelper.parseXianyuDetailForTarget(matchingIdAliasJson, initialUrl)))
+        assertTrue(SniffHelper.requiresStructuredTarget(initialUrl))
+    }
+
+    @Test
+    fun webViewBridgeIsScopedToMainFrameTrustedOriginsWithoutJavascriptInterface() {
+        val bridgeClass = runCatching { Class.forName("com.videoextractor.app.engine.SnifferJsBridge") }.getOrNull()
+        assertNull("SnifferJsBridge should not be present", bridgeClass)
+        assertFalse(
+            WebViewSniffer::class.java.declaredMethods.any {
+                it.isAnnotationPresent(JavascriptInterface::class.java)
+            }
+        )
+
+        assertTrue(SniffHelper.HOOK_JS.contains("if (window !== window.top) return;"))
+        assertFalse(SniffHelper.HOOK_JS.contains("VEBridge"))
+        assertTrue(SniffHelper.HOOK_JS.contains(SniffHelper.BRIDGE_CHANNEL_NAME))
+
+        val xianyuUrl = "https://h5.m.goofish.com/item?id=111111111"
+        val xianyuOrigins = SniffHelper.allowedBridgeOrigins(xianyuUrl)
+        assertTrue(xianyuOrigins.isNotEmpty())
+        assertFalse("*" in xianyuOrigins)
+        assertTrue(SniffHelper.isTrustedBridgeOrigin(xianyuUrl, "https://h5.m.goofish.com"))
+        assertTrue(SniffHelper.isTrustedBridgeOrigin(xianyuUrl, "https://www.goofish.com/item?id=111111111"))
+        assertFalse(SniffHelper.isTrustedBridgeOrigin(xianyuUrl, "https://passport.goofish.com"))
+        assertFalse(SniffHelper.isTrustedBridgeOrigin(xianyuUrl, "https://evil.example.com"))
+        assertFalse(SniffHelper.isTrustedBridgeOrigin(xianyuUrl, "https://goofish.com.evil.example"))
+        assertFalse(SniffHelper.isTrustedBridgeOrigin(xianyuUrl, "https://h5.m.goofish.com@evil.example"))
+        assertFalse(SniffHelper.isTrustedBridgeOrigin(xianyuUrl, "http://h5.m.goofish.com"))
+        assertFalse(SniffHelper.isTrustedBridgeOrigin(xianyuUrl, "https://h5.m.goofish.com:8443"))
+
+        val genericUrl = "https://media.example.com/watch/1"
+        assertEquals(setOf("https://media.example.com"), SniffHelper.allowedBridgeOrigins(genericUrl))
+        assertTrue(SniffHelper.isTrustedBridgeOrigin(genericUrl, "https://media.example.com/watch/1"))
+        assertFalse(SniffHelper.isTrustedBridgeOrigin(genericUrl, "https://other.example.com"))
+        assertTrue(SniffHelper.allowedBridgeOrigins("http://media.example.com/watch/1").isEmpty())
+
+        assertEquals(
+            "mtop" to """{"ok":true}""",
+            SniffHelper.parseBridgeMessage("""{"type":"mtop","value":"{\"ok\":true}"}"""),
+        )
+        assertNull(SniffHelper.parseBridgeMessage("""{"type":"unknown","value":"x"}"""))
+        assertNull(SniffHelper.parseBridgeMessage("""{"type":"video","value":""}"""))
+
+        val drained = SniffHelper.parseDrainedBridgeMessages(
+            JSONObject.quote("""[{"type":"video","value":"$rightUrl"},{"type":"bad","value":"x"}]"""),
+        )
+        assertEquals(listOf("video" to rightUrl), drained)
     }
 }
