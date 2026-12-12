@@ -11,7 +11,7 @@ from pathlib import Path
 from ..cookies import current
 from ..util import looks_like_login_error, platform_of
 
-VIDEO_EXTS = {"mp4", "webm", "mkv", "mov", "flv", "ts", "m4a", "m4v", "ogg", "ogv"}
+VIDEO_EXTS = {"mp4", "webm", "mkv", "mov", "flv", "ts", "m4v", "ogg", "ogv"}
 
 
 def _youget_bin() -> list[str]:
@@ -103,13 +103,14 @@ class YouGetEngine:
         src = best.get("src") or []
         if isinstance(src, str):
             src = [src]
-        direct = src[0] if src else None
+        multi_part = len(src) > 1
+        direct = None if multi_part else (src[0] if src else None)
         ext = str(best.get("container") or "mp4").lstrip(".").lower()
         if ext not in VIDEO_EXTS:
             return {"ok": False, "error": f"you-get 未找到视频流（得到 {ext}）"}
         size = best.get("size")
         site = data.get("site") or data.get("extractor")
-        return {
+        result = {
             "ok": True,
             "title": title,
             "ext": ext,
@@ -119,9 +120,12 @@ class YouGetEngine:
             "extractor_key": site,
             "platform": platform_of(url, site),
             "direct_url": direct,
-            "needs_merge": len(src) > 1 or not direct,
+            "needs_merge": multi_part or not direct,
             "page_url": url,
         }
+        if multi_part:
+            result["preview_available"] = False
+        return result
 
     def download_to(self, url: str, dest_dir: str, filename: str) -> str | None:
         proc = subprocess.run(

@@ -6,6 +6,7 @@ import asyncio
 from collections import deque
 import multiprocessing
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -48,9 +49,20 @@ def _sleep_until_cancelled():
 
 
 def _spawn_grandchild_and_sleep(pid_file: str):
-    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-    Path(pid_file).write_text(str(proc.pid), encoding="utf-8")
-    time.sleep(30)
+    code = (
+        "import os, signal, sys, time; "
+        "from pathlib import Path; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8'); "
+        "time.sleep(30)"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", code, pid_file])
+    try:
+        proc.wait()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 def _return_with_lingering_thread():
@@ -220,31 +232,43 @@ def test_timeout_hard_kills_process_group_and_releases_slot(tmp_path):
     assert worker._limiter.active == 0
     assert len(worker._idle) == 0
     assert {child.pid for child in multiprocessing.active_children()} <= existing_children
-    if pid_file.is_file():
-        grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
-        deadline = time.monotonic() + 1.0
-        while time.monotonic() < deadline:
-            try:
-                os.kill(grandchild_pid, 0)
-            except ProcessLookupError:
-                break
-            time.sleep(0.02)
-        with pytest.raises(ProcessLookupError):
+    grandchild_pid = int(pid_file.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 1.0
+    while True:
+        try:
             os.kill(grandchild_pid, 0)
+        except ProcessLookupError:
+            break
+        # A container PID 1 may not reap an orphaned zombie. It cannot run or hold resources
+        # from the request; a live child (including one ignoring SIGTERM) must fail the test.
+        if sys.platform.startswith("linux"):
+            try:
+                state = Path(f"/proc/{grandchild_pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except FileNotFoundError:
+                break
+            if state == "Z":
+                break
+        if time.monotonic() >= deadline:
+            try:
+                os.kill(grandchild_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            pytest.fail("download worker left a live descendant")
+        time.sleep(0.02)
 
 
 class _ScriptedContext:
     """Control exit/pipe ordering that OS scheduling otherwise makes intermittent."""
 
-    def __init__(self, *, exit_after_poll=False, dirty=False):
+    def __init__(self, *, exit_with_result=False, dirty=False):
         self.messages = deque([("ready", None), ("result", {"ok": True}, dirty)])
-        self.exit_after_poll = exit_after_poll
+        self.exit_with_result = exit_with_result
         self.closed = False
         self.joined = False
         self.sent = []
         self.process = SimpleNamespace(
             pid=None,
-            exitcode=None if exit_after_poll else 0,
+            exitcode=None if exit_with_result else 0,
             start=lambda: None,
             join=self.join,
             is_alive=lambda: self.process.exitcode is None,
@@ -260,16 +284,11 @@ class _ScriptedContext:
     def send(self, payload):
         self.sent.append(payload)
 
-    def poll(self, timeout=0.0):
-        if self.exit_after_poll and len(self.messages) == 1:
-            # The child sends its result and exits just after poll saw no data.
-            self.exit_after_poll = False
-            self.process.exitcode = 0
-            return False
-        return True  # Data and EOF both make a real Connection readable.
-
     def recv(self):
         if self.messages:
+            if self.exit_with_result and len(self.messages) == 1:
+                # The child can exit without the parent observing process liveness before the result.
+                self.process.exitcode = 0
             return self.messages.popleft()
         raise EOFError
 
@@ -280,10 +299,10 @@ class _ScriptedContext:
         self.joined = True
 
 
-@pytest.mark.parametrize("exit_after_poll", [False, True])
-def test_result_survives_eof_and_exit_poll_race(exit_after_poll):
+@pytest.mark.parametrize("exit_with_result", [False, True])
+def test_result_survives_eof_and_process_exit(exit_with_result):
     worker = ProcessWork(1)
-    context = _ScriptedContext(exit_after_poll=exit_after_poll)
+    context = _ScriptedContext(exit_with_result=exit_with_result)
     worker._context = context
 
     assert asyncio.run(worker.run(_return_value, timeout=1)) == {"ok": True}
@@ -316,6 +335,87 @@ def test_result_and_eof_return_after_terminating_a_still_running_helper(monkeypa
     assert not context.joined
     assert context.closed
     assert worker._limiter.active == 0
+
+
+@pytest.mark.parametrize("stop", ["timeout", "close", "cancel"])
+def test_blocked_result_frame_remains_interruptible(monkeypatch, stop):
+    worker = ProcessWork(1)
+    entered_read = threading.Event()
+    release_read = threading.Event()
+    cleanup_started = asyncio.Event()
+    finish_cleanup = asyncio.Event()
+
+    class PartialResultContext(_ScriptedContext):
+        def recv(self):
+            if len(self.messages) == 1:
+                entered_read.set()
+                assert release_read.wait(3), "blocked result read was not interrupted by teardown"
+                raise EOFError
+            return super().recv()
+
+    context = PartialResultContext()
+    context.process.exitcode = None
+    context.process.pid = 123
+    worker._context = context
+
+    async def terminate(process, group_ready):
+        assert process is context.process
+        assert group_ready
+        assert worker._limiter.active == 1
+        if stop == "cancel":
+            cleanup_started.set()
+            await finish_cleanup.wait()
+        process.exitcode = -1
+        release_read.set()
+
+    monkeypatch.setattr("app.resources._terminate_process", terminate)
+
+    async def scenario():
+        request = asyncio.create_task(worker.run(_return_value, timeout=0.4 if stop == "timeout" else 5))
+        assert await asyncio.to_thread(entered_read.wait, 1), "worker did not begin reading the partial frame"
+        if stop == "close":
+            await worker.close()
+            with pytest.raises(RuntimeError, match="helper exited without a result"):
+                await request
+        elif stop == "cancel":
+            request.cancel()
+            await asyncio.wait_for(cleanup_started.wait(), timeout=1)
+            request.cancel()
+            finish_cleanup.set()
+            with pytest.raises(asyncio.CancelledError):
+                await request
+        else:
+            with pytest.raises(asyncio.TimeoutError):
+                await request
+
+    asyncio.run(scenario())
+    assert context.closed
+    assert not worker._idle
+    assert not worker._workers
+    assert worker._limiter.active == 0
+
+
+def test_idle_pool_is_reaped_before_interpreter_waits_for_children(tmp_path):
+    script = tmp_path / "pool_exit.py"
+    script.write_text(
+        "import asyncio, os\n"
+        "from app.resources import ProcessWork\n"
+        "if __name__ == '__main__':\n"
+        "    pool = ProcessWork(1)\n"
+        "    print(asyncio.run(pool.run(os.getpid, timeout=8)), flush=True)\n",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parent.parent)
+    result = subprocess.run(
+        [sys.executable, str(script)],
+        env=env,
+        timeout=12,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert int(result.stdout.strip()) != os.getpid()
 
 
 def test_expand_share_bypasses_worker_for_non_share_urls(monkeypatch):
