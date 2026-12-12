@@ -85,14 +85,15 @@ class PreviewColdStartOptimizationTest {
 
     @Test
     fun playbackClientSharesWarmConnectionPoolAndDispatcherWithDefault() {
-        assertSame(HttpClients.default.connectionPool, HttpClients.playback.connectionPool)
-        assertSame(HttpClients.default.dispatcher, HttpClients.playback.dispatcher)
-        assertEquals(30_000, HttpClients.playback.readTimeoutMillis)
-        assertFalse(HttpClients.playback.followRedirects)
-        assertFalse(HttpClients.playback.followSslRedirects)
+        val playback = HttpClients.playback("https://media.example.com/private/start")
+        assertSame(HttpClients.default.connectionPool, playback.connectionPool)
+        assertSame(HttpClients.default.dispatcher, playback.dispatcher)
+        assertEquals(30_000, playback.readTimeoutMillis)
+        assertFalse(playback.followRedirects)
+        assertFalse(playback.followSslRedirects)
 
         // PlaybackCookieInterceptor must run before PolicyRedirectInterceptor
-        val interceptors = HttpClients.playback.interceptors
+        val interceptors = playback.interceptors
         val cookieIdx = interceptors.indexOfFirst { it is PlaybackCookieInterceptor }
         val redirectIdx = interceptors.indexOfFirst { it is PolicyRedirectInterceptor }
         assertTrue("Expected PlaybackCookieInterceptor in HttpClients.playback", cookieIdx >= 0)
@@ -104,47 +105,40 @@ class PreviewColdStartOptimizationTest {
     }
 
     @Test
-    fun cookieCacheDeduplicatesHlsSegmentsScopesByDirectoryAndExpiresByTtl() {
+    fun cookieCacheScopesByExactPathAndExpiresByTtl() {
         var nowMs = 1_000L
         val calls = AtomicInteger(0)
         HttpClients.clockMs = { nowMs }
-        HttpClients.cookieProvider = { url ->
+        HttpClients.cookieProviderOverride = { url ->
             calls.incrementAndGet()
             when {
-                url.startsWith("https://cdn.example.com/hls/live/") -> "token=hls-v1"
+                url.startsWith("https://cdn.example.com/hls/live/index.m3u8") -> "token=hls-v1"
                 url.startsWith("https://cdn.example.com/private/") -> "sid=secret"
                 else -> null
             }
         }
 
-        // Same directory scope (manifest + HLS segments) -> single lookup, 0 on cache hits
-        assertEquals("token=hls-v1", HttpClients.webViewCookiesFor("https://cdn.example.com/hls/live/index.m3u8"))
-        assertEquals("token=hls-v1", HttpClients.webViewCookiesFor("https://cdn.example.com/hls/live/seg001.ts?exp=1"))
-        assertEquals("token=hls-v1", HttpClients.webViewCookiesFor("https://cdn.example.com/hls/live/seg002.ts?exp=2"))
-        assertEquals(1, calls.get())
+        val manifest = "https://cdn.example.com/hls/live/index.m3u8"
+        val segment = "https://cdn.example.com/hls/live/seg001.ts"
 
-        // Different directory path does not share cached cookies
+        // WebView can return a cookie restricted to the manifest path.
+        assertEquals("token=hls-v1", HttpClients.webViewCookiesFor(manifest))
+        assertEquals("token=hls-v1", HttpClients.webViewCookiesFor("$manifest?exp=1"))
+        assertNull(HttpClients.webViewCookiesFor(segment))
+        assertNull(HttpClients.webViewCookiesFor("$segment?exp=2"))
+        assertEquals(2, calls.get())
+
         assertEquals("sid=secret", HttpClients.webViewCookiesFor("https://cdn.example.com/private/start"))
-        assertNull(HttpClients.webViewCookiesFor("https://cdn.example.com/public/video.mp4"))
-        assertEquals(3, calls.get())
-
-        // Negative (null) results are also cached within the same scope
-        assertNull(HttpClients.webViewCookiesFor("https://cdn.example.com/public/seg001.ts"))
-        assertEquals(3, calls.get())
-
-        // Different port or host does not share cached cookies
-        assertNull(HttpClients.webViewCookiesFor("https://cdn.example.com:8443/hls/live/seg001.ts"))
-        assertNull(HttpClients.webViewCookiesFor("https://other.example.com/hls/live/seg001.ts"))
+        assertNull(HttpClients.webViewCookiesFor("https://cdn.example.com:8443/hls/live/index.m3u8"))
+        assertNull(HttpClients.webViewCookiesFor("https://other.example.com/hls/live/index.m3u8"))
         assertEquals(5, calls.get())
 
-        // After TTL expires, provider is queried again
         nowMs += HttpClients.COOKIE_CACHE_TTL_MS
-        assertEquals("token=hls-v1", HttpClients.webViewCookiesFor("https://cdn.example.com/hls/live/seg003.ts"))
+        assertEquals("token=hls-v1", HttpClients.webViewCookiesFor(manifest))
         assertEquals(6, calls.get())
 
-        // Explicit invalidation clears cached entries immediately
         HttpClients.invalidateCookieCache()
-        assertEquals("token=hls-v1", HttpClients.webViewCookiesFor("https://cdn.example.com/hls/live/seg004.ts"))
+        assertEquals("token=hls-v1", HttpClients.webViewCookiesFor(manifest))
         assertEquals(7, calls.get())
     }
 
@@ -152,7 +146,7 @@ class PreviewColdStartOptimizationTest {
     fun playbackClientResolvesCookiesOncePerHopAndIsolatesRedirectScopes() {
         val lookupCounts = mutableMapOf<String, Int>()
         HttpClients.clockMs = { 10_000L }
-        HttpClients.cookieProvider = { url ->
+        HttpClients.cookieProviderOverride = { url ->
             lookupCounts[url] = (lookupCounts[url] ?: 0) + 1
             when {
                 url.contains("/private/") -> "sid=private-token"
@@ -162,7 +156,7 @@ class PreviewColdStartOptimizationTest {
         }
 
         val observedCookies = mutableListOf<Pair<String, String?>>()
-        val testClient = HttpClients.playback.newBuilder()
+        val testClient = HttpClients.playback("https://media.example.com/private/start").newBuilder()
             .addInterceptor { chain ->
                 val req = chain.request()
                 observedCookies += req.url.toString() to req.header("Cookie")
@@ -208,14 +202,14 @@ class PreviewColdStartOptimizationTest {
         assertEquals(1, lookupCounts["https://media.example.com/private/start"])
         assertEquals(1, lookupCounts["https://media.example.com/public/video.mp4"])
 
-        // Subsequent request to another segment in the same /public/ directory incurs 0 additional lookups
+        // Each segment path gets its own cookie lookup.
         val segReq = Request.Builder()
             .url("https://media.example.com/public/seg001.ts")
             .build()
         testClient.newCall(segReq).execute().use { response ->
             assertEquals(200, response.code)
         }
-        assertNull(lookupCounts["https://media.example.com/public/seg001.ts"])
+        assertEquals(1, lookupCounts["https://media.example.com/public/seg001.ts"])
     }
 
     @Test
@@ -252,6 +246,7 @@ class PreviewColdStartOptimizationTest {
         // Changing directUrl, isHls, or non-Cookie header must change the playback key
         assertNotEquals(base.toPreviewPlaybackKey(), base.copy(directUrl = "https://cdn.example.com/other.mp4").toPreviewPlaybackKey())
         assertNotEquals(base.toPreviewPlaybackKey(), base.copy(ext = "m3u8").toPreviewPlaybackKey())
+        assertNotEquals(base.toPreviewPlaybackKey(), base.copy(ext = "mpd").toPreviewPlaybackKey())
         assertNotEquals(
             base.toPreviewPlaybackKey(),
             base.copy(headers = mapOf("Referer" to "https://other.example.com/")).toPreviewPlaybackKey(),
