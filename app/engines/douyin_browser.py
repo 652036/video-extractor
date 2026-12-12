@@ -25,6 +25,7 @@ from urllib.parse import urlparse
 from ..config import MOBILE_UA, ROOT, UA
 from ..network import enforce_playwright_route, policy_client
 from ..media_content import media_kind
+from ..redaction import redact_exception, redact_url
 from ..urls import aweme_id_of, is_douyin
 from ..util import platform_of
 
@@ -173,7 +174,7 @@ def _verify_httpx(url: str) -> bool:
         )
         return ok
     except Exception as exc:
-        log.info("douyin-browser range fail host=%s err=%s", urlparse(url).hostname, str(exc)[:80])
+        log.info("douyin-browser range fail host=%s err=%s", urlparse(url).hostname, redact_exception(exc))
         return False
 
 
@@ -198,7 +199,7 @@ def _verify_page(page, url: str) -> bool:
         log.info("douyin-browser page-range status=%s host=%s ok=%s", resp.status, urlparse(url).hostname, ok)
         return ok
     except Exception as exc:
-        log.info("douyin-browser page-range fail host=%s err=%s", urlparse(url).hostname, str(exc)[:80])
+        log.info("douyin-browser page-range fail host=%s err=%s", urlparse(url).hostname, redact_exception(exc))
         return False
 
 
@@ -332,7 +333,7 @@ def _launch_browser(p):
     try:
         return p.chromium.launch(channel="chrome", headless=True, args=CHROME_ARGS)
     except Exception as exc:
-        log.info("douyin-browser chrome channel failed: %s; trying bundled chromium", exc)
+        log.info("douyin-browser chrome channel failed: %s; trying bundled chromium", redact_exception(exc))
         return p.chromium.launch(headless=True, args=CHROME_ARGS)
 
 
@@ -444,7 +445,11 @@ def _extract_locked(url: str) -> dict:
                                 timeout=int(max(3.0, min(10.0, deadline - time.monotonic())) * 1000),
                             )
                         except Exception as exc:
-                            log.info("douyin-browser mobile goto fail %s: %s", mt, exc)
+                            log.info(
+                                "douyin-browser mobile goto fail %s: %s",
+                                redact_url(mt),
+                                redact_exception(exc),
+                            )
                             continue
                         page_url = mpage.url or page_url
                         reloaded_share = False
@@ -537,7 +542,7 @@ def _extract_locked(url: str) -> dict:
             finally:
                 browser.close()
     except Exception as exc:
-        last_err = str(exc)[:200]
+        last_err = redact_exception(exc)
         log.info("douyin-browser fail: %s", last_err)
 
     for cand in sorted(candidates, key=_rank):
