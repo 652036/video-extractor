@@ -144,9 +144,7 @@ object XiaohongshuExtractor {
             .header("User-Agent", HttpClients.DESKTOP_UA)
             .header("Accept", "text/html,application/xhtml+xml")
             .header("Referer", "https://www.xiaohongshu.com/")
-        val cookies = HttpClients.webViewCookiesFor(url)
-            ?: HttpClients.webViewCookiesFor("https://www.xiaohongshu.com/")
-        cookies?.let { reqBuilder.header("Cookie", it) }
+        HttpClients.webViewCookiesFor(url)?.let { reqBuilder.header("Cookie", it) }
 
         return try {
             client.newCall(reqBuilder.build()).execute().use { resp ->
