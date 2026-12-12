@@ -53,7 +53,7 @@ object MediaVerifier {
                     MediaKind.FLV -> checked.copy(video = video.copy(ext = "flv"))
                     MediaKind.OGG -> checked.copy(video = video.copy(ext = "ogg"))
                     MediaKind.HLS -> checked.copy(video = video.copy(ext = "m3u8"))
-                    MediaKind.DASH -> failure("已取得 DASH 播放清单，当前应用尚不支持合并保存该格式")
+                    MediaKind.DASH -> checked.copy(video = video.copy(ext = "mpd"))
                     MediaKind.UNKNOWN -> failure("候选地址没有返回可识别的视频内容，可能是失效链接或网页响应")
                 }
             }
