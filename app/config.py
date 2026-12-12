@@ -2,15 +2,103 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 DOWNLOAD_DIR = ROOT / "downloads"
 STATIC_DIR = ROOT / "static"
 COOKIE_UPLOAD_DIR = DOWNLOAD_DIR / ".cookies"
 LUX_BIN = ROOT / "bin" / ("lux.exe" if sys.platform == "win32" else "lux")
+
+DEFAULT_ALLOWED_HOSTS: tuple[str, ...] = ("127.0.0.1", "localhost", "::1")
+_WILDCARD_HOSTS: frozenset[str] = frozenset({"*", "0.0.0.0", "::", "[::]"})
+
+
+def parse_host_header(raw_host: str | None) -> str | None:
+    """Strictly parse an HTTP Host header and return its normalized hostname."""
+    if not raw_host:
+        return None
+    cleaned = raw_host.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned):
+        return None
+    if any(ch in cleaned for ch in ("/", "?", "#", "@", "\\", "*")):
+        return None
+    if cleaned.endswith(":"):
+        return None
+    try:
+        parsed = urlsplit(f"http://{cleaned}")
+        if (
+            parsed.path
+            or parsed.query
+            or parsed.fragment
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return None
+        port = parsed.port
+        if port is not None and not (1 <= port <= 65535):
+            return None
+        hostname = (parsed.hostname or "").lower()
+    except ValueError:
+        return None
+    if not hostname:
+        return None
+    try:
+        hostname = str(ipaddress.ip_address(hostname))
+    except ValueError:
+        pass
+    return hostname
+
+
+def _normalize_allowed_host_entry(raw: str | None) -> str | None:
+    """Normalize an operator-configured host entry, rejecting wildcards."""
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if not cleaned or "*" in cleaned or cleaned.lower() in _WILDCARD_HOSTS:
+        return None
+    # Support bare IPv6 addresses in env vars (e.g. VIDEO_EXTRACTOR_HOST=::1)
+    if ":" in cleaned and not cleaned.startswith("["):
+        try:
+            addr = ipaddress.ip_address(cleaned)
+        except ValueError:
+            pass
+        else:
+            if addr.is_unspecified:
+                return None
+            return str(addr)
+    hostname = parse_host_header(cleaned)
+    if not hostname or hostname in _WILDCARD_HOSTS:
+        return None
+    try:
+        if ipaddress.ip_address(hostname).is_unspecified:
+            return None
+    except ValueError:
+        pass
+    return hostname
+
+
+def get_allowed_hosts() -> frozenset[str]:
+    """Return the normalized allowlist of permitted Host header hostnames."""
+    allowed: set[str] = set(DEFAULT_ALLOWED_HOSTS)
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        allowed.add("testserver")
+
+    configured_host = _normalize_allowed_host_entry(os.environ.get("VIDEO_EXTRACTOR_HOST"))
+    if configured_host:
+        allowed.add(configured_host)
+
+    extra_hosts = os.environ.get("VIDEO_EXTRACTOR_ALLOWED_HOSTS") or ""
+    for item in extra_hosts.split(","):
+        normalized = _normalize_allowed_host_entry(item)
+        if normalized:
+            allowed.add(normalized)
+
+    return frozenset(allowed)
 
 ENGINE_TIMEOUT = 25.0
 OVERALL_TIMEOUT = 30.0
