@@ -56,6 +56,10 @@ class DownloadCancellationRecoveryTest {
         'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
         0, 0, 0, 0, 'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
         0, 0, 0, 0,
+        0, 0, 0, 16, 'm'.code.toByte(), 'o'.code.toByte(), 'o'.code.toByte(), 'v'.code.toByte(),
+        0, 0, 0, 8, 't'.code.toByte(), 'r'.code.toByte(), 'a'.code.toByte(), 'k'.code.toByte(),
+        0, 0, 0, 9, 'm'.code.toByte(), 'd'.code.toByte(), 'a'.code.toByte(), 't'.code.toByte(),
+        1,
     )
 
     @Before
@@ -356,14 +360,16 @@ class DownloadCancellationRecoveryTest {
         var returnedState: DownloadState? = null
         val job = parentScope.launch {
             try {
-                returnedState = MediaDownloader.downloadSingleStreamInternal(
+                returnedState = MediaDownloader.downloadSingleStreamWithTarget(
                     client = client,
                     targetUrl = "https://cdn.example.invalid/video.mp4",
                     headers = emptyMap(),
                     cookieHeader = null,
                     displayName = "test.mp4",
+                    expectedTotalBytes = mp4.size.toLong(),
                     onProgress = {},
-                    openTarget = {
+                    validateIsoBmff = { _, _ -> error("Canceled writes must never reach validation") },
+                    openOutput = {
                         val stream = object : FilterOutputStream(ByteArrayOutputStream()) {
                             override fun write(b: ByteArray, off: Int, len: Int) {
                                 // Cancel the entire parent scope mid-stream and throw IOException like OkHttp does.
@@ -407,10 +413,11 @@ class DownloadCancellationRecoveryTest {
             var returnedState: DownloadState? = null
             val job = parentScope.launch {
                 try {
-                    returnedState = MediaDownloader.saveTempFileToGalleryInternal(
+                    returnedState = MediaDownloader.saveTempFileWithTarget(
                         srcFile = srcFile,
                         displayName = "saved.mp4",
-                        openTarget = {
+                        expectedTotalBytes = srcFile.length(),
+                        openOutput = {
                             val stream = object : FilterOutputStream(ByteArrayOutputStream()) {
                                 override fun flush() {
                                     super.flush()

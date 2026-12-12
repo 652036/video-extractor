@@ -80,7 +80,7 @@ object VimeoExtractor {
         } else {
             "https://player.vimeo.com/video/$vimeoId/config"
         }
-        val cookies = HttpClients.webViewCookiesFor("https://vimeo.com/")
+        val cookies = HttpClients.webViewCookiesFor(configUrl)
         val req = Request.Builder()
             .url(configUrl)
             .header("User-Agent", HttpClients.DESKTOP_UA)
