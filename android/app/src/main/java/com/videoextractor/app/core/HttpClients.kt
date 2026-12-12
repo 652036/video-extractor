@@ -111,8 +111,16 @@ object HttpClients {
             .build()
     }
 
+    @Volatile
+    internal var cookieProviderOverride: ((String) -> String?)? = null
+        set(value) {
+            field = value
+            invalidateCookieCache()
+        }
+
     /** Safely reads cookies stored in local Android WebView CookieManager for a URL with short-lived caching. */
     fun webViewCookiesFor(url: String): String? {
+        if (!UrlUtils.isHttpsUrl(url) || UrlUtils.checkBlocked(url) != null) return null
         val key = cookieCacheKeyFor(url) ?: return readCookieValue(url)
         val now = clockMs()
         cookieCache[key]?.let { cached ->
@@ -150,13 +158,15 @@ object HttpClients {
 
     internal fun resetCookieLookupForTest() {
         cookieProvider = ::readSystemWebViewCookies
+        cookieProviderOverride = null
         clockMs = { System.nanoTime() / 1_000_000L }
         invalidateCookieCache()
     }
 
     private fun readCookieValue(url: String): String? {
+        val provider = cookieProviderOverride ?: cookieProvider
         return try {
-            cookieProvider(url)?.takeIf { it.isNotBlank() }
+            provider(url)?.takeIf { it.isNotBlank() }
         } catch (_: Throwable) {
             null
         }
@@ -244,14 +254,18 @@ internal class PolicyRedirectInterceptor : Interceptor {
             builder.removeHeader("Content-Length")
             builder.removeHeader("Content-Type")
         }
-        if (original.url.scheme != nextUrl.scheme || original.url.host != nextUrl.host || original.url.port != nextUrl.port) {
+        val sameOrigin = original.url.scheme == nextUrl.scheme &&
+            original.url.host == nextUrl.host && original.url.port == nextUrl.port
+        if (!sameOrigin) {
             builder.removeHeader("Authorization")
             builder.removeHeader("Proxy-Authorization")
         }
         // Cookie path and Secure scope can change even on the same host. Ask CookieManager
         // for this exact target, never forward a flattened Cookie header to a new URL.
         builder.removeHeader("Cookie")
-        HttpClients.webViewCookiesFor(nextUrl.toString())?.let { builder.header("Cookie", it) }
+        if (sameOrigin && original.header("Cookie") != null) {
+            HttpClients.webViewCookiesFor(nextUrl.toString())?.let { builder.header("Cookie", it) }
+        }
         return builder.build()
     }
 

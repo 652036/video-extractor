@@ -25,6 +25,11 @@ if (-not $BindAddress) {
     $BindAddress = "127.0.0.1"
   }
 }
+if ($BindAddress -in @("0.0.0.0", "::", "[::]", "*")) {
+  Remove-Item Env:VIDEO_EXTRACTOR_HOST -ErrorAction SilentlyContinue
+} else {
+  $env:VIDEO_EXTRACTOR_HOST = $BindAddress
+}
 
 function Find-Python {
   foreach ($runner in @(
