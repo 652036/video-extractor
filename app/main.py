@@ -27,6 +27,8 @@ from .config import (
     DOWNLOAD_TIMEOUT,
     MAX_DOWNLOAD_BYTES,
     STATIC_DIR,
+    get_allowed_hosts,
+    parse_host_header,
 )
 from .cookies import (
     CookieOpts,
@@ -148,15 +150,57 @@ app.add_middleware(
 app.include_router(preview_router)
 
 
+class _TrustedHostMiddleware:
+    """Reject requests whose Host header is missing, malformed, or not allowlisted."""
+
+    def __init__(self, app: FastAPI):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        scope_type = scope.get("type")
+        if scope_type not in {"http", "websocket"}:
+            await self.app(scope, receive, send)
+            return
+
+        host_values = [
+            value.decode("latin-1")
+            for name, value in scope.get("headers", ())
+            if name == b"host"
+        ]
+        host_name = parse_host_header(host_values[0]) if len(host_values) == 1 else None
+        if not host_name or host_name not in get_allowed_hosts():
+            if scope_type == "websocket":
+                await send({"type": "websocket.close", "code": 1008})
+                return
+            await JSONResponse({"ok": False, "error": "不允许的 Host"}, status_code=400)(
+                scope, receive, send
+            )
+            return
+
+        await self.app(scope, receive, send)
+
+
 @app.middleware("http")
 async def reject_cross_origin_work(request: Request, call_next):
     if request.url.path in {"/api/parse", "/api/download", "/api/preview"}:
-        origin = request.headers.get("origin")
-        host = request.headers.get("host")
-        same_origin = f"{request.url.scheme}://{host}" if host else None
+        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return JSONResponse({"ok": False, "error": "不允许跨站提交任务"}, status_code=403)
+        origin = (request.headers.get("origin") or "").strip().lower()
+        host = (request.headers.get("host") or "").strip()
+        host_name = parse_host_header(host)
+        allowed_hosts = get_allowed_hosts()
+        same_origin = (
+            f"{request.url.scheme}://{host.lower()}"
+            if host and host_name and host_name in allowed_hosts
+            else None
+        )
         if origin and origin not in _TRUSTED_UI_ORIGINS and origin != same_origin:
             return JSONResponse({"ok": False, "error": "不允许跨站提交任务"}, status_code=403)
     return await call_next(request)
+
+
+app.add_middleware(_TrustedHostMiddleware)
 
 
 class ParseBody(BaseModel):
