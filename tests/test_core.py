@@ -417,6 +417,142 @@ def test_job_store_periodic_cleanup_preserves_live_files(tmp_path: Path):
     assert not live.exists()
 
 
+def test_cleanup_orphans_nested_gitkeep_live_and_symlinks(tmp_path: Path):
+    download_dir = tmp_path / "downloads"
+    cookie_dir = download_dir / ".cookies"
+    nested_dir = download_dir / "nested" / "sub"
+    outside_dir = tmp_path / "outside"
+    cookie_dir.mkdir(parents=True)
+    nested_dir.mkdir(parents=True)
+    outside_dir.mkdir(parents=True)
+
+    now = time.time()
+    old = now - 20.0
+    fresh = now - 1.0
+
+    gitkeep = download_dir / ".gitkeep"
+    gitkeep.write_bytes(b"")
+    os.utime(gitkeep, (old, old))
+
+    top_orphan = download_dir / "stale.part"
+    top_orphan.write_bytes(b"stale")
+    os.utime(top_orphan, (old, old))
+
+    nested_orphan = nested_dir / "nested_stale.part"
+    nested_orphan.write_bytes(b"stale")
+    os.utime(nested_orphan, (old, old))
+
+    nested_fresh = nested_dir / "nested_fresh.part"
+    nested_fresh.write_bytes(b"fresh")
+    os.utime(nested_fresh, (fresh, fresh))
+
+    live_video = download_dir / "live.mp4"
+    live_video.write_bytes(b"video")
+    os.utime(live_video, (old, old))
+
+    live_cookie = cookie_dir / "live_cookie.txt"
+    live_cookie.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    os.utime(live_cookie, (old, old))
+
+    outside_file = outside_dir / "secret.txt"
+    outside_file.write_bytes(b"keep")
+    os.utime(outside_file, (old, old))
+
+    outside_file_link = download_dir / "link_outside_file.txt"
+    outside_file_link.symlink_to(outside_file)
+
+    outside_dir_link = download_dir / "link_outside_dir"
+    outside_dir_link.symlink_to(outside_dir, target_is_directory=True)
+
+    internal_link = download_dir / "link_live.mp4"
+    internal_link.symlink_to(live_video)
+
+    store = JobStore(
+        ttl=10.0,
+        max_jobs=4,
+        download_dir=download_dir,
+        cookie_upload_dir=cookie_dir,
+    )
+    store.create(
+        page_url="https://example.com/v/1",
+        title="live",
+        ext="mp4",
+        filesize=5,
+        thumbnail=None,
+        extractor="yt-dlp",
+        platform="example.com",
+        direct_url=None,
+        filepath=live_video,
+        extra={"uploaded_cookiefile": str(live_cookie)},
+    )
+
+    assert store.cleanup_orphans(now=now) == 2
+    assert not top_orphan.exists()
+    assert not nested_orphan.exists()
+    assert nested_fresh.exists()
+    assert gitkeep.exists()
+    assert live_video.exists()
+    assert live_cookie.exists()
+    assert outside_file.exists()
+    assert outside_file_link.is_symlink()
+    assert outside_dir_link.is_symlink()
+    assert internal_link.is_symlink()
+
+
+def test_lifespan_cleanup_loop_offloads_to_thread_without_blocking(monkeypatch):
+    import threading
+    import app.main as main_mod
+
+    async def scenario() -> None:
+        loop_thread_id = threading.get_ident()
+        cleanup_threads: list[int] = []
+        orphan_threads: list[int] = []
+        periodic_entered = threading.Event()
+        release_periodic = threading.Event()
+        orphan_calls = 0
+
+        def fake_cleanup() -> int:
+            cleanup_threads.append(threading.get_ident())
+            return 0
+
+        def fake_cleanup_orphans() -> int:
+            nonlocal orphan_calls
+            orphan_calls += 1
+            orphan_threads.append(threading.get_ident())
+            if orphan_calls == 2:
+                periodic_entered.set()
+                release_periodic.wait(timeout=2.0)
+            return 0
+
+        monkeypatch.setattr(main_mod, "CLEANUP_INTERVAL", 0.01)
+        monkeypatch.setattr(main_mod.STORE, "cleanup", fake_cleanup)
+        monkeypatch.setattr(main_mod.STORE, "cleanup_orphans", fake_cleanup_orphans)
+        monkeypatch.setattr(main_mod.STORE, "close", lambda: 0)
+
+        async with main_mod._lifespan(app):
+            # Wait for the periodic cleanup_loop() to enter fake_cleanup_orphans()
+            deadline = time.monotonic() + 2.0
+            while not periodic_entered.is_set():
+                assert time.monotonic() < deadline, "cleanup_loop did not run in time"
+                await asyncio.sleep(0.005)
+
+            # Event loop must stay responsive while cleanup_orphans() is blocked in its worker thread
+            ticks = 0
+            for _ in range(5):
+                await asyncio.sleep(0.005)
+                ticks += 1
+            assert ticks == 5
+            assert not release_periodic.is_set()
+            release_periodic.set()
+
+        assert len(cleanup_threads) >= 2
+        assert len(orphan_threads) >= 3
+        assert all(tid != loop_thread_id for tid in cleanup_threads)
+        assert all(tid != loop_thread_id for tid in orphan_threads)
+
+    asyncio.run(scenario())
+
+
 def test_oversized_cookie_is_rejected_before_validation(monkeypatch):
     validation_called = False
 
