@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 
 from ..cookies import current
+from ..egress_proxy import get_egress_proxy, proxy_subprocess_env
+from ..network import BlockedUrlError, ensure_allowed_url
 from ..util import looks_like_login_error, platform_of
 
 VIDEO_EXTS = {"mp4", "webm", "mkv", "mov", "flv", "ts", "m4v", "ogg", "ogv"}
@@ -62,12 +64,17 @@ class YouGetEngine:
 
     def extract(self, url: str) -> dict:
         try:
+            ensure_allowed_url(url)
+            proxy = get_egress_proxy()
             proc = subprocess.run(
                 [*_youget_bin(), *_cookie_args(), "--json", url],
                 capture_output=True,
                 text=True,
                 timeout=24,
+                env=proxy_subprocess_env(proxy.proxy_url),
             )
+        except BlockedUrlError as exc:
+            return {"ok": False, "error": str(exc)[:240]}
         except subprocess.TimeoutExpired:
             return {"ok": False, "error": "you-get 超时"}
         except Exception as exc:
@@ -128,11 +135,14 @@ class YouGetEngine:
         return result
 
     def download_to(self, url: str, dest_dir: str, filename: str) -> str | None:
+        ensure_allowed_url(url)
+        proxy = get_egress_proxy()
         proc = subprocess.run(
             [*_youget_bin(), *_cookie_args(), "-o", dest_dir, "-O", filename, url],
             capture_output=True,
             text=True,
             timeout=170,
+            env=proxy_subprocess_env(proxy.proxy_url),
         )
         if proc.returncode != 0:
             return None

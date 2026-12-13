@@ -11,6 +11,8 @@ import sys
 from pathlib import Path
 
 from ..config import ROOT
+from ..egress_proxy import get_egress_proxy, proxy_subprocess_env
+from ..network import BlockedUrlError, ensure_allowed_url
 from ..urls import is_douyin, is_kuaishou
 from ..util import platform_of
 
@@ -115,12 +117,17 @@ class LuxEngine:
         if not ensure_lux():
             return {"ok": False, "error": "lux 二进制不可用"}
         try:
+            ensure_allowed_url(url)
+            proxy = get_egress_proxy()
             proc = subprocess.run(
                 [str(LUX_BIN), "-j", "-s", url],
                 capture_output=True,
                 text=True,
                 timeout=20,
+                env=proxy_subprocess_env(proxy.proxy_url),
             )
+        except BlockedUrlError as exc:
+            return {"ok": False, "error": str(exc)[:240]}
         except subprocess.TimeoutExpired:
             return {"ok": False, "error": "lux 超时"}
         except Exception as exc:
