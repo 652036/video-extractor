@@ -9,6 +9,7 @@ import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
+import okio.Buffer
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ProtocolException
@@ -223,6 +224,25 @@ object HttpClients {
             if (k.isNotEmpty()) out[k] = v
         }
         return out
+    }
+
+    /**
+     * Reads at most [maxBytes] bytes from [resp]'s body stream (plain or transparently
+     * gzip-decompressed) and decodes them as UTF-8, replacing any trailing split multi-byte
+     * UTF-8 sequence with U+FFFD instead of throwing.
+     */
+    fun readBoundedUtf8(resp: Response, maxBytes: Long): String {
+        if (maxBytes <= 0L) return ""
+        val body = resp.body ?: return ""
+        val source = body.source()
+        val buffer = Buffer()
+        var remaining = maxBytes
+        while (remaining > 0L) {
+            val read = source.read(buffer, remaining)
+            if (read == -1L) break
+            remaining -= read
+        }
+        return buffer.readUtf8()
     }
 }
 
