@@ -37,7 +37,7 @@ import java.net.InetAddress
 @Config(sdk = [34], shadows = [VpnNetworkClientsTest.FakeDnsNetwork::class])
 class VpnNetworkClientsTest {
     @Test
-    fun supportedPlatformSyntheticDnsUsesVpnSocketAndChecksTheCurrentRoute() {
+    fun syntheticDnsUsesTheCurrentVpnRegardlessOfThePublicHost() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val manager = context.getSystemService(ConnectivityManager::class.java)
         val shadow = Shadow.extract<ShadowConnectivityManager>(manager)
@@ -75,20 +75,22 @@ class VpnNetworkClientsTest {
             interfaceName = "tun0"
             addRoute(route)
         })
-        val douyinHosts = listOf(
+        val publicHosts = listOf(
             "v.douyin.com", "www.iesdouyin.com", "ttwid.bytedance.com",
             "aweme.snssdk.com", "v5-dy-ov-experiment.zjcdn.com",
-        )
-        val xHosts = listOf(
             "x.com", "mobile.twitter.com", "t.co", "cdn.syndication.twimg.com",
             "api.fxtwitter.com", "video.twimg.com", "pbs.twimg.com",
+            "v.kuaishou.com", "xhslink.com", "www.xiaohongshu.com", "www.bilibili.com",
+            "b23.tv", "h5.m.goofish.com", "m.tb.cn", "www.youtube.com", "media.googlevideo.com",
+            "vm.tiktok.com", "www.instagram.com", "www.facebook.com", "v.redd.it",
+            "www.reddit.com", "vimeo.com", "media.example.org",
         )
-        for (host in douyinHosts + xHosts) {
+        for (host in publicHosts) {
             assertEquals("198.18.0.34", client.dns.lookup(host).single().hostAddress)
         }
         val blockedHosts = listOf(
-            "douyin.com.example.org", "x.com.example.org", "video.twimg.com.example.org",
-            "fxtwitter.com", "private.x.com", "private.douyin.com", "198.18.0.34",
+            "localhost", "device.local", "server.internal", "private.x.com",
+            "private.example.org", "mixed.example.org", "198.18.0.34", "192.168.0.3",
         )
         for (host in blockedHosts) {
             assertThrows(BlockedUrlException::class.java) { client.dns.lookup(host) }
@@ -103,11 +105,14 @@ class VpnNetworkClientsTest {
     @Implements(Network::class)
     class FakeDnsNetwork : ShadowNetwork() {
         @Implementation
-        fun getAllByName(host: String): Array<InetAddress> =
-            if (host == "private.douyin.com" || host == "private.x.com") {
-                arrayOf(InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 0, 3)))
-            } else {
-                arrayOf(InetAddress.getByAddress(byteArrayOf(198.toByte(), 18, 0, 34)))
+        fun getAllByName(host: String): Array<InetAddress> {
+            val privateIp = InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 0, 3))
+            val fakeIp = InetAddress.getByAddress(byteArrayOf(198.toByte(), 18, 0, 34))
+            return when (host) {
+                "private.example.org", "private.x.com" -> arrayOf(privateIp)
+                "mixed.example.org" -> arrayOf(fakeIp, privateIp)
+                else -> arrayOf(fakeIp)
             }
+        }
     }
 }
