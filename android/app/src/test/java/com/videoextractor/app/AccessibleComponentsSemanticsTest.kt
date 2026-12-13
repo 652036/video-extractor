@@ -2,21 +2,28 @@ package com.videoextractor.app
 
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performScrollTo
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
 import com.videoextractor.app.ui.DownloadStatusSection
 import com.videoextractor.app.ui.ExtractorUiState
+import com.videoextractor.app.ui.InteractiveWebViewDialogContent
 import com.videoextractor.app.ui.MainScreenContent
 import com.videoextractor.app.ui.VideoExtractorTheme
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -35,6 +42,11 @@ class AccessibleComponentsSemanticsTest {
 
     private fun hasLiveRegion(mode: LiveRegionMode): SemanticsMatcher =
         SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, mode)
+
+    private fun hasNoLiveRegion(): SemanticsMatcher =
+        SemanticsMatcher("has no LiveRegion") { node ->
+            node.config.getOrNull(SemanticsProperties.LiveRegion) == null
+        }
 
     private fun hasStateDescription(expected: String): SemanticsMatcher =
         SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, expected)
@@ -184,8 +196,16 @@ class AccessibleComponentsSemanticsTest {
             .assertIsDisplayed()
             .assert(hasStateDescription("50%"))
 
-        composeRule.onNodeWithContentDescription("多线程下载中 50%")
+        composeRule.onNodeWithText("多线程下载中 50%")
+            .assertIsDisplayed()
             .assert(hasLiveRegion(LiveRegionMode.Polite))
+
+        composeRule.onAllNodesWithContentDescription("多线程下载中 50%")
+            .assertCountEquals(0)
+
+        composeRule.onNodeWithText("512.0 KB / 1.0 MB", substring = true)
+            .assertIsDisplayed()
+            .assert(hasNoLiveRegion())
     }
 
     @Test
@@ -223,10 +243,12 @@ class AccessibleComponentsSemanticsTest {
             }
         }
 
-        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+        composeRule.onNodeWithText("已保存到相册 (Movies/VideoExtractor)")
             .assertIsDisplayed()
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
         composeRule.onNodeWithText("打开")
             .assertIsDisplayed()
+            .assert(hasNoLiveRegion())
     }
 
     @Test
@@ -259,5 +281,81 @@ class AccessibleComponentsSemanticsTest {
         composeRule.onNodeWithText("已取消下载并清理临时文件")
             .assertIsDisplayed()
             .assert(hasLiveRegion(LiveRegionMode.Polite))
+    }
+
+    @Test
+    fun interactiveWebViewDialogContentExposesHeadingProgressAndIsolatedCaptureBanner() {
+        val video = sampleVideo()
+        composeRule.setContent {
+            VideoExtractorTheme {
+                InteractiveWebViewDialogContent(
+                    currentTitle = "抖音视频页面",
+                    loadProgress = 64,
+                    capturedVideo = video,
+                    onClose = {},
+                    onReload = {},
+                    onRetryExtract = {},
+                    onCaptured = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("抖音视频页面")
+            .assertIsDisplayed()
+            .assert(hasHeading())
+
+        composeRule.onNodeWithContentDescription("网页加载进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("64%"))
+
+        composeRule.onNodeWithText("已捕获 ${video.platform} 视频候选，请预览确认")
+            .assertIsDisplayed()
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
+
+        composeRule.onNodeWithText("立即提取")
+            .assertIsDisplayed()
+            .assert(hasNoLiveRegion())
+    }
+
+    @Test
+    fun platformChipsCollapseIntoSingleSemanticNode() {
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreenContent(state = ExtractorUiState())
+            }
+        }
+
+        composeRule.onNodeWithContentDescription(
+            "支持平台：抖音、快手、闲鱼、小红书、B站、YouTube、TikTok、X、Instagram、Facebook、Reddit、Vimeo、网页嗅探",
+        ).assertIsDisplayed()
+
+        listOf("抖音", "快手", "闲鱼", "小红书", "B站", "YouTube", "TikTok", "Vimeo", "网页嗅探").forEach { chip ->
+            assertTrue(
+                "Expected decorative platform chip '$chip' to be collapsed into MergedChipGroup",
+                composeRule.onAllNodesWithText(chip).fetchSemanticsNodes().isEmpty(),
+            )
+        }
+    }
+
+    @Test
+    fun thumbnailImageDoesNotDuplicateVideoTitleInSemanticsTree() {
+        val video = sampleVideo().copy(thumbnailUrl = "https://cdn.example.invalid/thumb.jpg")
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreenContent(
+                    state = ExtractorUiState(
+                        result = ExtractResult.Success(video),
+                        previewEnabled = false,
+                    ),
+                )
+            }
+        }
+
+        composeRule.onAllNodesWithText(video.title).assertCountEquals(1)
+        composeRule.onAllNodesWithContentDescription(video.title).assertCountEquals(0)
+        // Ensure the root tree still exposes the heading node for the video title.
+        assertTrue(
+            composeRule.onRoot().fetchSemanticsNode().children.isNotEmpty(),
+        )
     }
 }

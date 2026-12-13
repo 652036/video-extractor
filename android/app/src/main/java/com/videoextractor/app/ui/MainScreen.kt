@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -320,9 +319,8 @@ internal fun MainScreenContent(
             )
 
             Spacer(modifier = Modifier.height(10.dp))
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+            MergedChipGroup(
+                contentDescription = "支持平台：抖音、快手、闲鱼、小红书、B站、YouTube、TikTok、X、Instagram、Facebook、Reddit、Vimeo、网页嗅探",
             ) {
                 listOf(
                     "抖音", "快手", "闲鱼", "小红书", "B站",
@@ -512,10 +510,11 @@ internal fun ResultSuccessCard(
     }
     val openPreviewFocusRequester = remember { FocusRequester() }
     val closePreviewFocusRequester = remember { FocusRequester() }
-    var hasToggledPreview by remember(video.directUrl) { mutableStateOf(false) }
+    var pendingPreviewFocusMove by remember(video.directUrl) { mutableStateOf(false) }
 
     LaunchedEffect(previewEnabled) {
-        if (hasToggledPreview) {
+        if (pendingPreviewFocusMove) {
+            pendingPreviewFocusMove = false
             if (previewEnabled) {
                 runCatching { closePreviewFocusRequester.requestFocus() }
             } else {
@@ -597,7 +596,7 @@ internal fun ResultSuccessCard(
                 ) {
                     OutlinedButton(
                         onClick = {
-                            hasToggledPreview = true
+                            pendingPreviewFocusMove = true
                             onDisablePreview()
                         },
                         modifier = Modifier.focusRequester(closePreviewFocusRequester),
@@ -628,7 +627,7 @@ internal fun ResultSuccessCard(
                     if (!video.thumbnailUrl.isNullOrBlank()) {
                         AsyncImage(
                             model = video.thumbnailUrl,
-                            contentDescription = video.title,
+                            contentDescription = null,
                             imageLoader = imageLoader,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize(),
@@ -641,7 +640,7 @@ internal fun ResultSuccessCard(
                     }
                     Button(
                         onClick = {
-                            hasToggledPreview = true
+                            pendingPreviewFocusMove = true
                             if (fixture) {
                                 previewTrace?.finish()
                                 previewTrace = PreviewStartupTrace()
