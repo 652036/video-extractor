@@ -205,7 +205,7 @@ def test_axe_wcag22_initial_parsed_preview_and_error_states(
     # 4. Error state
     page.fill("#url", "https://example.com/video/parse-error")
     page.click("#parse")
-    page.wait_for_function("document.querySelector('#statusError').textContent.trim().length > 0")
+    page.wait_for_function("() => document.querySelector('#statusError').textContent.trim().length > 0")
     error_scan = run_axe_scan(page, "error", collector=a11y_report)
     assert_no_unexpected_axe_violations(error_scan)
 
