@@ -238,10 +238,21 @@ internal class PublicOnlyDns(private val delegate: Dns = Dns.SYSTEM) : Dns {
             throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
         }
         val addresses = delegate.lookup(hostname)
-        if (addresses.any { UrlUtils.isNonPublicAddress(it) }) {
-            throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
+        val blockedAddresses = addresses.filter(UrlUtils::isNonPublicAddress)
+        if (blockedAddresses.isNotEmpty()) {
+            val message = if (blockedAddresses.all(::isBenchmarkAddress)) {
+                "DNS 返回了保留地址（198.18.0.0/15）。如果你在用 Clash 等代理，请试着将 DNS 增强模式改为 Redir-Host，再重新解析。"
+            } else {
+                UrlUtils.NON_PUBLIC_HOST_ERROR
+            }
+            throw BlockedUrlException(message)
         }
         return addresses
+    }
+
+    private fun isBenchmarkAddress(address: InetAddress): Boolean {
+        val bytes = address.address
+        return bytes.size == 4 && (bytes[0].toInt() and 0xff) == 198 && bytes[1].toInt() in 18..19
     }
 }
 
