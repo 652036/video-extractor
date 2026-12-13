@@ -104,4 +104,22 @@ class MediaVerificationTest {
         assertNull(SniffHelper.parseXianyuDetailForTarget(payload, "https://www.goofish.com/item?id=987654321"))
         assertNull(SniffHelper.parseXianyuDetailForTarget(payload, "https://www.facebook.com/reel/123456789"))
     }
+
+    @Test fun douyinRouterUsesTheTrustedRedirectWhenNativeShortLinkExpansionFails() {
+        val short = "https://v.douyin.com/example/"
+        val videoPage = "https://www.iesdouyin.com/share/video/7716638520147823882/"
+        val payload = """
+            {"loaderData":{"video_(id)/page":{"videoInfoRes":{"item_list":[{
+              "aweme_id":"7716638520147823882",
+              "desc":"目标视频",
+              "video":{"play_addr":{"url_list":["https://www.iesdouyin.com/aweme/v1/play/?video_id=sample"]}}
+            }]}}}}
+        """.trimIndent()
+        val parsed = SniffHelper.parseDouyinRouter(payload, short, videoPage) as ExtractResult.Success
+        assertEquals("目标视频", parsed.video.title)
+        assertEquals(videoPage, parsed.video.pageUrl)
+        assertNull(SniffHelper.parseDouyinRouter(payload, short, short))
+        assertNull(SniffHelper.parseDouyinRouter(payload, short, videoPage.replace("iesdouyin.com", "example.org")))
+        assertNull(SniffHelper.parseDouyinRouter(payload, videoPage.replace("7716638520147823882", "7716638520147823883"), videoPage))
+    }
 }
