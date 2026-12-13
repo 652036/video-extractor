@@ -131,8 +131,8 @@ object HttpClients {
                 override fun lookup(hostname: String): List<InetAddress> =
                     network.getAllByName(hostname).toList()
             }
-            PublicOnlyDns(networkDns) { hostname, address ->
-                isDouyinVpnHost(hostname) && manager.activeNetwork == network && manager.isVpn(network) &&
+            PublicOnlyDns(networkDns) { address ->
+                manager.activeNetwork == network && manager.isVpn(network) &&
                     manager.getLinkProperties(network)?.routes?.any { it.matches(address) } == true
             }
         } else {
@@ -257,19 +257,10 @@ internal class BlockedUrlException(message: String) : IOException(message)
 private fun ConnectivityManager.isVpn(network: Network): Boolean =
     getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
 
-private val douyinVpnDomains = setOf(
-    "douyin.com", "iesdouyin.com", "douyinvod.com", "douyinpic.com", "zjcdn.com",
-)
-
-private fun isDouyinVpnHost(hostname: String): Boolean =
-    hostname.equals("ttwid.bytedance.com", ignoreCase = true) ||
-        hostname.equals("aweme.snssdk.com", ignoreCase = true) ||
-        douyinVpnDomains.any { UrlUtils.hostMatches(hostname, it) }
-
 /** Defaults to public addresses. A VPN-bound client may accept its synthetic DNS answers. */
 internal class PublicOnlyDns(
     private val delegate: Dns = Dns.SYSTEM,
-    private val canUseSyntheticAddress: (String, InetAddress) -> Boolean = { _, _ -> false },
+    private val canUseSyntheticAddress: (InetAddress) -> Boolean = { false },
 ) : Dns {
     override fun lookup(hostname: String): List<InetAddress> {
         if (hostname.isBlank() || UrlUtils.isNonPublicHost(hostname)) {
@@ -278,7 +269,7 @@ internal class PublicOnlyDns(
         val addresses = delegate.lookup(hostname)
         val blockedAddresses = addresses.filter { address ->
             UrlUtils.isNonPublicAddress(address) &&
-                !(isBenchmarkAddress(address) && canUseSyntheticAddress(hostname, address))
+                !(isBenchmarkAddress(address) && canUseSyntheticAddress(address))
         }
         if (blockedAddresses.isNotEmpty()) {
             val message = if (blockedAddresses.all(::isBenchmarkAddress)) {
