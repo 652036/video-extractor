@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import socket
 from typing import Any
 from urllib.parse import urlsplit
@@ -12,6 +13,32 @@ import httpcore
 import httpx
 
 from .util import is_blocked
+
+log = logging.getLogger("video_extractor")
+
+_PW_ROUTE_TIMEOUT = 15.0
+_PW_MAX_REDIRECTS = 5
+_HOP_BY_HOP_REQUEST_HEADERS = frozenset({
+    "host",
+    "content-length",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "upgrade",
+    "te",
+    "accept-encoding",
+})
+_HOP_BY_HOP_RESPONSE_HEADERS = frozenset({
+    "content-encoding",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "upgrade",
+    "te",
+})
 
 _TRANSPORT_KWARGS = (
     "verify",
@@ -273,14 +300,170 @@ def policy_async_client(**kwargs: Any) -> httpx.AsyncClient:
     return httpx.AsyncClient(event_hooks=hooks, **kwargs)
 
 
-def enforce_playwright_route(route: Any, request: Any) -> None:
-    """Abort a blocked Playwright request before Chromium sends it."""
+def _origin_of(url: str) -> tuple[str, str, int]:
+    parsed = urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def _extract_playwright_request_headers(request: Any) -> dict[str, str]:
+    raw_headers: dict[str, str] = {}
+    all_headers_fn = getattr(request, "all_headers", None)
+    if callable(all_headers_fn):
+        try:
+            raw_headers = dict(all_headers_fn() or {})
+        except Exception:
+            raw_headers = {}
+    if not raw_headers:
+        hdrs = getattr(request, "headers", None)
+        if isinstance(hdrs, dict):
+            raw_headers = dict(hdrs)
+
+    cleaned: dict[str, str] = {}
+    for key, value in raw_headers.items():
+        if not isinstance(key, str) or not key or key.startswith(":"):
+            continue
+        if key.lower() in _HOP_BY_HOP_REQUEST_HEADERS:
+            continue
+        cleaned[key] = str(value)
+    return cleaned
+
+
+def _extract_playwright_request_body(request: Any) -> bytes | None:
+    body = getattr(request, "post_data_buffer", None)
+    if isinstance(body, (bytes, bytearray)):
+        return bytes(body)
+    post_data = getattr(request, "post_data", None)
+    if isinstance(post_data, (bytes, bytearray)):
+        return bytes(post_data)
+    if isinstance(post_data, str):
+        return post_data.encode("utf-8")
+    return None
+
+
+def _format_playwright_response_headers(response: httpx.Response) -> dict[str, str]:
+    formatted: dict[str, str] = {}
+    set_cookies: list[str] = []
+    for key, value in response.headers.multi_items():
+        low = key.lower()
+        if low in _HOP_BY_HOP_RESPONSE_HEADERS:
+            continue
+        if low == "set-cookie":
+            set_cookies.append(value)
+            continue
+        if low in formatted:
+            formatted[low] = f"{formatted[low]}, {value}"
+        else:
+            formatted[low] = value
+    if set_cookies:
+        formatted["set-cookie"] = "\n".join(set_cookies)
+    return formatted
+
+
+def _merge_cookie_header(base: str | None, override: str | None) -> str | None:
+    ordered: dict[str, str] = {}
+    for raw in (base, override):
+        if not raw:
+            continue
+        for part in raw.split(";"):
+            item = part.strip()
+            if not item or "=" not in item:
+                continue
+            name, val = item.split("=", 1)
+            ordered[name.strip()] = val.strip()
+    if not ordered:
+        return None
+    return "; ".join(f"{name}={val}" for name, val in ordered.items())
+
+
+def enforce_playwright_route(route: Any, request: Any, *, context: Any = None) -> None:
+    """Validate and fulfill a Playwright request via the DNS-pinned policy client.
+
+    Never falls back to unpinned ``route.continue_()`` so Chromium cannot perform
+    an independent DNS lookup after validation (closing the DNS-rebinding window).
+    """
+    url = str(getattr(request, "url", "") or "")
     try:
-        validate_and_resolve_url(str(request.url), require_resolution=True)
+        validate_and_resolve_url(url, require_resolution=True)
     except BlockedUrlError:
         route.abort("blockedbyclient")
         return
-    route.continue_()
+
+    method = str(getattr(request, "method", None) or "GET").upper()
+    headers = _extract_playwright_request_headers(request)
+    body = _extract_playwright_request_body(request)
+
+    initial_cookie: str | None = None
+    for key in list(headers):
+        if key.lower() == "cookie":
+            initial_cookie = headers.pop(key)
+    initial_origin = _origin_of(url)
+
+    def apply_scoped_cookies(req: httpx.Request) -> None:
+        target = str(req.url)
+        ensure_allowed_url(target)
+        jar_cookie = req.headers.get("cookie")
+        if context is not None and callable(getattr(context, "cookies", None)):
+            try:
+                rows = context.cookies([target]) or []
+            except Exception:
+                rows = []
+            ctx_cookie = "; ".join(
+                f"{row['name']}={row['value']}"
+                for row in rows
+                if isinstance(row, dict) and row.get("name") is not None
+            )
+            merged = _merge_cookie_header(ctx_cookie or None, jar_cookie)
+            if merged:
+                req.headers["Cookie"] = merged
+            else:
+                req.headers.pop("Cookie", None)
+            return
+
+        if initial_cookie and _origin_of(target) == initial_origin:
+            merged = _merge_cookie_header(initial_cookie, jar_cookie)
+            if merged:
+                req.headers["Cookie"] = merged
+        elif not jar_cookie:
+            req.headers.pop("Cookie", None)
+
+    try:
+        with policy_client(
+            follow_redirects=True,
+            max_redirects=_PW_MAX_REDIRECTS,
+            timeout=_PW_ROUTE_TIMEOUT,
+            event_hooks={"request": [apply_scoped_cookies]},
+        ) as client:
+            resp = client.request(method, url, headers=headers, content=body)
+    except BlockedUrlError:
+        route.abort("blockedbyclient")
+        return
+    except (httpx.HTTPError, OSError):
+        route.abort("failed")
+        return
+
+    route.fulfill(
+        status=resp.status_code,
+        headers=_format_playwright_response_headers(resp),
+        body=resp.content,
+    )
+
+
+def enforce_playwright_websocket(ws: Any) -> None:
+    """Block WebSocket egress from Playwright browser contexts."""
+    ws.close(code=1008, reason="WebSocket blocked")
+
+
+def configure_playwright_context(ctx: Any) -> None:
+    """Register pinned HTTP(S) routing and WebSocket blocking on a Playwright context."""
+    ctx.route("**/*", lambda route, request: enforce_playwright_route(route, request, context=ctx))
+    route_ws = getattr(ctx, "route_web_socket", None)
+    if callable(route_ws):
+        route_ws("**/*", enforce_playwright_websocket)
+    else:
+        log.warning("Playwright context missing route_web_socket; WebSocket interception unavailable")
 
 
 def blocked_result_url(result: dict) -> tuple[str, str] | None:
