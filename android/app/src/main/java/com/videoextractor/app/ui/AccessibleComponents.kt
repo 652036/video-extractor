@@ -1,6 +1,7 @@
 package com.videoextractor.app.ui
 
 import android.view.View
+import androidx.annotation.VisibleForTesting
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -56,6 +57,10 @@ import com.videoextractor.app.model.DownloadState
 object PreviewAccessibilityPolicy {
     const val DEFAULT_CONTROLLER_TIMEOUT_MS = 5000
     const val TOUCH_EXPLORATION_CONTROLLER_TIMEOUT_MS = 0
+
+    @VisibleForTesting
+    @Volatile
+    internal var touchExplorationOverrideForTest: Boolean? = null
 
     fun controllerShowTimeoutMs(isTouchExplorationEnabled: Boolean): Int =
         if (isTouchExplorationEnabled) TOUCH_EXPLORATION_CONTROLLER_TIMEOUT_MS else DEFAULT_CONTROLLER_TIMEOUT_MS

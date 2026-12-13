@@ -12,6 +12,7 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.provider.MediaStore
+import com.videoextractor.app.BuildConfig
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.IsoBmffValidator
 import com.videoextractor.app.core.MediaContent
@@ -29,6 +30,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -477,13 +479,18 @@ object MediaDownloader {
         context: Context,
         video: ExtractedVideo,
         onProgress: (DownloadState.Downloading) -> Unit,
-    ): DownloadState = MediaDownloaderEngine(
-        httpClient = HttpClients.downloadH1,
-        cookieProvider = HttpClients::webViewCookiesFor,
-        availableBytesProvider = ::availableBytesAt,
-        tempDirProvider = { context.cacheDir },
-        galleryStore = AndroidMediaStoreGalleryStore(context),
-    ).downloadToGallery(video, onProgress)
+    ): DownloadState {
+        val useLoopbackFixture = BuildConfig.ALLOW_LOOPBACK_FIXTURES &&
+            video.engine == "local-fixture" &&
+            video.directUrl.toHttpUrlOrNull()?.let(HttpClients::isBenchmarkFixtureUrl) == true
+        return MediaDownloaderEngine(
+            httpClient = if (useLoopbackFixture) HttpClients.benchmarkPlayback else HttpClients.downloadH1,
+            cookieProvider = if (useLoopbackFixture) { _ -> null } else HttpClients::webViewCookiesFor,
+            availableBytesProvider = ::availableBytesAt,
+            tempDirProvider = { context.cacheDir },
+            galleryStore = AndroidMediaStoreGalleryStore(context),
+        ).downloadToGallery(video, onProgress)
+    }
 
     internal suspend fun downloadToGallery(
         engine: MediaDownloaderEngine,
