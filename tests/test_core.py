@@ -24,6 +24,7 @@ from app.engines.ytdlp import (
     _DownloadBudget,
     _cleanup_download_artifacts,
     _pick_preview_format,
+    _ydl_opts,
 )
 from app.extract import extract_media
 from app.jobs import Job, JobStore
@@ -268,6 +269,70 @@ def test_pick_preview_format_prefers_progressive_mp4():
             ],
             None,
         ),
+        # Split tracks where audio-only m4a omits both vcodec and acodec must NOT fall back to silent video
+        (
+            [
+                {"url": "https://cdn/v1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"url": "https://cdn/a128.m4a", "ext": "m4a"},
+            ],
+            None,
+        ),
+        # Split tracks where audio-only webm omits vcodec (detected via resolution/abr) must NOT be picked
+        (
+            [
+                {"url": "https://cdn/v1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"url": "https://cdn/audio.webm", "ext": "webm", "resolution": "audio only", "abr": 128},
+            ],
+            None,
+        ),
+        # Split tracks where audio-only webm omits vcodec/acodec (detected via video_ext/audio_ext)
+        (
+            [
+                {"url": "https://cdn/unknown1080.mp4", "ext": "mp4", "height": 1080},
+                {"url": "https://cdn/audio.webm", "ext": "webm", "video_ext": "none", "audio_ext": "webm"},
+            ],
+            None,
+        ),
+        # Muxed MP4 with omitted acodec but audio_ext/abr metadata qualifies for tier 2 over separate audio
+        (
+            [
+                {"url": "https://cdn/v1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"url": "https://cdn/a128.m4a", "ext": "m4a", "vcodec": "none", "abr": 128},
+                {"url": "https://cdn/muxed720.mp4", "ext": "mp4", "vcodec": "avc1", "audio_ext": "mp4", "height": 720},
+            ],
+            "https://cdn/muxed720.mp4",
+        ),
+        # Storyboard mhtml with vcodec=none, acodec=none does NOT disable preview on genuinely silent video
+        (
+            [
+                {"url": "https://cdn/silent720.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 720},
+                {"url": "https://cdn/sb0.mhtml", "ext": "mhtml", "vcodec": "none", "acodec": "none"},
+            ],
+            "https://cdn/silent720.mp4",
+        ),
+        # Malformed abr/asr values (None, bad strings, booleans, non-positive) never raise or spoof audio
+        (
+            [
+                {
+                    "url": "https://cdn/silent720.mp4",
+                    "ext": "mp4",
+                    "vcodec": "avc1",
+                    "acodec": "none",
+                    "height": 720,
+                    "abr": True,
+                    "asr": "not-a-number",
+                },
+                {
+                    "url": "https://cdn/sb.mhtml",
+                    "ext": "mhtml",
+                    "vcodec": "none",
+                    "acodec": None,
+                    "abr": False,
+                    "asr": 0,
+                },
+            ],
+            "https://cdn/silent720.mp4",
+        ),
     ],
 )
 def test_pick_preview_format_matrix(formats, expected_url):
@@ -276,6 +341,8 @@ def test_pick_preview_format_matrix(formats, expected_url):
 
 
 def test_ytdlp_extract_offline_preview_and_merge_classification(monkeypatch):
+    real_ydl_cls = yt_dlp.YoutubeDL
+
     def run_with_info(info: dict) -> dict:
         class FakeYdl:
             def __init__(self, _opts):
@@ -381,6 +448,101 @@ def test_ytdlp_extract_offline_preview_and_merge_classification(monkeypatch):
     assert silent["ok"] is True
     assert silent["needs_merge"] is False
     assert silent["preview_direct_url"] == "https://media.test/silent.mp4"
+
+    # 5. Real yt_dlp.YoutubeDL.process_video_result output where audio-only m4a omits acodec
+    url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    raw_split_info = {
+        "id": "demo-omitted-acodec",
+        "title": "Real Process Video Result Split",
+        "webpage_url": url,
+        "extractor": "youtube",
+        "extractor_key": "Youtube",
+        "formats": [
+            {
+                "format_id": "v1080",
+                "url": "https://media.test/v1080.mp4",
+                "ext": "mp4",
+                "vcodec": "avc1",
+                "acodec": "none",
+                "height": 1080,
+            },
+            {
+                "format_id": "a128",
+                "url": "https://media.test/a128.m4a",
+                "ext": "m4a",
+                "vcodec": "none",
+                "abr": 128,
+            },
+        ],
+    }
+    with real_ydl_cls(_ydl_opts(url)) as real_ydl:
+        processed_split = real_ydl.process_video_result(raw_split_info, download=False)
+    assert any(f.get("format_id") == "a128" and f.get("acodec") is None for f in processed_split["formats"])
+    real_split_res = run_with_info(processed_split)
+    assert real_split_res["ok"] is True
+    assert real_split_res["needs_merge"] is True
+    assert real_split_res["preview_direct_url"] is None
+
+    # 6. Audio-only webm with omitted vcodec must not be chosen as preview
+    webm_audio_only = run_with_info(
+        {
+            "title": "Split WebM Audio Omitted Vcodec",
+            "url": "https://media.test/v1080.mp4",
+            "ext": "mp4",
+            "vcodec": "avc1",
+            "acodec": "none",
+            "formats": [
+                {"url": "https://media.test/v1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"url": "https://media.test/a128.webm", "ext": "webm", "resolution": "audio only", "abr": 128},
+            ],
+        }
+    )
+    assert webm_audio_only["ok"] is True
+    assert webm_audio_only["needs_merge"] is True
+    assert webm_audio_only["preview_direct_url"] is None
+
+    # 7. requested_downloads[0] omits vcodec/acodec -> falls back to info codecs
+    req_dl_fallback = run_with_info(
+        {
+            "title": "Requested Downloads Codec Fallback",
+            "vcodec": "avc1",
+            "acodec": "none",
+            "requested_downloads": [
+                {
+                    "url": "https://media.test/v1080.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                }
+            ],
+            "formats": [
+                {"url": "https://media.test/v1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"url": "https://media.test/a128.m4a", "ext": "m4a", "abr": 128},
+            ],
+        }
+    )
+    assert req_dl_fallback["ok"] is True
+    assert req_dl_fallback["needs_merge"] is True
+    assert req_dl_fallback["preview_direct_url"] is None
+
+    # 8. Audio-only requested_downloads[0] with omitted vcodec marks needs_merge=True
+    audio_only_req_dl = run_with_info(
+        {
+            "title": "Audio Only Selected",
+            "requested_downloads": [
+                {
+                    "url": "https://media.test/a128.m4a",
+                    "ext": "m4a",
+                    "protocol": "https",
+                }
+            ],
+            "formats": [
+                {"url": "https://media.test/a128.m4a", "ext": "m4a"},
+            ],
+        }
+    )
+    assert audio_only_req_dl["ok"] is True
+    assert audio_only_req_dl["needs_merge"] is True
+    assert audio_only_req_dl["preview_direct_url"] is None
 
 
 @pytest.mark.usefixtures("mock_public_dns")
