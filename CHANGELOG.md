@@ -4,6 +4,13 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)规范。
 
+## [1.3.1] - 2026-12-13
+
+### Android
+
+- 修复抖音分享短链直连展开失败时，内置浏览器已打开作品页却找不到视频的问题。
+- 改善 Clash 等 VPN 在 Fake-IP 模式下的抖音解析、预览和保存兼容性。仅对受支持的抖音域名使用已连接的 VPN，继续拦截本地和内网地址。
+
 ## [1.3.0] - 2026-12-13
 
 ### Android
