@@ -202,10 +202,7 @@ fun InteractiveWebViewDialog(
                                     if (checked !is ExtractResult.Success) return
                                     val safeVideo = checked.video
                                     post {
-                                        val prev = capturedVideo
-                                        val prevIsStructured = prev != null &&
-                                            (prev.engine.endsWith("router") || prev.engine.endsWith("mtop"))
-                                        if (isStructured || !prevIsStructured) {
+                                        if (SniffHelper.shouldReplaceCapturedVideo(capturedVideo, safeVideo, isStructured)) {
                                             capturedVideo = safeVideo
                                         }
                                     }

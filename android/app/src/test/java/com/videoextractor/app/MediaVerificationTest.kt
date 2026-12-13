@@ -64,8 +64,12 @@ class MediaVerificationTest {
     @Test fun snifferRejectsSilentRedditDashMp4AndAcceptsManifests() {
         assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/DASH_720.mp4"))
         assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/DASH_1080.mp4?source=fallback"))
+        assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/CMAF_720.mp4"))
+        assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/CMAF_1080.mp4?source=fallback"))
+        assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/cmaf_480.MP4#t=1"))
         assertTrue(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/HLSPlaylist.m3u8"))
         assertTrue(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/DASHPlaylist.mpd"))
+        assertTrue(SniffHelper.looksLikeMediaUrl("https://cdn.example.com/videos/CMAF_1080.mp4"))
     }
 
     @Test fun sniffedRedditAndBilibiliTracksCannotBypassPlatformCompletenessChecks() {
