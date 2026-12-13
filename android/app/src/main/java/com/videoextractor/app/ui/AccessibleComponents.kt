@@ -6,6 +6,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.FlowRowScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -260,6 +264,85 @@ fun AccessibleStatusText(
 }
 
 @Composable
+fun AccessibleLinearProgress(
+    contentDescription: String,
+    stateDescription: String,
+    modifier: Modifier = Modifier,
+    progress: (() -> Float)? = null,
+    color: Color = AccentSky,
+    trackColor: Color = SurfaceVariantDark,
+) {
+    val semanticsModifier = modifier.semantics {
+        this.contentDescription = contentDescription
+        this.stateDescription = stateDescription
+    }
+    if (progress != null) {
+        LinearProgressIndicator(
+            progress = progress,
+            modifier = semanticsModifier,
+            color = color,
+            trackColor = trackColor,
+        )
+    } else {
+        LinearProgressIndicator(
+            modifier = semanticsModifier,
+            color = color,
+            trackColor = trackColor,
+        )
+    }
+}
+
+@Composable
+fun AccessibleActionBanner(
+    containerColor: Color,
+    modifier: Modifier = Modifier,
+    shape: Shape? = null,
+    liveRegionMode: LiveRegionMode = LiveRegionMode.Polite,
+    messageContent: @Composable ColumnScope.() -> Unit,
+    actionContent: @Composable () -> Unit,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(if (shape != null) Modifier.clip(shape) else Modifier)
+            .background(containerColor)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        LiveStatusRegion(
+            liveRegionMode = liveRegionMode,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp)
+                .semantics(mergeDescendants = true) {},
+        ) {
+            Column(content = messageContent)
+        }
+        actionContent()
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun MergedChipGroup(
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+    horizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(6.dp),
+    verticalArrangement: Arrangement.Vertical = Arrangement.spacedBy(6.dp),
+    content: @Composable FlowRowScope.() -> Unit,
+) {
+    FlowRow(
+        modifier = modifier.clearAndSetSemantics {
+            this.contentDescription = contentDescription
+        },
+        horizontalArrangement = horizontalArrangement,
+        verticalArrangement = verticalArrangement,
+        content = content,
+    )
+}
+
+@Composable
 fun StatusCard(
     title: String,
     message: String,
@@ -321,41 +404,37 @@ fun DownloadStatusSection(
                 val milestoneAnnouncement = milestoneTracker.update(downloadState)
                 if (downloadState.progress >= 0f) {
                     val pct = (downloadState.progress * 100).toInt().coerceIn(0, 100)
-                    LinearProgressIndicator(
+                    AccessibleLinearProgress(
+                        contentDescription = "视频下载进度",
+                        stateDescription = "$pct%",
                         progress = { downloadState.progress },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(4.dp))
-                            .semantics {
-                                contentDescription = "视频下载进度"
-                                stateDescription = "$pct%"
-                            },
+                            .clip(RoundedCornerShape(4.dp)),
                         color = SuccessGreen,
                         trackColor = SurfaceVariantDark,
                     )
                 } else {
-                    LinearProgressIndicator(
+                    AccessibleLinearProgress(
+                        contentDescription = "视频下载进度",
+                        stateDescription = downloadState.stage.ifBlank { "正在下载" },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(4.dp))
-                            .semantics {
-                                contentDescription = "视频下载进度"
-                                stateDescription = downloadState.stage.ifBlank { "正在下载" }
-                            },
+                            .clip(RoundedCornerShape(4.dp)),
                         color = SuccessGreen,
                         trackColor = SurfaceVariantDark,
                     )
                 }
-                // Dedicated milestone-throttled live region; raw speed/bytes text below stays out of liveRegion.
-                Box(
-                    modifier = Modifier
-                        .size(1.dp)
-                        .semantics {
-                            liveRegion = LiveRegionMode.Polite
-                            contentDescription = milestoneAnnouncement
-                        },
-                )
                 Spacer(modifier = Modifier.height(6.dp))
+                if (milestoneAnnouncement.isNotBlank()) {
+                    AccessibleStatusText(
+                        text = milestoneAnnouncement,
+                        liveRegionMode = LiveRegionMode.Polite,
+                        color = AccentSky,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
                 val pctText = if (downloadState.progress >= 0f) "${(downloadState.progress * 100).toInt()}%" else ""
                 val speedText = if (downloadState.speedBytesPerSec > 0L) " · ${formatSpeed(downloadState.speedBytesPerSec)}" else ""
                 val sizeText = if (downloadState.totalBytes > 0L) {
@@ -368,6 +447,7 @@ fun DownloadStatusSection(
                     color = AccentSky,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(top = 2.dp),
                 )
                 Text(
                     text = "已开启前台保活服务：切到后台或锁屏仍会继续下载，通知栏可随时查看或取消",
@@ -379,19 +459,11 @@ fun DownloadStatusSection(
 
             is DownloadState.Saved -> {
                 Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(SurfaceVariantDark)
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .semantics {
-                            liveRegion = LiveRegionMode.Polite
-                        },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                AccessibleActionBanner(
+                    containerColor = SurfaceVariantDark,
+                    shape = RoundedCornerShape(10.dp),
+                    liveRegionMode = LiveRegionMode.Polite,
+                    messageContent = {
                         Text(
                             "已保存到相册 (Movies/VideoExtractor)",
                             color = SuccessGreen,
@@ -405,12 +477,14 @@ fun DownloadStatusSection(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                    }
-                    TextButton(onClick = { onOpenSaved(downloadState.uriString) }) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = AccentSky, modifier = Modifier.size(16.dp))
-                        Text("打开", color = AccentSky)
-                    }
-                }
+                    },
+                    actionContent = {
+                        TextButton(onClick = { onOpenSaved(downloadState.uriString) }) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = AccentSky, modifier = Modifier.size(16.dp))
+                            Text("打开", color = AccentSky)
+                        }
+                    },
+                )
             }
 
             is DownloadState.Failed -> {

@@ -13,6 +13,7 @@ import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,7 +27,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -39,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -79,99 +80,19 @@ fun InteractiveWebViewDialog(
         onDismissRequest = { onDismiss(false) },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = BgDark,
+        InteractiveWebViewDialogContent(
+            currentTitle = currentTitle,
+            loadProgress = loadProgress,
+            capturedVideo = capturedVideo,
+            onClose = { onDismiss(false) },
+            onReload = {
+                capturedVideo = null
+                webViewRef?.reload()
+            },
+            onRetryExtract = { onDismiss(true) },
+            onCaptured = onCaptured,
         ) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(SurfaceDark)
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    IconButton(onClick = { onDismiss(false) }) {
-                        Icon(Icons.Default.Close, contentDescription = "关闭", tint = TextPrimary)
-                    }
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 6.dp),
-                    ) {
-                        Text(
-                            text = currentTitle,
-                            color = TextPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "本地登录 Cookie 仅存于本机；播放视频即可自动嗅探",
-                            color = TextMuted,
-                            fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    IconButton(onClick = {
-                        capturedVideo = null
-                        webViewRef?.reload()
-                    }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = TextPrimary)
-                    }
-                    TextButton(onClick = { onDismiss(true) }) {
-                        Text("重试解析", color = AccentSky, fontWeight = FontWeight.SemiBold)
-                    }
-                }
-
-                if (loadProgress in 1..99) {
-                    LinearProgressIndicator(
-                        progress = { loadProgress / 100f },
-                        modifier = Modifier.fillMaxWidth(),
-                        color = AccentSky,
-                        trackColor = SurfaceVariantDark,
-                    )
-                }
-
-                capturedVideo?.let { video ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(ColorBannerBg)
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                            Text(
-                                text = "已捕获 ${video.platform} 视频候选，请预览确认",
-                                color = SuccessGreen,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = video.title,
-                                color = TextPrimary,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        Button(
-                            onClick = { onCaptured(video) },
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen),
-                        ) {
-                            Text("立即提取", color = BgDark, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
-
-                Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    AndroidView(
+            AndroidView(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
                             CookieManager.getInstance().setAcceptCookie(true)
@@ -381,8 +302,115 @@ fun InteractiveWebViewDialog(
                             wv.destroy()
                         },
                     )
+        }
+    }
+}
+
+@Composable
+internal fun InteractiveWebViewDialogContent(
+    currentTitle: String,
+    loadProgress: Int,
+    capturedVideo: ExtractedVideo?,
+    onClose: () -> Unit,
+    onReload: () -> Unit,
+    onRetryExtract: () -> Unit,
+    onCaptured: (ExtractedVideo) -> Unit,
+    modifier: Modifier = Modifier,
+    webViewContent: @Composable BoxScope.() -> Unit = {},
+) {
+    Surface(
+        modifier = modifier.fillMaxSize(),
+        color = BgDark,
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(SurfaceDark)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                IconButton(onClick = onClose) {
+                    Icon(Icons.Default.Close, contentDescription = "关闭", tint = TextPrimary)
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 6.dp),
+                ) {
+                    SectionHeading(
+                        text = currentTitle,
+                        color = TextPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "本地登录 Cookie 仅存于本机；播放视频即可自动嗅探",
+                        color = TextMuted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                IconButton(onClick = onReload) {
+                    Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = TextPrimary)
+                }
+                TextButton(onClick = onRetryExtract) {
+                    Text("重试解析", color = AccentSky, fontWeight = FontWeight.SemiBold)
                 }
             }
+
+            if (loadProgress in 1..99) {
+                AccessibleLinearProgress(
+                    contentDescription = "网页加载进度",
+                    stateDescription = "$loadProgress%",
+                    progress = { loadProgress / 100f },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = AccentSky,
+                    trackColor = SurfaceVariantDark,
+                )
+            }
+
+            capturedVideo?.let { video ->
+                AccessibleActionBanner(
+                    containerColor = ColorBannerBg,
+                    liveRegionMode = LiveRegionMode.Polite,
+                    messageContent = {
+                        Text(
+                            text = "已捕获 ${video.platform} 视频候选，请预览确认",
+                            color = SuccessGreen,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = video.title,
+                            color = TextPrimary,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    actionContent = {
+                        Button(
+                            onClick = { onCaptured(video) },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen),
+                        ) {
+                            Text("立即提取", color = BgDark, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                content = webViewContent,
+            )
         }
     }
 }
