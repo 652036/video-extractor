@@ -443,3 +443,481 @@ def test_enforce_playwright_route_aborts_blocked_and_continues_allowed():
         ("abort", "blockedbyclient"),
         ("continue", None),
     ]
+
+
+# ---------------------------------------------------------------------------
+# yt-dlp extractor policy, request handler, and validating egress proxy tests
+# ---------------------------------------------------------------------------
+
+def _start_loopback_canary():
+    """Start a real local HTTPServer on 127.0.0.1:0 recording all hit paths."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    hits: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            body = b"CANARY_OK"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, port, hits
+
+
+def test_ytdlp_opts_restricts_extractors_disables_file_urls_and_whitelists_ffmpeg_protocols():
+    import yt_dlp
+    from app.engines.ytdlp import ALLOWED_EXTRACTORS, _PolicyHttpxRH, _install_policy_request_handler, _ydl_opts
+
+    opts = _ydl_opts("https://www.reddit.com/r/example/comments/abc123/test_post/")
+    assert opts["allowed_extractors"] == list(ALLOWED_EXTRACTORS)
+    lowered = {name.lower() for name in opts["allowed_extractors"]}
+    assert "generic" not in lowered
+    assert "default" not in lowered
+    assert opts["enable_file_urls"] is False
+    assert opts["hls_prefer_native"] is True
+    ffmpeg_args = opts["external_downloader_args"]["ffmpeg_i"]
+    assert "-protocol_whitelist" in ffmpeg_args
+    wl = ffmpeg_args[ffmpeg_args.index("-protocol_whitelist") + 1]
+    assert "file" not in wl.split(",")
+    assert set(wl.split(",")).issubset({"http", "https", "tcp", "tls", "crypto"})
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        _install_policy_request_handler(ydl)
+        loaded_names = {ie.IE_NAME.lower() for ie in ydl._ies.values()}
+        assert "generic" not in loaded_names
+        assert "reddit" in loaded_names
+        assert list(ydl._request_director.handlers.keys()) == [_PolicyHttpxRH.RH_KEY]
+
+
+@pytest.mark.usefixtures("mock_public_dns")
+def test_ytdlp_reddit_ie_delegation_blocks_loopback_canary_via_api_parse(monkeypatch):
+    import json
+    from app import extract
+    from app.engines import ytdlp as ytdlp_mod
+    from app.engines.ytdlp import YtDlpEngine, _install_policy_request_handler, _ydl_opts
+    import yt_dlp
+    from yt_dlp.networking.exceptions import RequestError
+
+    server, port, hits = _start_loopback_canary()
+    canary_url = f"http://127.0.0.1:{port}/policy-check-canary"
+    reddit_post_url = "https://www.reddit.com/r/example/comments/abc123/test_post/"
+    synthetic_reddit = [
+        {
+            "kind": "Listing",
+            "data": {
+                "children": [
+                    {
+                        "kind": "t3",
+                        "data": {
+                            "id": "abc123",
+                            "title": "Synthetic Reddit Link Post",
+                            "url": canary_url,
+                            "is_video": False,
+                            "domain": f"127.0.0.1:{port}",
+                            "permalink": "/r/example/comments/abc123/test_post/",
+                            "created_utc": 1700000000,
+                            "author": "tester",
+                            "subreddit": "example",
+                        },
+                    }
+                ]
+            },
+        }
+    ]
+
+    def reddit_transport(req: httpx.Request) -> httpx.Response:
+        if "reddit.com" in str(req.url):
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/json"},
+                content=json.dumps(synthetic_reddit).encode("utf-8"),
+            )
+        raise AssertionError(f"Unexpected outbound request to {req.url}")
+
+    async def run_in_process(fn, *args, timeout=None, cookie_opts=None, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setenv("VIDEO_EXTRACTOR_ALLOWED_HOSTS", "127.0.0.1,testserver")
+    monkeypatch.setattr(extract.EXTRACT_PROCESS_WORK, "run", run_in_process)
+    monkeypatch.setattr(extract, "get_engines", lambda: [YtDlpEngine()])
+    monkeypatch.setattr(
+        ytdlp_mod,
+        "policy_client",
+        lambda **kwargs: policy_client(transport=httpx.MockTransport(reddit_transport), **kwargs),
+    )
+
+    try:
+        with TestClient(fastapi_app) as client:
+            resp = client.post(
+                "/api/parse",
+                json={"url": reddit_post_url},
+                headers={"Host": "127.0.0.1:8787"},
+            )
+        assert hits == []
+        data = resp.json()
+        assert data.get("ok") is False
+        assert "CANARY_OK" not in resp.text
+
+        # Direct urlopen through _PolicyHttpxRH must also block loopback and file:// URLs.
+        with yt_dlp.YoutubeDL(_ydl_opts(reddit_post_url)) as ydl:
+            _install_policy_request_handler(ydl)
+            with pytest.raises(RequestError):
+                ydl.urlopen(canary_url)
+            with pytest.raises(RequestError):
+                ydl.urlopen("http://169.254.169.254/latest/meta-data/")
+            with pytest.raises(RequestError):
+                ydl.urlopen("file:///etc/passwd")
+        assert hits == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.usefixtures("mock_public_dns")
+def test_ytdlp_download_to_blocks_loopback_redirects_and_sets_proxy_env(monkeypatch, tmp_path):
+    import os
+    from app.egress_proxy import get_egress_proxy
+    from app.engines import ytdlp as ytdlp_mod
+    from app.engines.ytdlp import YtDlpEngine
+    import yt_dlp
+    from yt_dlp.networking.exceptions import RequestError
+
+    server, port, hits = _start_loopback_canary()
+    canary_url = f"http://127.0.0.1:{port}/redirect-canary"
+    seen_env: dict[str, str | None] = {}
+    seen_opts: dict = {}
+
+    def redirect_transport(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "127.0.0.1":
+            raise AssertionError("policy_client must block redirect before transport")
+        return httpx.Response(302, headers={"Location": canary_url})
+
+    monkeypatch.setattr(
+        ytdlp_mod,
+        "policy_client",
+        lambda **kwargs: policy_client(transport=httpx.MockTransport(redirect_transport), **kwargs),
+    )
+    monkeypatch.setenv("HTTP_PROXY", "http://poison.example:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://poison.example:3128")
+    monkeypatch.setenv("ALL_PROXY", "socks5://poison.example:1080")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost,*")
+
+    def fake_extract_info(self, url, download=True, **_kwargs):
+        seen_opts.update(self.params)
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "no_proxy"):
+            seen_env[key] = os.environ.get(key)
+        # Simulate downloading a manifest/segment that redirects to loopback.
+        self.urlopen("https://cdn.example/video.m3u8")
+        return {}
+
+    monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", fake_extract_info)
+
+    try:
+        outtmpl = str(tmp_path / "video.%(ext)s")
+        with pytest.raises(RequestError):
+            YtDlpEngine().download_to(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                outtmpl,
+                max_bytes=1024 * 1024,
+                max_seconds=30.0,
+            )
+        assert hits == []
+        proxy = get_egress_proxy()
+        assert seen_opts.get("proxy") == proxy.proxy_url
+        assert seen_env["HTTP_PROXY"] == proxy.proxy_url
+        assert seen_env["HTTPS_PROXY"] == proxy.proxy_url
+        assert seen_env["ALL_PROXY"] == proxy.proxy_url
+        assert seen_env["NO_PROXY"] == ""
+        assert seen_env["no_proxy"] == ""
+        # Original env vars must be restored after download_to exits.
+        assert os.environ.get("HTTP_PROXY") == "http://poison.example:3128"
+        assert os.environ.get("NO_PROXY") == "127.0.0.1,localhost,*"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_validating_egress_proxy_enforces_auth_policy_and_ip_pinning(monkeypatch):
+    import base64
+    from app import egress_proxy
+    from app.egress_proxy import ValidatingEgressProxy
+
+    server, port, hits = _start_loopback_canary()
+    orig_create_connection = socket.create_connection
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def raw_proxy_request(proxy_host: str, proxy_port: int, request_bytes: bytes) -> str:
+        with orig_create_connection((proxy_host, proxy_port), timeout=5.0) as sock:
+            sock.sendall(request_bytes)
+            chunks = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        return b"".join(chunks).decode("iso-8859-1", errors="replace")
+
+    try:
+        with ValidatingEgressProxy() as proxy:
+            assert proxy.host == "127.0.0.1"
+            assert proxy.port > 0
+            assert len(proxy.password) >= 16
+
+            # 1. Missing or wrong auth -> 407 before any connection.
+            resp_no_auth = raw_proxy_request(
+                proxy.host,
+                proxy.port,
+                f"GET http://127.0.0.1:{port}/no-auth HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode(),
+            )
+            assert resp_no_auth.startswith("HTTP/1.1 407 ")
+
+            bad_tok = base64.b64encode(b"veproxy:wrong-token").decode("ascii")
+            resp_bad_auth = raw_proxy_request(
+                proxy.host,
+                proxy.port,
+                (
+                    f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Proxy-Authorization: Basic {bad_tok}\r\n\r\n"
+                ).encode(),
+            )
+            assert resp_bad_auth.startswith("HTTP/1.1 407 ")
+
+            # 2. Valid auth against loopback, metadata, RFC1918, non-HTTP schemes -> 403.
+            good_tok = base64.b64encode(f"{proxy.username}:{proxy.password}".encode()).decode("ascii")
+            blocked_http_targets = [
+                f"http://127.0.0.1:{port}/canary",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://10.0.0.1/internal",
+                "http://localhost/admin",
+                "file:///etc/passwd",
+                "ftp://93.184.216.34/video.mp4",
+            ]
+            for target in blocked_http_targets:
+                resp = raw_proxy_request(
+                    proxy.host,
+                    proxy.port,
+                    (
+                        f"GET {target} HTTP/1.1\r\n"
+                        f"Host: target.invalid\r\n"
+                        f"Proxy-Authorization: Basic {good_tok}\r\n\r\n"
+                    ).encode(),
+                )
+                assert resp.startswith("HTTP/1.1 403 "), f"Expected 403 for {target}, got {resp[:40]!r}"
+
+            for authority in (f"127.0.0.1:{port}", "169.254.169.254:443", "10.0.0.1:443", "localhost:443"):
+                resp = raw_proxy_request(
+                    proxy.host,
+                    proxy.port,
+                    (
+                        f"CONNECT {authority} HTTP/1.1\r\n"
+                        f"Host: {authority}\r\n"
+                        f"Proxy-Authorization: Basic {good_tok}\r\n\r\n"
+                    ).encode(),
+                )
+                assert resp.startswith("HTTP/1.1 403 "), f"Expected 403 for CONNECT {authority}, got {resp[:40]!r}"
+
+            # 3. DNS rebinding / private DNS answer -> 403.
+            def rebind_getaddrinfo(host, p, *args, **kwargs):
+                if host == "127.0.0.1":
+                    return orig_getaddrinfo(host, p, *args, **kwargs)
+                return _fake_addrinfo(["127.0.0.1"], p)
+
+            monkeypatch.setattr(network.socket, "getaddrinfo", rebind_getaddrinfo)
+            resp_rebind = raw_proxy_request(
+                proxy.host,
+                proxy.port,
+                (
+                    "CONNECT rebind.example:443 HTTP/1.1\r\n"
+                    "Host: rebind.example:443\r\n"
+                    f"Proxy-Authorization: Basic {good_tok}\r\n\r\n"
+                ).encode(),
+            )
+            assert resp_rebind.startswith("HTTP/1.1 403 ")
+            assert hits == []
+
+            # 4. Verify connect-time IP pinning connects to validated IP literal, not hostname.
+            connected_addrs: list[tuple[str, int]] = []
+
+            def public_getaddrinfo(host, p, *args, **kwargs):
+                if host == "127.0.0.1":
+                    return orig_getaddrinfo(host, p, *args, **kwargs)
+                return _fake_addrinfo(["93.184.216.34"], p)
+
+            monkeypatch.setattr(network.socket, "getaddrinfo", public_getaddrinfo)
+
+            def fake_connect_pinned(ips, p, timeout):
+                for ip in ips:
+                    connected_addrs.append((ip, p))
+                raise OSError("synthetic connect stop")
+
+            monkeypatch.setattr(egress_proxy, "_connect_pinned_ip", fake_connect_pinned)
+            resp_pinned = raw_proxy_request(
+                proxy.host,
+                proxy.port,
+                (
+                    "CONNECT public.example:443 HTTP/1.1\r\n"
+                    "Host: public.example:443\r\n"
+                    f"Proxy-Authorization: Basic {good_tok}\r\n\r\n"
+                ).encode(),
+            )
+            assert resp_pinned.startswith("HTTP/1.1 502 ")
+            assert connected_addrs == [("93.184.216.34", 443)]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_opaque_engines_enforce_validating_egress_proxy_and_override_env(monkeypatch, tmp_path):
+    import hashlib
+    import os
+    import subprocess
+    from types import ModuleType
+    from app.egress_proxy import get_egress_proxy
+    from app.engines import lux, videofetch_engine, youget
+
+    server, port, hits = _start_loopback_canary()
+    canary_url = f"http://127.0.0.1:{port}/opaque-canary"
+    real_subprocess_run = subprocess.run
+
+    monkeypatch.setenv("HTTP_PROXY", "http://poison.example:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://poison.example:3128")
+    monkeypatch.setenv("ALL_PROXY", "socks5://poison.example:1080")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost,*")
+
+    proxy = get_egress_proxy()
+
+    try:
+        # 1. YouGetEngine passes sanitized proxy env and real subprocess cannot reach loopback canary.
+        youget_envs: list[dict[str, str]] = []
+
+        def fake_youget_run(args, **kwargs):
+            env = kwargs.get("env") or {}
+            youget_envs.append(env)
+            # Execute a real Python subprocess with this exact env attempting to reach canary_url.
+            probe = real_subprocess_run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import urllib.request, urllib.error, sys\n"
+                        f"try:\n"
+                        f"    urllib.request.urlopen({canary_url!r}, timeout=5)\n"
+                        f"    sys.exit(0)\n"
+                        f"except urllib.error.HTTPError as e:\n"
+                        f"    print(e.code)\n"
+                        f"    sys.exit(2 if e.code == 403 else 3)\n"
+                    ),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert probe.returncode == 2, f"Expected proxy 403, got rc={probe.returncode} out={probe.stdout!r} err={probe.stderr!r}"
+            return SimpleNamespace(stdout="", stderr="blocked by proxy", returncode=1)
+
+        monkeypatch.setattr(youget.subprocess, "run", fake_youget_run)
+        monkeypatch.setattr(
+            network.socket,
+            "getaddrinfo",
+            lambda host, p, *args, **kwargs: _fake_addrinfo(["93.184.216.34"], p),
+        )
+
+        yg_res = youget.YouGetEngine().extract("https://www.bilibili.com/video/BV1xx411c7mD")
+        assert yg_res["ok"] is False
+        assert len(youget_envs) == 1
+        assert youget_envs[0]["HTTP_PROXY"] == proxy.proxy_url
+        assert youget_envs[0]["HTTPS_PROXY"] == proxy.proxy_url
+        assert youget_envs[0]["ALL_PROXY"] == proxy.proxy_url
+        assert youget_envs[0]["NO_PROXY"] == ""
+        assert youget_envs[0]["no_proxy"] == ""
+        assert hits == []
+
+        # Direct loopback URL is rejected before spawning you-get.
+        yg_blocked = youget.YouGetEngine().extract(canary_url)
+        assert yg_blocked["ok"] is False
+        assert len(youget_envs) == 1
+
+        # 2. LuxEngine passes sanitized proxy env and blocks loopback URLs before execution.
+        local_lux = tmp_path / lux.lux_bin_name()
+        lux_bytes = b"lux-stub-binary"
+        local_lux.write_bytes(lux_bytes)
+        if sys.platform != "win32":
+            local_lux.chmod(0o755)
+        monkeypatch.setattr(lux, "lux_bin_path", lambda: local_lux)
+        monkeypatch.setenv(lux.LUX_SHA256_ENV, hashlib.sha256(lux_bytes).hexdigest())
+
+        lux_envs: list[dict[str, str]] = []
+
+        def fake_lux_run(args, **kwargs):
+            lux_envs.append(kwargs.get("env") or {})
+            return SimpleNamespace(stdout="", stderr="blocked", returncode=1)
+
+        monkeypatch.setattr(lux.subprocess, "run", fake_lux_run)
+        lux.LuxEngine().extract("https://www.douyin.com/video/7321000000000000001")
+        assert len(lux_envs) == 1
+        assert lux_envs[0]["HTTP_PROXY"] == proxy.proxy_url
+        assert lux_envs[0]["HTTPS_PROXY"] == proxy.proxy_url
+        assert lux_envs[0]["ALL_PROXY"] == proxy.proxy_url
+        assert lux_envs[0]["NO_PROXY"] == ""
+        assert lux_envs[0]["no_proxy"] == ""
+
+        lux_blocked = lux.LuxEngine().extract(canary_url)
+        assert lux_blocked["ok"] is False
+        assert len(lux_envs) == 1
+
+        # 3. VideofetchEngine overrides env vars and passes proxy config on Kuaishou & VideoClient.
+        vf_seen: dict = {}
+
+        class StubKuaishou:
+            def __init__(self, **kwargs):
+                self.session = SimpleNamespace(proxies={})
+
+            def _parsefromurlusingrequests(self, page, request_overrides=None):
+                vf_seen["env_http"] = os.environ.get("HTTP_PROXY")
+                vf_seen["env_https"] = os.environ.get("HTTPS_PROXY")
+                vf_seen["env_no_proxy"] = os.environ.get("NO_PROXY")
+                vf_seen["overrides"] = request_overrides
+                vf_seen["session_proxies"] = dict(self.session.proxies)
+                return []
+
+        videodl_mod = ModuleType("videodl")
+        modules_mod = ModuleType("videodl.modules")
+        sources_mod = ModuleType("videodl.modules.sources")
+        kuaishou_mod = ModuleType("videodl.modules.sources.kuaishou")
+        kuaishou_mod.KuaishouVideoClient = StubKuaishou
+        monkeypatch.setitem(sys.modules, "videodl", videodl_mod)
+        monkeypatch.setitem(sys.modules, "videodl.modules", modules_mod)
+        monkeypatch.setitem(sys.modules, "videodl.modules.sources", sources_mod)
+        monkeypatch.setitem(sys.modules, "videodl.modules.sources.kuaishou", kuaishou_mod)
+
+        videofetch_engine.VideofetchEngine().extract("https://www.kuaishou.com/short-video/3x1234567890")
+        assert vf_seen["env_http"] == proxy.proxy_url
+        assert vf_seen["env_https"] == proxy.proxy_url
+        assert vf_seen["env_no_proxy"] == ""
+        assert vf_seen["overrides"]["proxies"] == {"http": proxy.proxy_url, "https": proxy.proxy_url}
+        assert vf_seen["session_proxies"] == {"http": proxy.proxy_url, "https": proxy.proxy_url}
+        # Env restored after VideofetchEngine.extract.
+        assert os.environ.get("HTTP_PROXY") == "http://poison.example:3128"
+        assert os.environ.get("NO_PROXY") == "127.0.0.1,localhost,*"
+
+        vf_blocked = videofetch_engine.VideofetchEngine().extract(canary_url)
+        assert vf_blocked["ok"] is False
+        assert hits == []
+    finally:
+        server.shutdown()
+        server.server_close()
+

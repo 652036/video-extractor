@@ -6,6 +6,8 @@ import logging
 
 from ..config import DOWNLOAD_DIR, VIDEOFETCH_ALLOW
 from ..cookies import current, httpx_cookie_jar
+from ..egress_proxy import get_egress_proxy, scoped_proxy_env
+from ..network import BlockedUrlError, ensure_allowed_url
 from ..redaction import redact_exception
 from ..urls import is_kuaishou, ytdlp_url
 from ..util import looks_like_login_error, platform_of
@@ -61,6 +63,24 @@ def _overrides() -> dict:
     return {}
 
 
+def _configure_session_proxies(target, proxy_url: str) -> None:
+    """Attach validating egress proxy to any underlying requests.Session objects."""
+    proxies = {"http": proxy_url, "https": proxy_url}
+    sess = getattr(target, "session", None)
+    if sess is not None and hasattr(sess, "proxies"):
+        try:
+            sess.proxies.update(proxies)
+        except Exception:
+            try:
+                sess.proxies = dict(proxies)
+            except Exception:
+                pass
+    clients = getattr(target, "video_clients", None)
+    if isinstance(clients, dict):
+        for sub in clients.values():
+            _configure_session_proxies(sub, proxy_url)
+
+
 class VideofetchEngine:
     stage = 20
     name = "videofetch"
@@ -78,11 +98,18 @@ class VideofetchEngine:
 
     def extract(self, url: str) -> dict:
         try:
-            if is_kuaishou(url):
-                infos = self._kuaishou_requests(url)
-            else:
-                # VideoClient.parsefromurl(url) does not accept request_overrides.
-                infos = _client().parsefromurl(url)
+            ensure_allowed_url(url)
+            proxy = get_egress_proxy()
+            with scoped_proxy_env(proxy.proxy_url):
+                if is_kuaishou(url):
+                    infos = self._kuaishou_requests(url, proxy_url=proxy.proxy_url)
+                else:
+                    # VideoClient.parsefromurl(url) does not accept request_overrides.
+                    client = _client()
+                    _configure_session_proxies(client, proxy.proxy_url)
+                    infos = client.parsefromurl(url)
+        except BlockedUrlError as exc:
+            return {"ok": False, "error": str(exc)[:240]}
         except Exception as exc:
             msg = str(exc)
             if looks_like_login_error(msg):
@@ -130,7 +157,7 @@ class VideofetchEngine:
             "page_url": url,
         }
 
-    def _kuaishou_requests(self, url: str):
+    def _kuaishou_requests(self, url: str, *, proxy_url: str | None = None):
         """Skip DrissionPage (headless) — it is what timed out in smoke tests."""
         from videodl.modules.sources.kuaishou import KuaishouVideoClient
 
@@ -140,29 +167,39 @@ class VideofetchEngine:
             work_dir=str(DOWNLOAD_DIR),
             max_retries=2,
         )
-        return ks._parsefromurlusingrequests(page, request_overrides=_overrides() or None)
+        effective_proxy = proxy_url or get_egress_proxy().proxy_url
+        _configure_session_proxies(ks, effective_proxy)
+        overrides = _overrides()
+        overrides_with_proxy = dict(overrides)
+        overrides_with_proxy["proxies"] = {"http": effective_proxy, "https": effective_proxy}
+        return ks._parsefromurlusingrequests(page, request_overrides=overrides_with_proxy)
 
     def download_to(self, url: str, dest_dir: str) -> str | None:
-        if is_kuaishou(url):
-            infos = self._kuaishou_requests(url)
+        ensure_allowed_url(url)
+        proxy = get_egress_proxy()
+        with scoped_proxy_env(proxy.proxy_url):
+            if is_kuaishou(url):
+                infos = self._kuaishou_requests(url, proxy_url=proxy.proxy_url)
+                if not infos:
+                    return None
+                from videodl.modules.sources.kuaishou import KuaishouVideoClient
+
+                ks = KuaishouVideoClient(disable_print=True, work_dir=dest_dir, max_retries=2)
+                _configure_session_proxies(ks, proxy.proxy_url)
+                ks.download(infos)
+                for info in infos:
+                    path = getattr(info, "save_path", None)
+                    if path:
+                        return str(path)
+                return None
+            client = _client()
+            _configure_session_proxies(client, proxy.proxy_url)
+            infos = client.parsefromurl(url)
             if not infos:
                 return None
-            from videodl.modules.sources.kuaishou import KuaishouVideoClient
-
-            ks = KuaishouVideoClient(disable_print=True, work_dir=dest_dir, max_retries=2)
-            ks.download(infos)
+            client.download(infos)
             for info in infos:
                 path = getattr(info, "save_path", None)
                 if path:
                     return str(path)
             return None
-        client = _client()
-        infos = client.parsefromurl(url)
-        if not infos:
-            return None
-        client.download(infos)
-        for info in infos:
-            path = getattr(info, "save_path", None)
-            if path:
-                return str(path)
-        return None
