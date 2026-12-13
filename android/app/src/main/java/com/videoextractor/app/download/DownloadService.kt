@@ -53,21 +53,139 @@ object DownloadBus {
 
     internal val currentGen = AtomicLong(0L)
 
-    internal fun setActive(video: ExtractedVideo?, state: DownloadState) {
-        _activeVideo.value = video
-        _state.value = state
-    }
+    private val stateLock = Any()
+    private var activeJobGen: Long = -1L
+    private var activeJob: Job? = null
 
-    internal fun updateStateIfGen(gen: Long, state: DownloadState) {
-        if (currentGen.get() == gen) {
+    internal fun setActive(video: ExtractedVideo?, state: DownloadState) {
+        synchronized(stateLock) {
+            _activeVideo.value = video
             _state.value = state
         }
     }
 
+    internal fun updateStateIfGen(gen: Long, state: DownloadState) {
+        synchronized(stateLock) {
+            if (currentGen.get() == gen) {
+                _state.value = state
+            }
+        }
+    }
+
+    internal fun registerActiveJob(gen: Long, job: Job): Boolean {
+        val registered = synchronized(stateLock) {
+            if (currentGen.get() != gen) {
+                false
+            } else {
+                activeJobGen = gen
+                activeJob = job
+                true
+            }
+        }
+        if (!registered) {
+            job.cancel()
+        }
+        return registered
+    }
+
+    internal fun clearActiveJob(job: Job) {
+        synchronized(stateLock) {
+            if (activeJob === job) {
+                activeJob = null
+                activeJobGen = -1L
+            }
+        }
+    }
+
+    internal fun cancelActiveDownload(
+        emitCancelledState: Boolean,
+        pendingQueue: ConcurrentHashMap<Long, ExtractedVideo>,
+    ): DownloadService.CancelResult {
+        val jobToCancel: Job?
+        val result: DownloadService.CancelResult
+        synchronized(stateLock) {
+            val active = _activeVideo.value
+            val cancelGen = currentGen.incrementAndGet()
+            pendingQueue.clear()
+            if (emitCancelledState) {
+                _activeVideo.value = active
+                _state.value = DownloadState.Cancelled()
+            } else {
+                _activeVideo.value = null
+                _state.value = DownloadState.Idle
+            }
+            jobToCancel = if (activeJobGen in 0L until cancelGen) {
+                val job = activeJob
+                activeJob = null
+                activeJobGen = -1L
+                job
+            } else {
+                null
+            }
+            result = DownloadService.CancelResult(
+                generation = cancelGen,
+                cancelledTitle = active?.title,
+            )
+        }
+        jobToCancel?.cancel()
+        return result
+    }
+
+    internal fun startNewGeneration(
+        video: ExtractedVideo,
+        pendingQueue: ConcurrentHashMap<Long, ExtractedVideo>,
+    ): Long {
+        val prevJobToCancel: Job?
+        val gen: Long
+        synchronized(stateLock) {
+            gen = currentGen.incrementAndGet()
+            pendingQueue[gen] = video
+            _activeVideo.value = video
+            _state.value = DownloadState.Downloading(-1f, 0L, -1L, 0L, 1, "正在启动后台下载…")
+            prevJobToCancel = if (activeJobGen in 0L until gen) {
+                val job = activeJob
+                activeJob = null
+                activeJobGen = -1L
+                job
+            } else {
+                null
+            }
+        }
+        prevJobToCancel?.cancel()
+        return gen
+    }
+
+    internal fun timeoutCurrentGeneration(
+        pendingQueue: ConcurrentHashMap<Long, ExtractedVideo>,
+        errorMessage: String,
+    ) {
+        val jobToCancel: Job?
+        synchronized(stateLock) {
+            val gen = currentGen.get()
+            if (currentGen.get() == gen) {
+                _state.value = DownloadState.Failed(errorMessage)
+            }
+            currentGen.incrementAndGet()
+            pendingQueue.clear()
+            jobToCancel = activeJob
+            activeJob = null
+            activeJobGen = -1L
+        }
+        jobToCancel?.cancel()
+    }
+
+    internal fun publishIfGenActive(gen: Long, publish: () -> Unit): Boolean = synchronized(stateLock) {
+        if (currentGen.get() != gen) return false
+        publish()
+        true
+    }
+
     fun resetIfNotDownloading() {
-        if (_state.value !is DownloadState.Downloading) {
-            _activeVideo.value = null
-            _state.value = DownloadState.Idle
+        synchronized(stateLock) {
+            if (_state.value !is DownloadState.Downloading) {
+                _activeVideo.value = null
+                _state.value = DownloadState.Idle
+            }
         }
     }
 }
@@ -85,8 +203,34 @@ internal class DownloadCoordinator(
     private val onStopForegroundAndSelf: (startId: Int) -> Unit,
     private val onPostDone: (title: String, displayName: String, uriStr: String) -> Unit,
     private val onPostFailed: (title: String, error: String) -> Unit,
-    private val downloader: suspend (ExtractedVideo, (DownloadState.Downloading) -> Unit) -> DownloadState,
+    private val downloader: suspend (
+        ExtractedVideo,
+        (DownloadState.Downloading) -> Unit,
+        (() -> Unit) -> Boolean,
+    ) -> DownloadState,
 ) {
+    internal constructor(
+        scope: CoroutineScope,
+        pendingQueue: ConcurrentHashMap<Long, ExtractedVideo>,
+        onEnsureForeground: (title: String, text: String) -> Unit,
+        onStartForeground: (title: String, text: String, progressPercent: Int) -> Unit,
+        onProgressNotification: (title: String, progress: DownloadState.Downloading) -> Unit,
+        onStopForegroundAndSelf: (startId: Int) -> Unit,
+        onPostDone: (title: String, displayName: String, uriStr: String) -> Unit,
+        onPostFailed: (title: String, error: String) -> Unit,
+        downloader: suspend (ExtractedVideo, (DownloadState.Downloading) -> Unit) -> DownloadState,
+    ) : this(
+        scope = scope,
+        pendingQueue = pendingQueue,
+        onEnsureForeground = onEnsureForeground,
+        onStartForeground = onStartForeground,
+        onProgressNotification = onProgressNotification,
+        onStopForegroundAndSelf = onStopForegroundAndSelf,
+        onPostDone = onPostDone,
+        onPostFailed = onPostFailed,
+        downloader = { video, onProgress, _ -> downloader(video, onProgress) },
+    )
+
     @Volatile
     internal var activeJob: Job? = null
         private set
@@ -97,10 +241,10 @@ internal class DownloadCoordinator(
         onCancelled: () -> Unit = {},
     ): Job? {
         val cancelGen = if (preAdvancedGen < 0L) {
-            val next = DownloadBus.currentGen.incrementAndGet()
-            pendingQueue.clear()
-            DownloadBus.setActive(null, DownloadState.Idle)
-            next
+            DownloadBus.cancelActiveDownload(
+                emitCancelledState = false,
+                pendingQueue = pendingQueue,
+            ).generation
         } else {
             if (DownloadBus.currentGen.get() != preAdvancedGen) {
                 // A newer download generation was already requested after cancel(context).
@@ -147,11 +291,15 @@ internal class DownloadCoordinator(
                 coroutineContext.ensureActive()
                 if (DownloadBus.currentGen.get() != gen) return@launch
 
-                val result = downloader(video) { p ->
-                    if (!isActive || DownloadBus.currentGen.get() != gen) return@downloader
-                    DownloadBus.updateStateIfGen(gen, p)
-                    onProgressNotification(video.title, p)
-                }
+                val result = downloader(
+                    video,
+                    { p ->
+                        if (!isActive || DownloadBus.currentGen.get() != gen) return@downloader
+                        DownloadBus.updateStateIfGen(gen, p)
+                        onProgressNotification(video.title, p)
+                    },
+                    { publish -> DownloadBus.publishIfGenActive(gen, publish) },
+                )
                 if (DownloadBus.currentGen.get() == gen) {
                     DownloadBus.updateStateIfGen(gen, result)
                     when (result) {
@@ -165,6 +313,7 @@ internal class DownloadCoordinator(
                     DownloadBus.setActive(null, DownloadState.Idle)
                 }
             } finally {
+                coroutineContext[Job]?.let { DownloadBus.clearActiveJob(it) }
                 if (activeJob === coroutineContext[Job]) {
                     activeJob = null
                 }
@@ -174,15 +323,21 @@ internal class DownloadCoordinator(
             }
         }
         activeJob = newJob
+        if (!DownloadBus.registerActiveJob(gen, newJob)) {
+            if (activeJob === newJob) {
+                activeJob = null
+            }
+            return null
+        }
         newJob.start()
         return newJob
     }
 
     fun handleTimeout(startId: Int, onScheduleRecovery: (Job?) -> Unit) {
-        val gen = DownloadBus.currentGen.get()
-        DownloadBus.updateStateIfGen(gen, DownloadState.Failed("系统限制后台服务时长，下载已暂停，请重新下载"))
-        DownloadBus.currentGen.incrementAndGet()
-        pendingQueue.clear()
+        DownloadBus.timeoutCurrentGeneration(
+            pendingQueue = pendingQueue,
+            errorMessage = "系统限制后台服务时长，下载已暂停，请重新下载",
+        )
         val prevJob = activeJob
         activeJob = null
         prevJob?.cancel()
@@ -191,7 +346,9 @@ internal class DownloadCoordinator(
     }
 
     fun cancelActive() {
-        activeJob?.cancel()
+        val job = activeJob
+        job?.let { DownloadBus.clearActiveJob(it) }
+        job?.cancel()
     }
 }
 
@@ -242,6 +399,11 @@ internal class DownloadNotificationThrottle {
  * progress notification (percentage, speed MB/s, thread count, and Cancel action).
  */
 class DownloadService : Service() {
+    internal data class CancelResult(
+        val generation: Long,
+        val cancelledTitle: String?,
+    )
+
     companion object {
         private const val CHANNEL_PROGRESS = "video_extractor_progress"
         private const val CHANNEL_DONE = "video_extractor_done"
@@ -254,17 +416,12 @@ class DownloadService : Service() {
 
         internal val pendingQueue = ConcurrentHashMap<Long, ExtractedVideo>()
 
-        internal fun cancelSynchronously(emitCancelledState: Boolean = true): String? {
-            val active = DownloadBus.activeVideo.value
-            // Advance generation immediately so any in-flight progress callbacks are ignored synchronously.
-            DownloadBus.currentGen.incrementAndGet()
-            pendingQueue.clear()
-            if (emitCancelledState) {
-                DownloadBus.setActive(active, DownloadState.Cancelled())
-            } else {
-                DownloadBus.setActive(null, DownloadState.Idle)
-            }
-            return active?.title
+        internal fun cancelSynchronously(emitCancelledState: Boolean = true): CancelResult {
+            // Advance generation, update bus state, and cancel any active in-process download job synchronously.
+            return DownloadBus.cancelActiveDownload(
+                emitCancelledState = emitCancelledState,
+                pendingQueue = pendingQueue,
+            )
         }
 
         fun start(context: Context, video: ExtractedVideo) {
@@ -276,12 +433,7 @@ class DownloadService : Service() {
                 }
                 return
             }
-            val gen = DownloadBus.currentGen.incrementAndGet()
-            pendingQueue[gen] = video
-            DownloadBus.setActive(
-                video,
-                DownloadState.Downloading(-1f, 0L, -1L, 0L, 1, "正在启动后台下载…"),
-            )
+            val gen = DownloadBus.startNewGeneration(video, pendingQueue)
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_DOWNLOAD_GEN, gen)
@@ -297,10 +449,10 @@ class DownloadService : Service() {
         }
 
         fun cancel(context: Context, emitCancelledState: Boolean = true) {
-            cancelSynchronously(emitCancelledState)
+            val result = cancelSynchronously(emitCancelledState)
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_CANCEL
-                putExtra(EXTRA_DOWNLOAD_GEN, DownloadBus.currentGen.get())
+                putExtra(EXTRA_DOWNLOAD_GEN, result.generation)
             }
             runCatching { context.startService(intent) }
         }
@@ -354,11 +506,12 @@ class DownloadService : Service() {
             onPostFailed = { title, error ->
                 postFailedNotification(title, error)
             },
-            downloader = { video, onProgress ->
+            downloader = { video, onProgress, publishIfAllowed ->
                 MediaDownloader.downloadToGallery(
                     context = applicationContext,
                     video = video,
                     onProgress = onProgress,
+                    publishIfAllowed = publishIfAllowed,
                 )
             },
         )
@@ -376,9 +529,9 @@ class DownloadService : Service() {
             ACTION_CANCEL -> {
                 val preAdvancedGen = intent.getLongExtra(EXTRA_DOWNLOAD_GEN, -1L)
                 if (preAdvancedGen < 0L) {
-                    val title = cancelSynchronously()
-                    coordinator.handleCancel(startId, DownloadBus.currentGen.get()) {
-                        postCancelledNotification(title)
+                    val result = cancelSynchronously()
+                    coordinator.handleCancel(startId, result.generation) {
+                        postCancelledNotification(result.cancelledTitle)
                     }
                 } else {
                     coordinator.handleCancel(startId, preAdvancedGen)

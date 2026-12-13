@@ -1,10 +1,15 @@
 package com.videoextractor.app
 
+import android.app.Application
+import com.videoextractor.app.core.IsoBmffValidator
 import com.videoextractor.app.download.DownloadBus
 import com.videoextractor.app.download.DownloadCoordinator
+import com.videoextractor.app.download.DownloadService
 import com.videoextractor.app.download.MediaDownloader
 import com.videoextractor.app.model.DownloadState
+import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
+import com.videoextractor.app.ui.ExtractorViewModel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -39,8 +44,11 @@ import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class DownloadCancellationRecoveryTest {
     private fun sampleVideo(title: String = "TestVideo") = ExtractedVideo(
@@ -65,11 +73,13 @@ class DownloadCancellationRecoveryTest {
 
     @Before
     fun setUp() {
+        DownloadService.pendingQueue.clear()
         DownloadBus.setActive(null, DownloadState.Idle)
     }
 
     @After
     fun tearDown() {
+        DownloadService.pendingQueue.clear()
         DownloadBus.setActive(null, DownloadState.Idle)
     }
 
@@ -505,6 +515,370 @@ class DownloadCancellationRecoveryTest {
             )
         } finally {
             MediaDownloader.unregisterActivePendingUri(activeUri)
+        }
+    }
+
+    @Test
+    fun synchronousCancelWithoutStartServiceCancelsActiveJobSkipsMarkCompleteAndCleansTarget() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val tempDir = Files.createTempDirectory("ve_sync_cancel_").toFile()
+        val srcFile = File(tempDir, "ve_dl_sync_cancel.mp4.tmp").apply { writeBytes(validMp4Bytes()) }
+        try {
+            val enteredFlush = CompletableDeferred<Unit>()
+            val allowFlushReturn = CompletableDeferred<Unit>()
+            val markCompleteCalled = AtomicBoolean(false)
+            val cleanupCount = AtomicInteger(0)
+
+            val coordinator = DownloadCoordinator(
+                scope = scope,
+                pendingQueue = DownloadService.pendingQueue,
+                onEnsureForeground = { _, _ -> },
+                onStartForeground = { _, _, _ -> },
+                onProgressNotification = { _, _ -> },
+                onStopForegroundAndSelf = { _ -> },
+                onPostDone = { _, _, _ -> fail("Cancelled download must never post done notification") },
+                onPostFailed = { _, err -> fail("Cancelled download must never post failed notification: $err") },
+                downloader = { _, _, publishIfAllowed ->
+                    MediaDownloader.saveTempFileWithTarget(
+                        srcFile = srcFile,
+                        displayName = "sync_cancel.mp4",
+                        expectedTotalBytes = srcFile.length(),
+                        openOutput = {
+                            val stream = object : FilterOutputStream(ByteArrayOutputStream()) {
+                                override fun flush() {
+                                    super.flush()
+                                    enteredFlush.complete(Unit)
+                                    runBlocking { allowFlushReturn.await() }
+                                }
+                            }
+                            MediaDownloader.OutputTarget(
+                                stream = stream,
+                                uri = null,
+                                uriString = "content://media/external/video/media/701",
+                                cleanup = { cleanupCount.incrementAndGet() },
+                            )
+                        },
+                        markComplete = { markCompleteCalled.set(true) },
+                        publishIfAllowed = publishIfAllowed,
+                    )
+                },
+            )
+
+            val v1 = sampleVideo("sync_cancel")
+            val gen1 = DownloadBus.startNewGeneration(v1, DownloadService.pendingQueue)
+            val activeJob = coordinator.handleStart(startId = 1, gen = gen1)
+            withTimeout(5_000L) { enteredFlush.await() }
+
+            // Cancel synchronously WITHOUT delivering ACTION_CANCEL (simulates startService() failure or lag).
+            val cancelResult = DownloadService.cancelSynchronously(emitCancelledState = true)
+            assertEquals(v1.title, cancelResult.cancelledTitle)
+            assertTrue(cancelResult.generation > gen1)
+            assertTrue("Active job must be cancelled synchronously in-process", activeJob?.isCancelled == true)
+
+            allowFlushReturn.complete(Unit)
+            withTimeout(5_000L) { activeJob?.join() }
+
+            assertFalse("markComplete must never be called after synchronous cancel", markCompleteCalled.get())
+            assertEquals("Pending output target must be cleaned up", 1, cleanupCount.get())
+            assertTrue(DownloadBus.state.value is DownloadState.Cancelled)
+        } finally {
+            scope.cancel()
+            srcFile.delete()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun concurrentStartBetweenCancelSynchronouslyAndDelayedActionCancelIsNotCancelled() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val firstStarted = CompletableDeferred<Unit>()
+            val stoppedStartIds = CopyOnWriteArrayList<Int>()
+            val doneNotifications = CopyOnWriteArrayList<String>()
+            val firstPublished = AtomicBoolean(false)
+            val secondPublished = AtomicBoolean(false)
+
+            val coordinator = DownloadCoordinator(
+                scope = scope,
+                pendingQueue = DownloadService.pendingQueue,
+                onEnsureForeground = { _, _ -> },
+                onStartForeground = { _, _, _ -> },
+                onProgressNotification = { _, _ -> },
+                onStopForegroundAndSelf = { startId -> stoppedStartIds.add(startId) },
+                onPostDone = { title, _, _ -> doneNotifications.add(title) },
+                onPostFailed = { _, err -> fail("Unexpected failure: $err") },
+                downloader = { video, _, publishIfAllowed ->
+                    if (video.title == "first") {
+                        firstStarted.complete(Unit)
+                        CompletableDeferred<Unit>().await()
+                        publishIfAllowed { firstPublished.set(true) }
+                        DownloadState.Saved("first.mp4", "content://test/first")
+                    } else {
+                        val published = publishIfAllowed { secondPublished.set(true) }
+                        if (!published) throw CancellationException("Second download should not be fenced")
+                        DownloadState.Saved("second.mp4", "content://test/second")
+                    }
+                },
+            )
+
+            val gen1 = DownloadBus.startNewGeneration(sampleVideo("first"), DownloadService.pendingQueue)
+            val job1 = coordinator.handleStart(startId = 10, gen = gen1)
+            withTimeout(5_000L) { firstStarted.await() }
+
+            // User cancels first download; cancelSynchronously returns its exact generation token.
+            val cancelResult = DownloadService.cancelSynchronously(emitCancelledState = true)
+            assertTrue(cancelResult.generation > gen1)
+
+            // Before ACTION_CANCEL is delivered, user starts a new download.
+            val v2 = sampleVideo("second")
+            val gen2 = DownloadBus.startNewGeneration(v2, DownloadService.pendingQueue)
+            assertTrue(gen2 > cancelResult.generation)
+
+            // Now delayed ACTION_CANCEL arrives carrying cancelResult.generation (NOT re-reading currentGen).
+            val staleCancelJob = coordinator.handleCancel(startId = 11, preAdvancedGen = cancelResult.generation)
+            assertNull("Delayed cancel for prior generation must be ignored", staleCancelJob)
+            assertTrue("Newer download must remain queued", DownloadService.pendingQueue.containsKey(gen2))
+
+            // Start the newer download and wait for completion.
+            val job2 = coordinator.handleStart(startId = 12, gen = gen2)
+            withTimeout(5_000L) {
+                job1?.join()
+                job2?.join()
+            }
+
+            assertFalse("First download must not publish", firstPublished.get())
+            assertTrue("Second download must publish", secondPublished.get())
+            assertEquals(listOf("second"), doneNotifications)
+            assertEquals(listOf(12), stoppedStartIds)
+            assertTrue(DownloadBus.state.value is DownloadState.Saved)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun downloadSingleStreamSupersedingGenBeforeMarkCompleteThrowsCancelSkipsPublishAndCleansUp() = runBlocking {
+        val cleanupCount = AtomicInteger(0)
+        val markCompleteCalled = AtomicBoolean(false)
+        val mp4 = validMp4Bytes()
+        val client = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", "video/mp4")
+                    .body(mp4.toResponseBody("video/mp4".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val gen = DownloadBus.currentGen.incrementAndGet()
+        var caught: Throwable? = null
+        try {
+            MediaDownloader.downloadSingleStreamWithTarget(
+                client = client,
+                targetUrl = "https://cdn.example.invalid/video.mp4",
+                headers = emptyMap(),
+                cookieHeader = null,
+                displayName = "fenced_single.mp4",
+                expectedTotalBytes = mp4.size.toLong(),
+                onProgress = {},
+                validateIsoBmff = { _, _ ->
+                    // Supersede generation right before markComplete without cancelling coroutine directly.
+                    DownloadBus.currentGen.incrementAndGet()
+                    IsoBmffValidator.ValidationResult.Valid
+                },
+                openOutput = {
+                    MediaDownloader.OutputTarget(
+                        stream = ByteArrayOutputStream(),
+                        uri = null,
+                        uriString = "content://media/external/video/media/702",
+                        cleanup = { cleanupCount.incrementAndGet() },
+                    )
+                },
+                markComplete = { markCompleteCalled.set(true) },
+                publishIfAllowed = { publish -> DownloadBus.publishIfGenActive(gen, publish) },
+            )
+            fail("Expected CancellationException when generation is superseded before markComplete")
+        } catch (ce: CancellationException) {
+            caught = ce
+        }
+
+        assertTrue("Expected CancellationException", caught is CancellationException)
+        assertFalse("markComplete must not be called for superseded generation", markCompleteCalled.get())
+        assertEquals("Pending MediaStore row must be cleaned up", 1, cleanupCount.get())
+    }
+
+    @Test
+    fun saveTempFileSupersedingGenBeforeMarkCompleteThrowsCancelSkipsPublishAndCleansUp() = runBlocking {
+        val tempDir = Files.createTempDirectory("ve_save_fence_").toFile()
+        val srcFile = File(tempDir, "ve_dl_fence.mp4.tmp").apply { writeBytes(validMp4Bytes()) }
+        val cleanupCount = AtomicInteger(0)
+        val markCompleteCalled = AtomicBoolean(false)
+
+        try {
+            val gen = DownloadBus.currentGen.incrementAndGet()
+            var caught: Throwable? = null
+            try {
+                MediaDownloader.saveTempFileWithTarget(
+                    srcFile = srcFile,
+                    displayName = "fenced_temp.mp4",
+                    expectedTotalBytes = srcFile.length(),
+                    openOutput = {
+                        val stream = object : FilterOutputStream(ByteArrayOutputStream()) {
+                            override fun flush() {
+                                super.flush()
+                                // Supersede generation right before markComplete without cancelling coroutine directly.
+                                DownloadBus.currentGen.incrementAndGet()
+                            }
+                        }
+                        MediaDownloader.OutputTarget(
+                            stream = stream,
+                            uri = null,
+                            uriString = "content://media/external/video/media/703",
+                            cleanup = { cleanupCount.incrementAndGet() },
+                        )
+                    },
+                    markComplete = { markCompleteCalled.set(true) },
+                    publishIfAllowed = { publish -> DownloadBus.publishIfGenActive(gen, publish) },
+                )
+                fail("Expected CancellationException when generation is superseded before markComplete")
+            } catch (ce: CancellationException) {
+                caught = ce
+            }
+
+            assertTrue("Expected CancellationException", caught is CancellationException)
+            assertFalse("markComplete must not be called for superseded generation", markCompleteCalled.get())
+            assertEquals("Pending MediaStore row must be cleaned up", 1, cleanupCount.get())
+        } finally {
+            srcFile.delete()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun cancelVsCompleteStressTestNeverPublishesAfterGenerationSuperseded() = runBlocking {
+        val tempDir = Files.createTempDirectory("ve_stress_").toFile()
+        val srcFile = File(tempDir, "ve_dl_stress.mp4.tmp").apply { writeBytes(validMp4Bytes()) }
+        val leakedPublications = AtomicInteger(0)
+
+        try {
+            repeat(50) { iteration ->
+                val gen = DownloadBus.startNewGeneration(sampleVideo("stress_$iteration"), DownloadService.pendingQueue)
+                val readyToRace = CompletableDeferred<Unit>()
+                val published = AtomicBoolean(false)
+                val cleanedUp = AtomicBoolean(false)
+
+                val workerJob = launch(Dispatchers.IO) {
+                    try {
+                        MediaDownloader.saveTempFileWithTarget(
+                            srcFile = srcFile,
+                            displayName = "stress_$iteration.mp4",
+                            expectedTotalBytes = srcFile.length(),
+                            openOutput = {
+                                val stream = object : FilterOutputStream(ByteArrayOutputStream()) {
+                                    override fun flush() {
+                                        super.flush()
+                                        readyToRace.complete(Unit)
+                                    }
+                                }
+                                MediaDownloader.OutputTarget(
+                                    stream = stream,
+                                    uri = null,
+                                    uriString = "content://media/external/video/media/800$iteration",
+                                    cleanup = { cleanedUp.set(true) },
+                                )
+                            },
+                            markComplete = {
+                                if (DownloadBus.currentGen.get() != gen) {
+                                    leakedPublications.incrementAndGet()
+                                }
+                                published.set(true)
+                            },
+                            publishIfAllowed = { publish -> DownloadBus.publishIfGenActive(gen, publish) },
+                        )
+                    } catch (_: CancellationException) {
+                        // Expected when cancel wins the race.
+                    }
+                }
+                DownloadBus.registerActiveJob(gen, workerJob)
+
+                withTimeout(5_000L) { readyToRace.await() }
+                DownloadService.cancelSynchronously(emitCancelledState = true)
+                withTimeout(5_000L) { workerJob.join() }
+
+                if (!published.get()) {
+                    assertTrue("Iteration $iteration: unpublished target must be cleaned up", cleanedUp.get())
+                } else {
+                    assertFalse("Iteration $iteration: published target must not be cleaned up", cleanedUp.get())
+                }
+            }
+
+            assertEquals(
+                "Zero IS_PENDING = 0 publications may occur after generation is superseded",
+                0,
+                leakedPublications.get(),
+            )
+        } finally {
+            srcFile.delete()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun clearInputCancelsActiveDownloadFromDownloadBusAndOffloadsIdleCleanupToIo() = runBlocking {
+        val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val cancelCalls = CopyOnWriteArrayList<Boolean>()
+            val cleanupCalled = CountDownLatch(1)
+            val cleanupThread = AtomicReference<Thread?>(null)
+            val cleanupCount = AtomicInteger(0)
+
+            val vm = ExtractorViewModel(
+                application = Application(),
+                extractAction = { _, _ -> ExtractResult.Failure("unused") },
+                observeDownloads = false,
+                cancelDownloadAction = { emitCancelled -> cancelCalls.add(emitCancelled) },
+                cleanupStaleTempFilesAction = {
+                    cleanupThread.set(Thread.currentThread())
+                    cleanupCount.incrementAndGet()
+                    cleanupCalled.countDown()
+                },
+                ioDispatcher = Dispatchers.IO,
+                cleanupScope = cleanupScope,
+            )
+
+            // Part 1: Local UI state is still Idle, but DownloadBus.state is Downloading.
+            assertEquals(DownloadState.Idle, vm.state.value.downloadState)
+            DownloadBus.setActive(
+                sampleVideo("bus_active"),
+                DownloadState.Downloading(0.25f, 250L, 1000L),
+            )
+
+            vm.clearInput()
+
+            assertEquals("clearInput must cancel active download via DownloadBus.state", listOf(false), cancelCalls)
+            assertEquals("Stale temp cleanup must not run while cancelling active download", 0, cleanupCount.get())
+            assertEquals("已取消未完成的下载并清理临时文件", vm.state.value.snackbarMessage)
+
+            // Part 2: Both local UI state and DownloadBus.state are Idle -> cleanup runs off caller/main thread on IO.
+            DownloadBus.setActive(null, DownloadState.Idle)
+            val callerThread = Thread.currentThread()
+
+            vm.clearInput()
+
+            assertTrue("Timed out waiting for IO stale temp-file cleanup", cleanupCalled.await(5, TimeUnit.SECONDS))
+            assertEquals(1, cleanupCount.get())
+            val ranOn = cleanupThread.get()
+            assertTrue("Cleanup must not run on caller/main thread", ranOn != null && ranOn !== callerThread)
+            assertTrue(
+                "Cleanup must run on Dispatchers.IO worker thread, got ${ranOn?.name}",
+                ranOn?.name?.contains("DefaultDispatcher-worker") == true,
+            )
+        } finally {
+            cleanupScope.cancel()
         }
     }
 }
