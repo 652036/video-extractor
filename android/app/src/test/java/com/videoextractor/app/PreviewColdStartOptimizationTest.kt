@@ -16,6 +16,8 @@ import com.videoextractor.app.ui.PREVIEW_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
 import com.videoextractor.app.ui.PREVIEW_BUFFER_FOR_PLAYBACK_MS
 import com.videoextractor.app.ui.PREVIEW_MAX_BUFFER_MS
 import com.videoextractor.app.ui.PREVIEW_MIN_BUFFER_MS
+import com.videoextractor.app.ui.PREVIEW_TRACE_SECTION
+import com.videoextractor.app.ui.PreviewStartupTrace
 import com.videoextractor.app.ui.buildPreviewLoadControl
 import com.videoextractor.app.ui.toPreviewPlaybackKey
 import okhttp3.MediaType.Companion.toMediaType
@@ -251,6 +253,50 @@ class PreviewColdStartOptimizationTest {
             base.toPreviewPlaybackKey(),
             base.copy(headers = mapOf("Referer" to "https://other.example.com/")).toPreviewPlaybackKey(),
         )
+    }
+
+    @Test
+    fun benchmarkPlaybackClientIsRemovedFromHttpClients() {
+        val methodNames = HttpClients::class.java.declaredMethods.map { it.name }
+        val fieldNames = HttpClients::class.java.declaredFields.map { it.name }
+        assertFalse(
+            "Expected HttpClients.benchmarkPlayback getter to be removed",
+            methodNames.any { it.contains("benchmarkPlayback", ignoreCase = true) },
+        )
+        assertFalse(
+            "Expected HttpClients.benchmarkPlayback field to be removed",
+            fieldNames.any { it.contains("benchmarkPlayback", ignoreCase = true) },
+        )
+    }
+
+    @Test
+    fun previewStartupTraceFinishClosesOnceAndAbortNeverClosesSection() {
+        val began = mutableListOf<Pair<String, Int>>()
+        val ended = mutableListOf<Pair<String, Int>>()
+
+        val finishedTrace = PreviewStartupTrace(
+            beginSection = { name, cookie -> began += name to cookie },
+            endSection = { name, cookie -> ended += name to cookie },
+        )
+        assertEquals(1, began.size)
+        assertEquals(PREVIEW_TRACE_SECTION, began[0].first)
+        finishedTrace.finish()
+        finishedTrace.finish()
+        finishedTrace.abort()
+        assertEquals(listOf(began[0]), ended)
+
+        began.clear()
+        ended.clear()
+
+        val abortedTrace = PreviewStartupTrace(
+            beginSection = { name, cookie -> began += name to cookie },
+            endSection = { name, cookie -> ended += name to cookie },
+        )
+        assertEquals(1, began.size)
+        assertEquals(PREVIEW_TRACE_SECTION, began[0].first)
+        abortedTrace.abort()
+        abortedTrace.finish()
+        assertTrue("abort() must not call Trace.endAsyncSection for preview_tap_to_first_frame", ended.isEmpty())
     }
 
     @Suppress("UNCHECKED_CAST")

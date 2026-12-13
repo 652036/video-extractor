@@ -37,21 +37,9 @@ object HttpClients {
             url.username.isEmpty() && url.password.isEmpty() && url.query == null &&
             url.fragment == null && url.encodedPath in benchmarkPaths
 
-    internal val benchmarkPlayback: OkHttpClient by lazy {
-        check(BuildConfig.ALLOW_LOOPBACK_FIXTURES)
-        OkHttpClient.Builder()
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .proxy(Proxy.NO_PROXY)
-            .addInterceptor { chain ->
-                val request = chain.request()
-                if (!isBenchmarkFixtureUrl(request.url)) {
-                    throw ProtocolException("Unsupported benchmark fixture")
-                }
-                chain.proceed(request)
-            }
-            .build()
-    }
+    internal fun isBenchmarkFixtureUrl(url: String): Boolean =
+        BuildConfig.ALLOW_LOOPBACK_FIXTURES &&
+            url.toHttpUrlOrNull()?.let(::isBenchmarkFixtureUrl) == true
 
     private data class CookieCacheKey(
         val scheme: String,
@@ -121,6 +109,9 @@ object HttpClients {
      */
     internal fun playback(mediaUrl: String): OkHttpClient = default.newBuilder().apply {
         interceptors().add(0, PlaybackCookieInterceptor(mediaUrl))
+        if (BuildConfig.ALLOW_LOOPBACK_FIXTURES && isBenchmarkFixtureUrl(mediaUrl)) {
+            dns(PublicOnlyDns(allowLoopbackFixture = true))
+        }
     }
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
@@ -260,9 +251,13 @@ private fun ConnectivityManager.isVpn(network: Network): Boolean =
 /** Defaults to public addresses. A VPN-bound client may accept its synthetic DNS answers. */
 internal class PublicOnlyDns(
     private val delegate: Dns = Dns.SYSTEM,
+    private val allowLoopbackFixture: Boolean = false,
     private val canUseSyntheticAddress: (InetAddress) -> Boolean = { false },
 ) : Dns {
     override fun lookup(hostname: String): List<InetAddress> {
+        if (BuildConfig.ALLOW_LOOPBACK_FIXTURES && allowLoopbackFixture && hostname == "127.0.0.1") {
+            return listOf(InetAddress.getByAddress("127.0.0.1", byteArrayOf(127, 0, 0, 1)))
+        }
         if (hostname.isBlank() || UrlUtils.isNonPublicHost(hostname)) {
             throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
         }
@@ -303,9 +298,11 @@ internal class PolicyRedirectInterceptor : Interceptor {
         request = request.newBuilder().removeHeader(HttpClients.NO_POLICY_REDIRECT_HEADER).build()
 
         repeat(MAX_REDIRECTS + 1) { hop ->
-            if (!UrlUtils.isHttpsUrl(request.url.toString())) throw ProtocolException("仅支持无用户凭据的 HTTPS 请求")
-            if (UrlUtils.isNonPublicHost(request.url.host)) throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
-            UrlUtils.checkBlocked(request.url.toString())?.let { throw BlockedUrlException(it) }
+            if (!HttpClients.isBenchmarkFixtureUrl(request.url)) {
+                if (!UrlUtils.isHttpsUrl(request.url.toString())) throw ProtocolException("仅支持无用户凭据的 HTTPS 请求")
+                if (UrlUtils.isNonPublicHost(request.url.host)) throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
+                UrlUtils.checkBlocked(request.url.toString())?.let { throw BlockedUrlException(it) }
+            }
             val response = chain.proceed(request)
             if (!followRedirects) return response
 
@@ -326,10 +323,14 @@ internal class PolicyRedirectInterceptor : Interceptor {
         if (response.code !in REDIRECT_CODES) return null
         val location = response.header("Location") ?: return null
         val nextUrl = response.request.url.resolve(location) ?: return null
-        if (!UrlUtils.isHttpsUrl(nextUrl.toString())) throw ProtocolException("链接跳转到了不安全的地址")
-        if (UrlUtils.isNonPublicHost(nextUrl.host)) throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
+        val isAllowedFixtureRedirect =
+            HttpClients.isBenchmarkFixtureUrl(response.request.url) && HttpClients.isBenchmarkFixtureUrl(nextUrl)
+        if (!isAllowedFixtureRedirect) {
+            if (!UrlUtils.isHttpsUrl(nextUrl.toString())) throw ProtocolException("链接跳转到了不安全的地址")
+            if (UrlUtils.isNonPublicHost(nextUrl.host)) throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
 
-        UrlUtils.checkBlocked(nextUrl.toString())?.let { throw BlockedUrlException(it) }
+            UrlUtils.checkBlocked(nextUrl.toString())?.let { throw BlockedUrlException(it) }
+        }
 
         val original = response.request
         val builder = original.newBuilder().url(nextUrl)
