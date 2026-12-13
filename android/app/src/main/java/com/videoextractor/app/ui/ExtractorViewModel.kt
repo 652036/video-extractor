@@ -6,6 +6,7 @@ import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.videoextractor.app.core.HttpClients
+import com.videoextractor.app.core.PublicOnlyDns
 import com.videoextractor.app.BuildConfig
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.download.DownloadBus
@@ -18,15 +19,17 @@ import com.videoextractor.app.engine.VideoExtractorEngine
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 
 data class ExtractorUiState(
     val inputText: String = "",
@@ -44,6 +47,8 @@ class ExtractorViewModel internal constructor(
     application: Application,
     private val extractAction: suspend (String, (String) -> Unit) -> ExtractResult,
     observeDownloads: Boolean,
+    private val webViewDns: Dns = PublicOnlyDns(),
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(
         application = application,
@@ -55,6 +60,7 @@ class ExtractorViewModel internal constructor(
     val state: StateFlow<ExtractorUiState> = _state.asStateFlow()
 
     private var parseJob: Job? = null
+    internal var openBrowserJob: Job? = null
 
     init {
         if (observeDownloads) {
@@ -97,6 +103,7 @@ class ExtractorViewModel internal constructor(
     internal fun loadBenchmarkFixture(video: ExtractedVideo) {
         if (!BuildConfig.ALLOW_LOOPBACK_FIXTURES) return
         parseJob?.cancel()
+        openBrowserJob?.cancel()
         _state.update {
             it.copy(
                 inputText = video.directUrl,
@@ -111,6 +118,7 @@ class ExtractorViewModel internal constructor(
 
     fun clearInput() {
         parseJob?.cancel()
+        openBrowserJob?.cancel()
         val wasDownloading = _state.value.downloadState is DownloadState.Downloading
         if (wasDownloading) {
             DownloadService.cancel(
@@ -138,6 +146,7 @@ class ExtractorViewModel internal constructor(
     fun onSharedTextReceived(sharedText: String) {
         if (sharedText.isBlank()) return
         parseJob?.cancel()
+        openBrowserJob?.cancel()
         _state.update {
             it.copy(
                 inputText = sharedText.trim(),
@@ -159,6 +168,7 @@ class ExtractorViewModel internal constructor(
             return
         }
         parseJob?.cancel()
+        openBrowserJob?.cancel()
         if (_state.value.downloadState !is DownloadState.Downloading) {
             DownloadBus.resetIfNotDownloading()
         }
@@ -244,13 +254,35 @@ class ExtractorViewModel internal constructor(
             return
         }
         UrlUtils.checkBlocked(url)?.let { blocked ->
-            _state.update { it.copy(result = ExtractResult.Blocked(blocked)) }
+            openBrowserJob?.cancel()
+            _state.update {
+                it.copy(
+                    interactiveBrowserUrl = null,
+                    result = ExtractResult.Blocked(blocked),
+                )
+            }
             return
         }
-        _state.update { it.copy(interactiveBrowserUrl = url) }
+        openBrowserJob?.cancel()
+        openBrowserJob = viewModelScope.launch {
+            val dnsBlocked = withContext(ioDispatcher) {
+                SniffHelper.checkWebViewUrlBlockedWithDns(url, webViewDns)
+            }
+            if (dnsBlocked != null) {
+                _state.update {
+                    it.copy(
+                        interactiveBrowserUrl = null,
+                        result = ExtractResult.Blocked(dnsBlocked),
+                    )
+                }
+            } else {
+                _state.update { it.copy(interactiveBrowserUrl = url) }
+            }
+        }
     }
 
     fun closeInteractiveBrowser(reExtractAfterClose: Boolean = false) {
+        openBrowserJob?.cancel()
         try {
             CookieManager.getInstance().flush()
         } catch (_: Throwable) {
@@ -265,6 +297,7 @@ class ExtractorViewModel internal constructor(
 
     fun onInteractiveVideoCaptured(video: ExtractedVideo) {
         parseJob?.cancel()
+        openBrowserJob?.cancel()
         try {
             CookieManager.getInstance().flush()
         } catch (_: Throwable) {

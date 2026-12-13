@@ -20,7 +20,9 @@ import android.webkit.WebViewClient
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.videoextractor.app.core.BlockedUrlException
 import com.videoextractor.app.core.HttpClients
+import com.videoextractor.app.core.PublicOnlyDns
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
@@ -30,6 +32,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Dns
+import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -273,6 +277,30 @@ object SniffHelper {
     }
 
     /**
+     * Runs syntactic blocklist checks followed by [PublicOnlyDns] resolution.
+     * Must only be called off the Android main thread (e.g. `Dispatchers.IO`).
+     */
+    internal fun checkWebViewUrlBlockedWithDns(
+        url: String?,
+        dns: Dns = PublicOnlyDns(),
+    ): String? {
+        if (url.isNullOrBlank()) return null
+        checkWebViewUrlBlocked(url)?.let { return it }
+        if (!UrlUtils.isHttpsUrl(url)) return null
+        val host = UrlUtils.hostnameOf(url)
+        if (host.isBlank()) return UrlUtils.NON_PUBLIC_HOST_ERROR
+        val publicDns = if (dns is PublicOnlyDns) dns else PublicOnlyDns(dns)
+        return try {
+            publicDns.lookup(host)
+            null
+        } catch (blocked: BlockedUrlException) {
+            blocked.message ?: UrlUtils.NON_PUBLIC_HOST_ERROR
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
      * Passive main-frame-only JS hook injected into trusted WebView pages to report:
      * - Hydrated `window._ROUTER_DATA` (Douyin share page with watermark-free play_addr & title)
      * - `<video>` / `<source>` elements (with muted play nudge so lazy videos start loading)
@@ -501,7 +529,16 @@ internal class ScopedWebViewBridge(
     }
 }
 
-class WebViewSniffer(private val appContext: Context) {
+class WebViewSniffer internal constructor(
+    private val appContext: Context,
+    private val webViewDns: Dns = PublicOnlyDns(),
+    private val proxyClient: OkHttpClient = HttpClients.webViewProxy,
+) {
+    constructor(appContext: Context) : this(
+        appContext = appContext,
+        webViewDns = PublicOnlyDns(),
+        proxyClient = HttpClients.webViewProxy,
+    )
 
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun sniff(canonicalUrl: String, timeoutMs: Long = 18_000L): ExtractResult? {
@@ -514,6 +551,15 @@ class WebViewSniffer(private val appContext: Context) {
         } else SniffHelper.buildSniffTargetUrl(canonicalUrl)
         if (!UrlUtils.isHttpsUrl(targetUrl)) return null
         SniffHelper.checkWebViewUrlBlocked(targetUrl)?.let { return ExtractResult.Blocked(it) }
+        val dnsBlocked = withContext(Dispatchers.IO) {
+            SniffHelper.checkWebViewUrlBlockedWithDns(canonicalUrl, webViewDns)
+                ?: if (UrlUtils.hostnameOf(targetUrl) != UrlUtils.hostnameOf(canonicalUrl)) {
+                    SniffHelper.checkWebViewUrlBlockedWithDns(targetUrl, webViewDns)
+                } else {
+                    null
+                }
+        }
+        if (dnsBlocked != null) return ExtractResult.Blocked(dnsBlocked)
         val platform = UrlUtils.platformOf(canonicalUrl)
         val deferred = CompletableDeferred<ExtractResult?>()
         var webView: WebView? = null
@@ -838,22 +884,29 @@ class WebViewSniffer(private val appContext: Context) {
                         request: WebResourceRequest?,
                     ): WebResourceResponse? {
                         val reqUrl = request?.url?.toString()
-                        val scheme = request?.url?.scheme?.lowercase().orEmpty()
-                        if (!reqUrl.isNullOrBlank()) {
-                            SniffHelper.checkWebViewUrlBlocked(reqUrl)?.let {
-                                if (!deferred.isCompleted) deferred.complete(ExtractResult.Blocked(it))
-                                view?.let { blockedView -> blockedView.post { blockedView.stopLoading() } }
-                                return SniffHelper.blockedWebResponse()
+                        val result = WebViewRequestProxy.interceptRequest(
+                            request = request,
+                            client = proxyClient,
+                            dns = webViewDns,
+                        )
+                        return when (result) {
+                            is WebViewInterceptResult.Blocked -> {
+                                if (result.stopNavigation) {
+                                    if (!deferred.isCompleted) deferred.complete(ExtractResult.Blocked(result.reason))
+                                    view?.let { blockedView -> blockedView.post { blockedView.stopLoading() } }
+                                }
+                                result.toWebResourceResponse()
                             }
-                            if (scheme == "http") {
-                                return SniffHelper.blockedWebResponse()
+                            is WebViewInterceptResult.Proxied -> {
+                                if (!reqUrl.isNullOrBlank() && !deferred.isCompleted && SniffHelper.looksLikeMediaUrl(reqUrl)) {
+                                    val ref = request.requestHeaders?.get("Referer")
+                                    completeVideo(reqUrl, "webview-sniff", refererOverride = ref)
+                                }
+                                result.toWebResourceResponse()
                             }
-                            if (!deferred.isCompleted && SniffHelper.looksLikeMediaUrl(reqUrl)) {
-                                val ref = request.requestHeaders?.get("Referer")
-                                completeVideo(reqUrl, "webview-sniff", refererOverride = ref)
-                            }
+                            is WebViewInterceptResult.NetworkError -> result.toWebResourceResponse()
+                            WebViewInterceptResult.AllowNative -> null
                         }
-                        return super.shouldInterceptRequest(view, request)
                     }
                 }
 
