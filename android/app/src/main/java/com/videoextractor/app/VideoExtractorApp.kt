@@ -2,6 +2,7 @@ package com.videoextractor.app
 
 import android.app.Application
 import android.content.Context
+import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.download.MediaDownloader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +18,7 @@ import kotlinx.coroutines.launch
 class VideoExtractorApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        HttpClients.initializeNetworkSelection(this)
         scheduleRecoveryAfter(applicationContext, priorJob = null)
     }
 
