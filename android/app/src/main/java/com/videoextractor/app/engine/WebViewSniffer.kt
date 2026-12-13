@@ -146,6 +146,14 @@ object SniffHelper {
         return if (hasTarget || UrlUtils.platformOf(requested) != UrlUtils.platformOf(observed)) requested else observed
     }
 
+    fun parseDouyinRouter(json: String, requested: String, observed: String?): ExtractResult? {
+        if (observed == null || !UrlUtils.isDouyin(requested) || !UrlUtils.isDouyin(observed) ||
+            !isTrustedBridgeOrigin(requested, observed)
+        ) return null
+        if (UrlUtils.awemeIdOf(requested) == null && !UrlUtils.isShareLinkUrl(requested)) return null
+        return DouyinExtractor.parseRouterDataJson(json, structuredPageUrl(requested, observed))
+    }
+
     const val BRIDGE_CHANNEL_NAME = "__veChannel"
     const val MAX_BRIDGE_PAYLOAD = 2_000_000
     private val ALLOWED_BRIDGE_EVENTS = setOf("douyin_router", "video", "mtop")
@@ -612,8 +620,7 @@ class WebViewSniffer(private val appContext: Context) {
                         if (deferred.isCompleted) return@ScopedWebViewBridge
                         when (type) {
                             "douyin_router" -> {
-                                if (!UrlUtils.isDouyin(canonicalUrl)) return@ScopedWebViewBridge
-                                val parsed = DouyinExtractor.parseRouterDataJson(value, canonicalUrl)
+                                val parsed = SniffHelper.parseDouyinRouter(value, canonicalUrl, wv.url)
                                 if (parsed is ExtractResult.Success && UrlUtils.isHttpsUrl(parsed.video.directUrl)) {
                                     deferred.complete(ExtractionUrlPolicy.enforce(
                                         ExtractResult.Success(parsed.video.copy(engine = "webview-router"))
@@ -779,15 +786,19 @@ class WebViewSniffer(private val appContext: Context) {
                                 }
                             }
                         }
-                        if (UrlUtils.isDouyin(canonicalUrl) && !deferred.isCompleted) {
+                        if (UrlUtils.isDouyin(canonicalUrl) && !deferred.isCompleted &&
+                            SniffHelper.isTrustedBridgeOrigin(canonicalUrl, url)
+                        ) {
                             val currentUrl = url.orEmpty()
                             view?.evaluateJavascript(
                                 "(function(){try{return window._ROUTER_DATA?JSON.stringify(window._ROUTER_DATA):'';}catch(e){return '';}})()",
                             ) { raw ->
-                                if (deferred.isCompleted || raw.isNullOrBlank() || raw == "null" || raw == "\"\"") return@evaluateJavascript
+                                if (deferred.isCompleted || view.url != currentUrl ||
+                                    raw.isNullOrBlank() || raw == "null" || raw == "\"\""
+                                ) return@evaluateJavascript
                                 try {
                                     val unescaped = JSONTokener(raw).nextValue() as? String ?: return@evaluateJavascript
-                                    val parsed = DouyinExtractor.parseRouterDataJson(unescaped, canonicalUrl)
+                                    val parsed = SniffHelper.parseDouyinRouter(unescaped, canonicalUrl, currentUrl)
                                     if (parsed is ExtractResult.Success &&
                                         UrlUtils.isHttpsUrl(parsed.video.directUrl) &&
                                         !deferred.isCompleted

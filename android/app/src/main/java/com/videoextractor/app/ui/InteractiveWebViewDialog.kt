@@ -247,8 +247,7 @@ fun InteractiveWebViewDialog(
                                 val scopedBridge = ScopedWebViewBridge(initialUrl) { type, value ->
                                     when (type) {
                                         "douyin_router" -> {
-                                            if (!UrlUtils.isDouyin(initialUrl)) return@ScopedWebViewBridge
-                                            val parsed = DouyinExtractor.parseRouterDataJson(value, initialUrl)
+                                            val parsed = SniffHelper.parseDouyinRouter(value, initialUrl, this.url)
                                             if (parsed is ExtractResult.Success) {
                                                 updateCaptured(parsed.video.copy(engine = "browser-router"), isStructured = true)
                                             }
@@ -322,10 +321,12 @@ fun InteractiveWebViewDialog(
                                             view?.evaluateJavascript(
                                                 "(function(){try{return window._ROUTER_DATA?JSON.stringify(window._ROUTER_DATA):'';}catch(e){return '';}})()",
                                             ) { raw ->
-                                                if (raw.isNullOrBlank() || raw == "null" || raw == "\"\"") return@evaluateJavascript
+                                                if (view.url != url || raw.isNullOrBlank() || raw == "null" || raw == "\"\"") {
+                                                    return@evaluateJavascript
+                                                }
                                                 try {
                                                     val unescaped = JSONTokener(raw).nextValue() as? String ?: return@evaluateJavascript
-                                                    val parsed = DouyinExtractor.parseRouterDataJson(unescaped, initialUrl)
+                                                    val parsed = SniffHelper.parseDouyinRouter(unescaped, initialUrl, url)
                                                     if (parsed is ExtractResult.Success) {
                                                         updateCaptured(parsed.video.copy(engine = "browser-router"), isStructured = true)
                                                     }
