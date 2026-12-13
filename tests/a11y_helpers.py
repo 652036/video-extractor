@@ -285,21 +285,35 @@ def get_active_element_info(page: Page) -> dict[str, Any]:
     )
 
 
-def tab_until_selector(page: Page, selector: str, *, max_tabs: int = 30) -> tuple[bool, list[str]]:
-    """Press Tab up to max_tabs times until document.activeElement matches selector."""
+def tab_until_selector(
+    page: Page,
+    selector: str,
+    *,
+    max_tabs: int = 30,
+    within_selector: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Press Tab up to max_tabs times until document.activeElement matches selector.
+
+    When within_selector is provided, immediately stops and returns (False, visited)
+    if focus hits BODY or leaves within_selector.
+    """
     visited: list[str] = []
     for _ in range(max_tabs):
         page.keyboard.press("Tab")
         info = page.evaluate(
-            """(sel) => {
+            """([sel, containerSel]) => {
                 const el = document.activeElement;
-                if (!el) return { matched: false, desc: "null" };
+                if (!el) return { matched: false, inContainer: false, desc: "null" };
                 const desc = el.tagName + (el.id ? "#" + el.id : "");
-                return { matched: el.matches(sel), desc };
+                const inContainer = !containerSel
+                    || (el !== document.body && Boolean(el.closest(containerSel)));
+                return { matched: el.matches(sel), inContainer, desc };
             }""",
-            selector,
+            [selector, within_selector],
         )
         visited.append(info["desc"])
+        if not info["inContainer"]:
+            return False, visited
         if info["matched"]:
             return True, visited
     return False, visited

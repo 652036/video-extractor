@@ -306,9 +306,12 @@ def test_flow2_keyboard_preview_playback_and_exit(
     )
     assert get_accessible_name(page, "#preview")
 
-    page.focus("#title")
-    reached_toggle, toggle_path = tab_until_selector(page, "#togglePreview", max_tabs=15)
-    assert reached_toggle, f"Could not Tab to the preview toggle (visited: {toggle_path})"
+    assert get_active_element_info(page)["id"] == "title"
+    reached_toggle, toggle_path = tab_until_selector(
+        page, "#togglePreview", max_tabs=15, within_selector="#result",
+    )
+    assert reached_toggle, f"Could not Tab to #togglePreview within #result without wrapping (visited: {toggle_path})"
+    assert "BODY" not in toggle_path and "TEXTAREA#url" not in toggle_path
     page.keyboard.press("Space")
     page.wait_for_selector("#togglePreview[aria-expanded=false]")
     assert page.locator("#preview").is_hidden()
@@ -316,19 +319,27 @@ def test_flow2_keyboard_preview_playback_and_exit(
     page.wait_for_selector("#togglePreview[aria-expanded=true]")
     assert page.locator("#preview").is_visible()
 
-    reached_preview, preview_path = tab_until_selector(page, "#preview", max_tabs=15)
-    assert reached_preview, f"Could not Tab to the video (visited: {preview_path})"
-    reached_dl, download_path = tab_until_selector(page, "#dl", max_tabs=15)
+    reached_preview, preview_path = tab_until_selector(
+        page, "#preview", max_tabs=15, within_selector="#result",
+    )
+    assert reached_preview, f"Could not Tab to #preview within #result without wrapping (visited: {preview_path})"
+    reached_dl, download_path = tab_until_selector(
+        page, "#dl", max_tabs=15, within_selector="#result",
+    )
+    assert reached_dl, f"Keyboard trap or wrap exiting #preview to #dl (visited: {download_path})"
+    reached_copy, copy_path = tab_until_selector(
+        page, "#copyDirect", max_tabs=5, within_selector="#result",
+    )
     a11y_report.add_flow_check(
         FlowCheckResult(
             flow_id="flow2",
-            step="Operate preview toggle by keyboard and exit to download",
-            wcag_criteria=["SC 2.1.1 (G202)", "SC 2.1.2", "SC 4.1.2 (ARIA14)"],
-            status="passed" if reached_dl else "failed",
-            details=f"Tab exit path: {' -> '.join(download_path)}",
+            step="Operate preview toggle by keyboard and exit to download without wrapping",
+            wcag_criteria=["SC 2.1.1 (G202)", "SC 2.1.2", "SC 2.4.3 (G59)", "SC 4.1.2 (ARIA14)"],
+            status="passed" if (reached_toggle and reached_preview and reached_dl and reached_copy) else "failed",
+            details=f"Tab path: {' -> '.join(toggle_path + preview_path + download_path + copy_path)}",
         )
     )
-    assert reached_dl, f"Keyboard trap inside the video player (visited: {download_path})"
+    assert reached_copy, f"Could not Tab from #dl to #copyDirect within #result (visited: {copy_path})"
 
 
 def test_flow3_keyboard_download_and_error_recovery(
