@@ -158,13 +158,10 @@ object DownloadBus {
     internal fun timeoutCurrentGeneration(
         pendingQueue: ConcurrentHashMap<Long, ExtractedVideo>,
         errorMessage: String,
-    ) {
+    ): Job? {
         val jobToCancel: Job?
         synchronized(stateLock) {
-            val gen = currentGen.get()
-            if (currentGen.get() == gen) {
-                _state.value = DownloadState.Failed(errorMessage)
-            }
+            _state.value = DownloadState.Failed(errorMessage)
             currentGen.incrementAndGet()
             pendingQueue.clear()
             jobToCancel = activeJob
@@ -172,6 +169,7 @@ object DownloadBus {
             activeJobGen = -1L
         }
         jobToCancel?.cancel()
+        return jobToCancel
     }
 
     internal fun publishIfGenActive(gen: Long, publish: () -> Unit): Boolean = synchronized(stateLock) {
@@ -240,7 +238,9 @@ internal class DownloadCoordinator(
         preAdvancedGen: Long = -1L,
         onCancelled: () -> Unit = {},
     ): Job? {
+        val prevJob: Job?
         val cancelGen = if (preAdvancedGen < 0L) {
+            prevJob = activeJob
             DownloadBus.cancelActiveDownload(
                 emitCancelledState = false,
                 pendingQueue = pendingQueue,
@@ -250,11 +250,11 @@ internal class DownloadCoordinator(
                 // A newer download generation was already requested after cancel(context).
                 return null
             }
+            prevJob = activeJob
             preAdvancedGen
         }
 
         onEnsureForeground("视频提取", "正在取消下载…")
-        val prevJob = activeJob
         prevJob?.cancel()
         return scope.launch {
             prevJob?.cancelAndJoin()
@@ -334,14 +334,15 @@ internal class DownloadCoordinator(
     }
 
     fun handleTimeout(startId: Int, onScheduleRecovery: (Job?) -> Unit) {
-        DownloadBus.timeoutCurrentGeneration(
+        val prevJob = activeJob
+        activeJob = null
+        val busJob = DownloadBus.timeoutCurrentGeneration(
             pendingQueue = pendingQueue,
             errorMessage = "系统限制后台服务时长，下载已暂停，请重新下载",
         )
-        val prevJob = activeJob
-        activeJob = null
-        prevJob?.cancel()
-        onScheduleRecovery(prevJob)
+        val timedOutJob = prevJob ?: busJob
+        timedOutJob?.cancel()
+        onScheduleRecovery(timedOutJob)
         onStopForegroundAndSelf(startId)
     }
 
