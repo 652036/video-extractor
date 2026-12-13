@@ -37,7 +37,7 @@ import java.net.InetAddress
 @Config(sdk = [34], shadows = [VpnNetworkClientsTest.FakeDnsNetwork::class])
 class VpnNetworkClientsTest {
     @Test
-    fun douyinSyntheticDnsUsesVpnSocketAndChecksTheCurrentRoute() {
+    fun supportedPlatformSyntheticDnsUsesVpnSocketAndChecksTheCurrentRoute() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val manager = context.getSystemService(ConnectivityManager::class.java)
         val shadow = Shadow.extract<ShadowConnectivityManager>(manager)
@@ -62,6 +62,7 @@ class VpnNetworkClientsTest {
             assertTrue(Shadow.extract<ShadowNetwork>(vpn).isSocketBound(socket))
         }
         assertThrows(BlockedUrlException::class.java) { client.dns.lookup("v.douyin.com") }
+        assertThrows(BlockedUrlException::class.java) { client.dns.lookup("video.twimg.com") }
 
         val prefix = IpPrefix(InetAddress.getByAddress(byteArrayOf(198.toByte(), 18, 0, 0)), 15)
         val route = ReflectionHelpers.callConstructor(
@@ -78,23 +79,32 @@ class VpnNetworkClientsTest {
             "v.douyin.com", "www.iesdouyin.com", "ttwid.bytedance.com",
             "aweme.snssdk.com", "v5-dy-ov-experiment.zjcdn.com",
         )
-        for (host in douyinHosts) {
+        val xHosts = listOf(
+            "x.com", "mobile.twitter.com", "t.co", "cdn.syndication.twimg.com",
+            "api.fxtwitter.com", "video.twimg.com", "pbs.twimg.com",
+        )
+        for (host in douyinHosts + xHosts) {
             assertEquals("198.18.0.34", client.dns.lookup(host).single().hostAddress)
         }
-        for (host in listOf("douyin.com.example.org", "example.org", "private.douyin.com", "198.18.0.34")) {
+        val blockedHosts = listOf(
+            "douyin.com.example.org", "x.com.example.org", "video.twimg.com.example.org",
+            "fxtwitter.com", "private.x.com", "private.douyin.com", "198.18.0.34",
+        )
+        for (host in blockedHosts) {
             assertThrows(BlockedUrlException::class.java) { client.dns.lookup(host) }
         }
 
         shadow.setActiveNetworkInfo(originalNetwork)
         assertSame(direct, HttpClients.default)
         assertThrows(BlockedUrlException::class.java) { client.dns.lookup("v.douyin.com") }
+        assertThrows(BlockedUrlException::class.java) { client.dns.lookup("video.twimg.com") }
     }
 
     @Implements(Network::class)
     class FakeDnsNetwork : ShadowNetwork() {
         @Implementation
         fun getAllByName(host: String): Array<InetAddress> =
-            if (host == "private.douyin.com") {
+            if (host == "private.douyin.com" || host == "private.x.com") {
                 arrayOf(InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 0, 3)))
             } else {
                 arrayOf(InetAddress.getByAddress(byteArrayOf(198.toByte(), 18, 0, 34)))

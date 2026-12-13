@@ -132,7 +132,7 @@ object HttpClients {
                     network.getAllByName(hostname).toList()
             }
             PublicOnlyDns(networkDns) { hostname, address ->
-                isDouyinVpnHost(hostname) && manager.activeNetwork == network && manager.isVpn(network) &&
+                supportsVpnFakeIp(hostname) && manager.activeNetwork == network && manager.isVpn(network) &&
                     manager.getLinkProperties(network)?.routes?.any { it.matches(address) } == true
             }
         } else {
@@ -257,14 +257,19 @@ internal class BlockedUrlException(message: String) : IOException(message)
 private fun ConnectivityManager.isVpn(network: Network): Boolean =
     getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
 
-private val douyinVpnDomains = setOf(
+private val vpnFakeIpDomains = setOf(
     "douyin.com", "iesdouyin.com", "douyinvod.com", "douyinpic.com", "zjcdn.com",
+    "x.com", "twitter.com",
 )
 
-private fun isDouyinVpnHost(hostname: String): Boolean =
-    hostname.equals("ttwid.bytedance.com", ignoreCase = true) ||
-        hostname.equals("aweme.snssdk.com", ignoreCase = true) ||
-        douyinVpnDomains.any { UrlUtils.hostMatches(hostname, it) }
+private val vpnFakeIpHosts = setOf(
+    "ttwid.bytedance.com", "aweme.snssdk.com",
+    "t.co", "cdn.syndication.twimg.com", "api.fxtwitter.com", "video.twimg.com", "pbs.twimg.com",
+)
+
+private fun supportsVpnFakeIp(hostname: String): Boolean =
+    hostname.lowercase().trimEnd('.') in vpnFakeIpHosts ||
+        vpnFakeIpDomains.any { UrlUtils.hostMatches(hostname, it) }
 
 /** Defaults to public addresses. A VPN-bound client may accept its synthetic DNS answers. */
 internal class PublicOnlyDns(
