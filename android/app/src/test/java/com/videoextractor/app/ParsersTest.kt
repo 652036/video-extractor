@@ -1,5 +1,6 @@
 package com.videoextractor.app
 
+import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.engine.BilibiliExtractor
 import com.videoextractor.app.engine.DouyinExtractor
 import com.videoextractor.app.engine.FacebookExtractor
@@ -15,10 +16,19 @@ import com.videoextractor.app.engine.XianyuExtractor
 import com.videoextractor.app.engine.XiaohongshuExtractor
 import com.videoextractor.app.engine.YouTubeExtractor
 import com.videoextractor.app.model.ExtractResult
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.asResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.GzipSink
+import okio.GzipSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -26,6 +36,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicLong
 
 class ParsersTest {
 
@@ -457,5 +468,119 @@ class ParsersTest {
             "https://aweme.snssdk.com/aweme/v1/play/?video_id=v0d00fg10000dc9rnl7og65r5abav8tg&ratio=1080p&line=0",
             (res as ExtractResult.Success).video.directUrl,
         )
+    }
+
+    @Test
+    fun genericHtmlExtractorBoundsOversizedResponseStream() {
+        val totalBytes = 2L * 1024L * 1024L
+        val prefix = (
+            """<html><head><meta property="og:title" content="Bounded Video"/>""" +
+                """<meta property="og:video" content="https://cdn.example.com/bounded.mp4"/></head><body>"""
+            ).toByteArray(Charsets.UTF_8)
+        val bytesRead = AtomicLong(0L)
+
+        val countingSource = object : Source {
+            private var emitted = 0L
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                if (emitted >= totalBytes) return -1L
+                val toEmit = minOf(byteCount, totalBytes - emitted).toInt()
+                val chunk = ByteArray(toEmit) { idx ->
+                    val pos = emitted + idx
+                    if (pos < prefix.size) prefix[pos.toInt()] else 'a'.code.toByte()
+                }
+                sink.write(chunk)
+                emitted += toEmit
+                bytesRead.addAndGet(toEmit.toLong())
+                return toEmit.toLong()
+            }
+
+            override fun timeout(): Timeout = Timeout.NONE
+            override fun close() = Unit
+        }
+
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "text/html; charset=utf-8")
+                .body(countingSource.buffer().asResponseBody("text/html; charset=utf-8".toMediaType(), totalBytes))
+                .build()
+        }.build()
+
+        val res = GenericHtmlExtractor.extract("https://example.com/oversized.html", client)
+        assertTrue(res is ExtractResult.Success)
+        val video = (res as ExtractResult.Success).video
+        assertEquals("https://cdn.example.com/bounded.mp4", video.directUrl)
+        assertEquals("Bounded Video", video.title)
+        assertTrue(
+            "Expected bounded read <= ${256_000L + 65_536L}, got ${bytesRead.get()}",
+            bytesRead.get() in 256_000L..(256_000L + 65_536L),
+        )
+    }
+
+    @Test
+    fun readBoundedUtf8HandlesSplitMultibyteUtf8AndGzipStreams() {
+        val dummyReq = Request.Builder().url("https://example.com/utf8").build()
+
+        // "AB" (2 bytes) + "中" (3 bytes) + "🎬" (4 bytes) + "tail"
+        val multiByteBytes = "AB中🎬tail".toByteArray(Charsets.UTF_8)
+        Response.Builder()
+            .request(dummyReq)
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(multiByteBytes.toResponseBody("text/html; charset=utf-8".toMediaType()))
+            .build().use { resp ->
+                // Cut in the middle of 3-byte '中' (bytes 2..4)
+                val decoded = HttpClients.readBoundedUtf8(resp, 4L)
+                assertTrue(decoded.startsWith("AB"))
+                assertTrue(decoded.contains('\uFFFD'))
+            }
+
+        Response.Builder()
+            .request(dummyReq)
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(multiByteBytes.toResponseBody("text/html; charset=utf-8".toMediaType()))
+            .build().use { resp ->
+                assertEquals("", HttpClients.readBoundedUtf8(resp, 0L))
+            }
+
+        // Gzip-compressed 128 KiB stream capped at 4,096 decompressed bytes
+        val uncompressedSize = 128 * 1024
+        val compressedBuffer = Buffer()
+        GzipSink(compressedBuffer).buffer().use { gzipOut ->
+            gzipOut.writeUtf8("x".repeat(uncompressedSize))
+        }
+        val decompressedBytesRead = AtomicLong(0L)
+        val gzipSource = GzipSource(compressedBuffer)
+        val countingDecompressed = object : Source {
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                val n = gzipSource.read(sink, byteCount)
+                if (n > 0L) decompressedBytesRead.addAndGet(n)
+                return n
+            }
+
+            override fun timeout(): Timeout = gzipSource.timeout()
+            override fun close() = gzipSource.close()
+        }
+        Response.Builder()
+            .request(dummyReq)
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(countingDecompressed.buffer().asResponseBody("text/html; charset=utf-8".toMediaType(), -1L))
+            .build().use { resp ->
+                val text = HttpClients.readBoundedUtf8(resp, 4_096L)
+                assertEquals(4_096, text.length)
+                assertTrue(
+                    "Expected bounded decompressed read <= ${4_096L + 8_192L}, got ${decompressedBytesRead.get()}",
+                    decompressedBytesRead.get() <= 4_096L + 8_192L,
+                )
+            }
     }
 }
