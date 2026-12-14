@@ -19,6 +19,7 @@ class VideoExtractorApp : Application() {
     override fun onCreate() {
         super.onCreate()
         HttpClients.initializeNetworkSelection(this)
+        recoveryScope.launch { HttpClients.warmUpCookieManager() }
         scheduleRecoveryAfter(applicationContext, priorJob = null)
     }
 
