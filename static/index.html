@@ -47,18 +47,22 @@
     </section>
 
     <section id="result" class="card result" hidden>
-      <div class="preview-wrap">
-        <div class="preview-bar">
-          <button id="togglePreview" type="button" class="ghost" aria-controls="preview" aria-expanded="true" hidden>收起预览</button>
-        </div>
-        <video id="preview" controls playsinline preload="metadata" aria-label="视频预览" hidden></video>
-        <p id="previewHint" class="muted preview-hint" role="status" aria-live="polite" aria-atomic="true"></p>
-      </div>
-      <img id="thumb" alt="" hidden />
-      <div>
+      <div class="result-header">
         <p class="meta"><span id="platform"></span><span id="engine"></span></p>
         <h2 id="title" tabindex="-1"></h2>
         <p id="info" class="muted"></p>
+      </div>
+      <div class="result-preview">
+        <div class="preview-wrap">
+          <div class="preview-bar">
+            <button id="togglePreview" type="button" class="ghost" aria-controls="preview" aria-expanded="true" hidden>收起预览</button>
+          </div>
+          <video id="preview" controls playsinline preload="metadata" aria-label="视频预览" hidden></video>
+          <p id="previewHint" class="muted preview-hint" role="status" aria-live="polite" aria-atomic="true"></p>
+        </div>
+        <img id="thumb" alt="" hidden />
+      </div>
+      <div class="result-actions">
         <div class="actions">
           <button id="dl" type="button" class="primary">下载视频</button>
           <button id="copyDirect" type="button" class="ghost" hidden>复制直链</button>
@@ -81,7 +85,7 @@
     </section>
 
     <section class="card muted-card">
-      <h3>可用引擎</h3>
+      <h2>可用引擎</h2>
       <ul id="engines" class="engines"></ul>
       <p class="fine">抖音/快手先走分享页（不要求登录 Cookie），再 yt-dlp / videofetch / you-get，最后 webparser / lux。Cookie 只是最后手段。</p>
     </section>
