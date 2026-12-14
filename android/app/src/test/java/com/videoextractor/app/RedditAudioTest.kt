@@ -151,6 +151,17 @@ class RedditAudioTest {
         assertTrue(SniffHelper.shouldReplaceCapturedVideo(mp4Capture, hlsCapture))
         assertTrue(SniffHelper.shouldReplaceCapturedVideo(mp4Capture, dashCapture))
         assertTrue(SniffHelper.shouldReplaceCapturedVideo(dashCapture, hlsCapture))
+
+        val variantVideoHls = ExtractedVideo("demo", "https://v.redd.it/example/HLS_720.m3u8", redditPage, "Reddit", "browser-sniff")
+        val variantAudioHls = ExtractedVideo("demo", "https://v.redd.it/example/HLS_AUDIO_160_K.m3u8", redditPage, "Reddit", "browser-sniff")
+        val variantCmafHls = ExtractedVideo("demo", "https://v.redd.it/example/CMAF_720.m3u8?a=1", redditPage, "Reddit", "browser-sniff")
+
+        assertFalse(SniffHelper.shouldReplaceCapturedVideo(hlsCapture, variantVideoHls))
+        assertFalse(SniffHelper.shouldReplaceCapturedVideo(hlsCapture, variantAudioHls))
+        assertFalse(SniffHelper.shouldReplaceCapturedVideo(hlsCapture, variantCmafHls))
+        assertFalse(SniffHelper.shouldReplaceCapturedVideo(dashCapture, variantVideoHls))
+        assertFalse(SniffHelper.shouldReplaceCapturedVideo(dashCapture, variantAudioHls))
+        assertFalse(SniffHelper.shouldReplaceCapturedVideo(dashCapture, variantCmafHls))
     }
 
     @Test

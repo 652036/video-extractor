@@ -25,6 +25,9 @@ object MediaVerifier {
         } else original
         fun failure(message: String) = ExtractResult.Failure(message, video.pageUrl, video.platform)
         if (!UrlUtils.isHttpsUrl(video.directUrl)) return failure("视频地址不是 HTTPS，已停止解析")
+        if (reddit && SniffHelper.isRedditVariantHlsUrl(video.directUrl)) {
+            return failure("Reddit 分轨 HLS 播放列表缺少完整音视频轨道，已忽略")
+        }
 
         val probeClient = client.newBuilder()
             .connectTimeout(5, TimeUnit.SECONDS)
@@ -52,7 +55,13 @@ object MediaVerifier {
                     MediaKind.WEBM -> checked.copy(video = video.copy(ext = "webm"))
                     MediaKind.FLV -> checked.copy(video = video.copy(ext = "flv"))
                     MediaKind.OGG -> checked.copy(video = video.copy(ext = "ogg"))
-                    MediaKind.HLS -> checked.copy(video = video.copy(ext = "m3u8"))
+                    MediaKind.HLS -> {
+                        if (reddit && MediaContent.isHlsMediaPlaylist(prefix)) {
+                            failure("Reddit 单轨 HLS 子列表不包含完整音视频轨道，请重新捕获主播放列表")
+                        } else {
+                            checked.copy(video = video.copy(ext = "m3u8"))
+                        }
+                    }
                     MediaKind.DASH -> checked.copy(video = video.copy(ext = "mpd"))
                     MediaKind.UNKNOWN -> failure("候选地址没有返回可识别的视频内容，可能是失效链接或网页响应")
                 }
