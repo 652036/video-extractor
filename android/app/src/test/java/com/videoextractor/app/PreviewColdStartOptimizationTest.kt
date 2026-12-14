@@ -145,6 +145,11 @@ class PreviewColdStartOptimizationTest {
     }
 
     @Test
+    fun warmUpCookieManagerIgnoresUnavailableWebViewInJvmTests() {
+        HttpClients.warmUpCookieManager()
+    }
+
+    @Test
     fun playbackClientResolvesCookiesOncePerHopAndIsolatesRedirectScopes() {
         val lookupCounts = mutableMapOf<String, Int>()
         HttpClients.clockMs = { 10_000L }

@@ -9,7 +9,7 @@ import time
 from .config import BROWSER_TIMEOUT, CN_OVERALL_TIMEOUT, ENGINE_TIMEOUT, OVERALL_TIMEOUT, SHARE_TIMEOUT
 from .cookies import current
 from .engines import load_engines
-from .network import blocked_result_url
+from .network import async_blocked_result_url
 from .redaction import redact_exception, redact_text
 from .resources import BROWSER_ADMISSION, EXTRACT_PROCESS_WORK, ResourceBusy
 from .urls import (
@@ -182,7 +182,7 @@ async def _race(
                             and discovered not in resolved_urls):
                         resolved_urls.append(discovered)
                 if result and result.get("ok"):
-                    violation = blocked_result_url(result)
+                    violation = await async_blocked_result_url(result)
                     if violation:
                         field, blocked = violation
                         winner = {
@@ -194,7 +194,8 @@ async def _race(
                             p.cancel()
                         pending.clear()
                         break
-                    winner = result
+                    winner = dict(result)
+                    winner["_url_policy_checked"] = True
                     for p in pending:
                         p.cancel()
                     pending.clear()
