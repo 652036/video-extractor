@@ -24,10 +24,16 @@ from app.engines.ytdlp import (
     _DownloadBudget,
     _cleanup_download_artifacts,
     _pick_preview_format,
+    _ydl_opts,
 )
 from app.extract import extract_media
 from app.jobs import Job, JobStore
-from app.main import MAX_PARSE_BODY_BYTES, _download_range, app, reject_cross_origin_work
+from app.main import (
+    MAX_PARSE_BODY_BYTES,
+    _CrossOriginWorkMiddleware,
+    _download_range,
+    app,
+)
 from app.network import BlockedUrlError, blocked_result_url, policy_async_client, policy_client
 from app.preview import _bounded_range, _local_range
 from app.resources import CapacityLimiter, ProcessWork, SlidingWindowRateLimiter
@@ -268,6 +274,70 @@ def test_pick_preview_format_prefers_progressive_mp4():
             ],
             None,
         ),
+        # Split tracks where audio-only m4a omits both vcodec and acodec must NOT fall back to silent video
+        (
+            [
+                {"url": "https://cdn/v1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"url": "https://cdn/a128.m4a", "ext": "m4a"},
+            ],
+            None,
+        ),
+        # Split tracks where audio-only webm omits vcodec (detected via resolution/abr) must NOT be picked
+        (
+            [
+                {"url": "https://cdn/v1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"url": "https://cdn/audio.webm", "ext": "webm", "resolution": "audio only", "abr": 128},
+            ],
+            None,
+        ),
+        # Split tracks where audio-only webm omits vcodec/acodec (detected via video_ext/audio_ext)
+        (
+            [
+                {"url": "https://cdn/unknown1080.mp4", "ext": "mp4", "height": 1080},
+                {"url": "https://cdn/audio.webm", "ext": "webm", "video_ext": "none", "audio_ext": "webm"},
+            ],
+            None,
+        ),
+        # Muxed MP4 with omitted acodec but audio_ext/abr metadata qualifies for tier 2 over separate audio
+        (
+            [
+                {"url": "https://cdn/v1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"url": "https://cdn/a128.m4a", "ext": "m4a", "vcodec": "none", "abr": 128},
+                {"url": "https://cdn/muxed720.mp4", "ext": "mp4", "vcodec": "avc1", "audio_ext": "mp4", "height": 720},
+            ],
+            "https://cdn/muxed720.mp4",
+        ),
+        # Storyboard mhtml with vcodec=none, acodec=none does NOT disable preview on genuinely silent video
+        (
+            [
+                {"url": "https://cdn/silent720.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 720},
+                {"url": "https://cdn/sb0.mhtml", "ext": "mhtml", "vcodec": "none", "acodec": "none"},
+            ],
+            "https://cdn/silent720.mp4",
+        ),
+        # Malformed abr/asr values (None, bad strings, booleans, non-positive) never raise or spoof audio
+        (
+            [
+                {
+                    "url": "https://cdn/silent720.mp4",
+                    "ext": "mp4",
+                    "vcodec": "avc1",
+                    "acodec": "none",
+                    "height": 720,
+                    "abr": True,
+                    "asr": "not-a-number",
+                },
+                {
+                    "url": "https://cdn/sb.mhtml",
+                    "ext": "mhtml",
+                    "vcodec": "none",
+                    "acodec": None,
+                    "abr": False,
+                    "asr": 0,
+                },
+            ],
+            "https://cdn/silent720.mp4",
+        ),
     ],
 )
 def test_pick_preview_format_matrix(formats, expected_url):
@@ -276,6 +346,8 @@ def test_pick_preview_format_matrix(formats, expected_url):
 
 
 def test_ytdlp_extract_offline_preview_and_merge_classification(monkeypatch):
+    real_ydl_cls = yt_dlp.YoutubeDL
+
     def run_with_info(info: dict) -> dict:
         class FakeYdl:
             def __init__(self, _opts):
@@ -381,6 +453,101 @@ def test_ytdlp_extract_offline_preview_and_merge_classification(monkeypatch):
     assert silent["ok"] is True
     assert silent["needs_merge"] is False
     assert silent["preview_direct_url"] == "https://media.test/silent.mp4"
+
+    # 5. Real yt_dlp.YoutubeDL.process_video_result output where audio-only m4a omits acodec
+    url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    raw_split_info = {
+        "id": "demo-omitted-acodec",
+        "title": "Real Process Video Result Split",
+        "webpage_url": url,
+        "extractor": "youtube",
+        "extractor_key": "Youtube",
+        "formats": [
+            {
+                "format_id": "v1080",
+                "url": "https://media.test/v1080.mp4",
+                "ext": "mp4",
+                "vcodec": "avc1",
+                "acodec": "none",
+                "height": 1080,
+            },
+            {
+                "format_id": "a128",
+                "url": "https://media.test/a128.m4a",
+                "ext": "m4a",
+                "vcodec": "none",
+                "abr": 128,
+            },
+        ],
+    }
+    with real_ydl_cls(_ydl_opts(url)) as real_ydl:
+        processed_split = real_ydl.process_video_result(raw_split_info, download=False)
+    assert any(f.get("format_id") == "a128" and f.get("acodec") is None for f in processed_split["formats"])
+    real_split_res = run_with_info(processed_split)
+    assert real_split_res["ok"] is True
+    assert real_split_res["needs_merge"] is True
+    assert real_split_res["preview_direct_url"] is None
+
+    # 6. Audio-only webm with omitted vcodec must not be chosen as preview
+    webm_audio_only = run_with_info(
+        {
+            "title": "Split WebM Audio Omitted Vcodec",
+            "url": "https://media.test/v1080.mp4",
+            "ext": "mp4",
+            "vcodec": "avc1",
+            "acodec": "none",
+            "formats": [
+                {"url": "https://media.test/v1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"url": "https://media.test/a128.webm", "ext": "webm", "resolution": "audio only", "abr": 128},
+            ],
+        }
+    )
+    assert webm_audio_only["ok"] is True
+    assert webm_audio_only["needs_merge"] is True
+    assert webm_audio_only["preview_direct_url"] is None
+
+    # 7. requested_downloads[0] omits vcodec/acodec -> falls back to info codecs
+    req_dl_fallback = run_with_info(
+        {
+            "title": "Requested Downloads Codec Fallback",
+            "vcodec": "avc1",
+            "acodec": "none",
+            "requested_downloads": [
+                {
+                    "url": "https://media.test/v1080.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                }
+            ],
+            "formats": [
+                {"url": "https://media.test/v1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"url": "https://media.test/a128.m4a", "ext": "m4a", "abr": 128},
+            ],
+        }
+    )
+    assert req_dl_fallback["ok"] is True
+    assert req_dl_fallback["needs_merge"] is True
+    assert req_dl_fallback["preview_direct_url"] is None
+
+    # 8. Audio-only requested_downloads[0] with omitted vcodec marks needs_merge=True
+    audio_only_req_dl = run_with_info(
+        {
+            "title": "Audio Only Selected",
+            "requested_downloads": [
+                {
+                    "url": "https://media.test/a128.m4a",
+                    "ext": "m4a",
+                    "protocol": "https",
+                }
+            ],
+            "formats": [
+                {"url": "https://media.test/a128.m4a", "ext": "m4a"},
+            ],
+        }
+    )
+    assert audio_only_req_dl["ok"] is True
+    assert audio_only_req_dl["needs_merge"] is True
+    assert audio_only_req_dl["preview_direct_url"] is None
 
 
 @pytest.mark.usefixtures("mock_public_dns")
@@ -1222,11 +1389,11 @@ def test_dns_rebinding_matching_host_and_origin_rejected(monkeypatch):
         )
         assert health_resp.status_code == 400
 
-    # Defense-in-depth: reject_cross_origin_work itself must not trust non-allowlisted Host
-    from starlette.requests import Request
-
+    # Defense-in-depth: _CrossOriginWorkMiddleware itself must not trust non-allowlisted Host
     scope = {
         "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
         "method": "POST",
         "scheme": "http",
         "path": "/api/parse",
@@ -1238,15 +1405,88 @@ def test_dns_rebinding_matching_host_and_origin_rejected(monkeypatch):
         ],
     }
     direct_called = False
+    sent_messages: list[dict] = []
 
-    async def next_handler(_req):
+    async def next_app(_scope, _receive, _send):
         nonlocal direct_called
         direct_called = True
-        raise AssertionError("call_next must not run")
+        raise AssertionError("wrapped app must not run")
 
-    direct_resp = asyncio.run(reject_cross_origin_work(Request(scope), next_handler))
-    assert direct_resp.status_code == 403
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent_messages.append(message)
+
+    middleware = _CrossOriginWorkMiddleware(next_app)
+    asyncio.run(middleware(scope, receive, send))
+    start_msg = next(msg for msg in sent_messages if msg["type"] == "http.response.start")
+    body_bytes = b"".join(
+        msg.get("body", b"") for msg in sent_messages if msg["type"] == "http.response.body"
+    )
+    assert start_msg["status"] == 403
+    assert json.loads(body_bytes) == {"ok": False, "error": "不允许跨站提交任务"}
     assert direct_called is False
+
+
+def test_no_base_http_middleware_and_middleware_order():
+    from starlette.middleware.base import BaseHTTPMiddleware
+
+    middleware_classes = [m.cls for m in app.user_middleware]
+    assert BaseHTTPMiddleware not in middleware_classes
+    assert [cls.__name__ for cls in middleware_classes] == [
+        "_TrustedHostMiddleware",
+        "_CrossOriginWorkMiddleware",
+        "CORSMiddleware",
+        "_ParseBodyLimitMiddleware",
+    ]
+
+
+def test_cross_origin_work_middleware_edge_cases():
+    async def run_middleware(scope: dict) -> tuple[bool, int | None, bytes]:
+        forwarded = False
+        status: int | None = None
+        body_parts: list[bytes] = []
+
+        async def next_app(_scope, _receive, _send):
+            nonlocal forwarded
+            forwarded = True
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body":
+                body_parts.append(message.get("body", b""))
+
+        await _CrossOriginWorkMiddleware(next_app)(scope, receive, send)
+        return forwarded, status, b"".join(body_parts)
+
+    # Non-HTTP scopes must pass straight through without header inspection
+    for scope_type in ("lifespan", "websocket"):
+        forwarded, status, _ = asyncio.run(run_middleware({"type": scope_type, "path": "/api/parse"}))
+        assert forwarded is True
+        assert status is None
+
+    # Missing scheme defaults to "http" when computing same_origin
+    forwarded, status, _ = asyncio.run(
+        run_middleware(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/parse",
+                "headers": [
+                    (b"host", b"localhost:9999"),
+                    (b"origin", b"http://localhost:9999"),
+                ],
+            }
+        )
+    )
+    assert forwarded is True
+    assert status is None
 
 
 def test_sec_fetch_site_cross_site_rejected_without_origin():
@@ -1256,14 +1496,22 @@ def test_sec_fetch_site_cross_site_rejected_without_origin():
             headers={"Host": "127.0.0.1:8787", "Sec-Fetch-Site": "cross-site"},
         )
         assert dl_resp.status_code == 403
-        assert dl_resp.json()["ok"] is False
+        assert dl_resp.json() == {"ok": False, "error": "不允许跨站提交任务"}
+
+        prepare_resp = client.post(
+            "/api/download/prepare",
+            headers={"Host": "127.0.0.1:8787", "Sec-Fetch-Site": "cross-site"},
+            json={"job": "12345678"},
+        )
+        assert prepare_resp.status_code == 403
+        assert prepare_resp.json() == {"ok": False, "error": "不允许跨站提交任务"}
 
         preview_resp = client.get(
             "/api/preview?job=12345678",
             headers={"Host": "127.0.0.1:8787", "Sec-Fetch-Site": "cross-site"},
         )
         assert preview_resp.status_code == 403
-        assert preview_resp.json()["ok"] is False
+        assert preview_resp.json() == {"ok": False, "error": "不允许跨站提交任务"}
 
         parse_resp = client.post(
             "/api/parse",
@@ -1271,7 +1519,23 @@ def test_sec_fetch_site_cross_site_rejected_without_origin():
             json={"url": "https://www.netflix.com/title/123"},
         )
         assert parse_resp.status_code == 403
-        assert parse_resp.json()["ok"] is False
+        assert parse_resp.json() == {"ok": False, "error": "不允许跨站提交任务"}
+
+        # Also verify untrusted Origin is rejected across all four guarded paths
+        for method, url, kwargs in (
+            ("POST", "/api/parse", {"json": {"url": "https://www.netflix.com/title/123"}}),
+            ("GET", "/api/download?job=12345678", {}),
+            ("POST", "/api/download/prepare", {"json": {"job": "12345678"}}),
+            ("GET", "/api/preview?job=12345678", {}),
+        ):
+            resp = client.request(
+                method,
+                url,
+                headers={"Host": "127.0.0.1:8787", "Origin": "https://evil.example"},
+                **kwargs,
+            )
+            assert resp.status_code == 403, f"expected 403 for {method} {url}"
+            assert resp.json() == {"ok": False, "error": "不允许跨站提交任务"}
 
 
 def test_valid_loopback_and_configured_hosts_allowed(monkeypatch):
