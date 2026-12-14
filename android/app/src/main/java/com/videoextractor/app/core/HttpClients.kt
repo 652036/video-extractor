@@ -1,5 +1,9 @@
 package com.videoextractor.app.core
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.webkit.CookieManager
 import com.videoextractor.app.BuildConfig
 import okhttp3.Dns
@@ -86,18 +90,29 @@ object HttpClients {
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 " +
             "(KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
 
-    val default: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .proxy(Proxy.NO_PROXY)
-            .dns(PublicOnlyDns())
-            .addInterceptor(PolicyRedirectInterceptor())
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(15, TimeUnit.SECONDS)
-            .build()
+    private val systemClients = NetworkClients()
+    @Volatile private var connectivity: ConnectivityManager? = null
+    @Volatile private var vpnClients: Pair<Network, NetworkClients>? = null
+
+    internal fun initializeNetworkSelection(context: Context) {
+        connectivity = context.getSystemService(ConnectivityManager::class.java)
     }
+
+    private fun selectClients(): NetworkClients {
+        val manager = connectivity ?: return systemClients
+        val network = manager.activeNetwork
+        if (network == null || !manager.isVpn(network)) return systemClients
+        vpnClients?.let { (bound, clients) -> if (bound == network) return clients }
+        return synchronized(this) {
+            vpnClients?.takeIf { it.first == network }?.second ?: NetworkClients(network, manager).also {
+                vpnClients = network to it
+            }
+        }
+    }
+
+    val default: OkHttpClient get() = selectClients().default
+    val download: OkHttpClient get() = selectClients().download
+    val downloadH1: OkHttpClient get() = selectClients().downloadH1
 
     /**
      * Shared preview playback client derived from [default] so it reuses the warm
@@ -110,47 +125,55 @@ object HttpClients {
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    val download: OkHttpClient by lazy {
-        val dispatcher = okhttp3.Dispatcher().apply {
-            maxRequests = 32
-            maxRequestsPerHost = 16
+    private class NetworkClients(network: Network? = null, manager: ConnectivityManager? = null) {
+        private val dns = if (network != null && manager != null) {
+            val networkDns = object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> =
+                    network.getAllByName(hostname).toList()
+            }
+            PublicOnlyDns(networkDns) { address ->
+                manager.activeNetwork == network && manager.isVpn(network) &&
+                    manager.getLinkProperties(network)?.routes?.any { it.matches(address) } == true
+            }
+        } else {
+            PublicOnlyDns()
         }
-        OkHttpClient.Builder()
-            .proxy(Proxy.NO_PROXY)
-            .dns(PublicOnlyDns())
-            .dispatcher(dispatcher)
-            .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
-            .addInterceptor(PolicyRedirectInterceptor())
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(120, TimeUnit.SECONDS)
-            .build()
-    }
+        // Use the same network for DNS and sockets. Android rejects a socket bound to a VPN
+        // that has disconnected instead of routing synthetic addresses over Wi-Fi or mobile data.
+        private val vpnSocketFactory = network?.socketFactory
 
-    /**
-     * Dedicated HTTP/1.1 client for parallel Range chunk downloads.
-     * Forcing HTTP/1.1 ensures each worker opens an independent TCP socket instead of
-     * multiplexing all chunks onto a single HTTP/2 connection (which CDNs like Douyin/Bilibili
-     * throttle per TCP connection).
-     */
-    val downloadH1: OkHttpClient by lazy {
-        val dispatcher = okhttp3.Dispatcher().apply {
-            maxRequests = 32
-            maxRequestsPerHost = 16
-        }
-        OkHttpClient.Builder()
+        private fun builder(): OkHttpClient.Builder = OkHttpClient.Builder()
             .proxy(Proxy.NO_PROXY)
-            .dns(PublicOnlyDns())
-            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
-            .dispatcher(dispatcher)
-            .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
+            .dns(dns)
+            .apply { vpnSocketFactory?.let { socketFactory(it) } }
             .addInterceptor(PolicyRedirectInterceptor())
             .followRedirects(false)
             .followSslRedirects(false)
+
+        val default: OkHttpClient by lazy {
+            builder().connectTimeout(12, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .writeTimeout(15, TimeUnit.SECONDS)
+                .build()
+        }
+
+        private fun downloadBuilder() = builder()
+            .dispatcher(okhttp3.Dispatcher().apply {
+                maxRequests = 32
+                maxRequestsPerHost = 16
+            })
+            .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(25, TimeUnit.SECONDS)
-            .build()
+
+        val download: OkHttpClient by lazy {
+            downloadBuilder().readTimeout(120, TimeUnit.SECONDS).build()
+        }
+
+        // Keep parallel range workers on separate connections for CDNs that throttle per TCP socket.
+        val downloadH1: OkHttpClient by lazy {
+            downloadBuilder().protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+                .readTimeout(25, TimeUnit.SECONDS).build()
+        }
     }
 
     /** Safely reads cookies stored in local Android WebView CookieManager for a URL with short-lived caching. */
@@ -231,17 +254,37 @@ private fun HttpUrl.hasSameOrigin(other: HttpUrl): Boolean =
 
 internal class BlockedUrlException(message: String) : IOException(message)
 
-/** Rejects hostnames and DNS responses that resolve to any non-public IP address. */
-internal class PublicOnlyDns(private val delegate: Dns = Dns.SYSTEM) : Dns {
+private fun ConnectivityManager.isVpn(network: Network): Boolean =
+    getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+
+/** Defaults to public addresses. A VPN-bound client may accept its synthetic DNS answers. */
+internal class PublicOnlyDns(
+    private val delegate: Dns = Dns.SYSTEM,
+    private val canUseSyntheticAddress: (InetAddress) -> Boolean = { false },
+) : Dns {
     override fun lookup(hostname: String): List<InetAddress> {
         if (hostname.isBlank() || UrlUtils.isNonPublicHost(hostname)) {
             throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
         }
         val addresses = delegate.lookup(hostname)
-        if (addresses.any { UrlUtils.isNonPublicAddress(it) }) {
-            throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
+        val blockedAddresses = addresses.filter { address ->
+            UrlUtils.isNonPublicAddress(address) &&
+                !(isBenchmarkAddress(address) && canUseSyntheticAddress(address))
+        }
+        if (blockedAddresses.isNotEmpty()) {
+            val message = if (blockedAddresses.all(::isBenchmarkAddress)) {
+                "DNS 返回了保留地址（198.18.0.0/15）。如果你在用 Clash 等代理，请试着将 DNS 增强模式改为 Redir-Host，再重新解析。"
+            } else {
+                UrlUtils.NON_PUBLIC_HOST_ERROR
+            }
+            throw BlockedUrlException(message)
         }
         return addresses
+    }
+
+    private fun isBenchmarkAddress(address: InetAddress): Boolean {
+        val bytes = address.address
+        return bytes.size == 4 && (bytes[0].toInt() and 0xff) == 198 && bytes[1].toInt() in 18..19
     }
 }
 

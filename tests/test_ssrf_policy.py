@@ -290,6 +290,71 @@ def test_preview_rejects_non_media_upstream_with_502_and_zero_leaked_bytes(
     assert limiter.active == 0
 
 
+@pytest.mark.parametrize("range_header", ["bytes=0-0", "bytes=0-1", "bytes=0-9", "bytes=100-200"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"<html><body>internal admin</body></html>",
+        b'<?xml version="1.0"?><Error><Message>secret</Message></Error>',
+        b'{"secret":"token"}',
+        b'[{"secret":"token"}]',
+        b'\xef\xbb\xbf  \n{"secret":"token"}',
+    ],
+)
+@pytest.mark.usefixtures("mock_public_dns")
+def test_preview_rejects_html_xml_json_on_short_probes_and_midstream_seeks_with_zero_leaked_bytes(
+    monkeypatch, tmp_path, range_header, body
+):
+    store = JobStore(download_dir=tmp_path, cookie_upload_dir=tmp_path)
+    limiter = CapacityLimiter(4)
+    monkeypatch.setattr(preview, "STORE", store)
+    monkeypatch.setattr(preview, "PREVIEW_ADMISSION", limiter)
+    monkeypatch.setattr(preview, "PREVIEW_RATE", SlidingWindowRateLimiter(1000))
+    monkeypatch.setattr(preview, "_ACTIVE_PREVIEWS", set())
+    monkeypatch.setattr(preview, "_CLIENT", None)
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        spec = req.headers["range"].removeprefix("bytes=")
+        start_s, end_s = spec.split("-", 1)
+        start, end = int(start_s), int(end_s)
+        slice_len = min(len(body), end - start + 1)
+        payload = body[:slice_len]
+        actual_end = start + len(payload) - 1
+        return httpx.Response(
+            206,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Content-Range": f"bytes {start}-{actual_end}/{actual_end + 100}",
+                "Content-Length": str(len(payload)),
+            },
+            content=payload,
+        )
+
+    monkeypatch.setattr(
+        preview,
+        "policy_async_client",
+        lambda **kwargs: policy_async_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+
+    job = store.create(
+        page_url="https://www.douyin.com/video/1234567890",
+        title="Range non-media test",
+        ext="mp4",
+        filesize=None,
+        thumbnail=None,
+        extractor="share-page",
+        platform="Douyin",
+        direct_url="https://media.test/not-a-video",
+    )
+
+    with TestClient(fastapi_app) as client:
+        resp = client.get("/api/preview", params={"job": job.id}, headers={"Range": range_header})
+    assert resp.status_code == 502
+    for leaked in (b"internal admin", b"secret", b"token", b"<html>", b"<?xml"):
+        assert leaked not in resp.content
+    assert limiter.active == 0
+
+
 @pytest.mark.usefixtures("mock_public_dns")
 def test_media_validation_probe_raises_blocked_url_error_on_loopback_redirect(monkeypatch, canary_server):
     def redirect_to_canary(req: httpx.Request) -> httpx.Response:
