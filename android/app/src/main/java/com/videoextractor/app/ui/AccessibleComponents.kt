@@ -315,6 +315,8 @@ fun DownloadStatusSection(
     downloadState: DownloadState,
     onOpenSaved: (String) -> Unit,
     modifier: Modifier = Modifier,
+    notificationsEnabled: Boolean = true,
+    onOpenNotificationSettings: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
     val milestoneTracker = remember { DownloadMilestoneTracker() }
@@ -377,12 +379,44 @@ fun DownloadStatusSection(
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                 )
-                Text(
-                    text = "已开启前台保活服务：切到后台或锁屏仍会继续下载，通知栏可随时查看或取消",
-                    color = colors.onSurfaceVariant,
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(top = 3.dp),
-                )
+                if (notificationsEnabled) {
+                    Text(
+                        text = "已开启前台保活服务：切到后台或锁屏仍会继续下载，通知栏可随时查看或取消",
+                        color = colors.onSurfaceVariant,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(top = 3.dp),
+                    )
+                } else {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.tertiaryContainer)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AccessibleStatusText(
+                            text = "通知权限已关闭：后台不会显示下载进度或结果通知，请在本页面查看或取消下载",
+                            liveRegionMode = LiveRegionMode.Polite,
+                            color = colors.onTertiaryContainer,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (onOpenNotificationSettings != null) {
+                            TextButton(
+                                onClick = onOpenNotificationSettings,
+                                colors = ButtonDefaults.textButtonColors(
+                                    contentColor = colors.onTertiaryContainer,
+                                ),
+                            ) {
+                                Text("去开启通知", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
             }
 
             is DownloadState.Saved -> {

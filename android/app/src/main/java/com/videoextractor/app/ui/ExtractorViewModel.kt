@@ -39,6 +39,7 @@ data class ExtractorUiState(
     val elapsedSeconds: Double? = null,
     val result: ExtractResult? = null,
     val downloadState: DownloadState = DownloadState.Idle,
+    val downloadNotificationsEnabled: Boolean = true,
     val previewEnabled: Boolean = false,
     val interactiveBrowserUrl: String? = null,
     val snackbarMessage: String? = null,
@@ -256,6 +257,10 @@ class ExtractorViewModel internal constructor(
                 snackbarMessage = "已取消下载并清理临时文件",
             )
         }
+    }
+
+    fun setDownloadNotificationsEnabled(enabled: Boolean) {
+        _state.update { it.copy(downloadNotificationsEnabled = enabled) }
     }
 
     fun openInteractiveBrowser(targetUrl: String? = null) {
