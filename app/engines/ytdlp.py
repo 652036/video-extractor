@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
 import time
 from urllib.parse import urlparse
 
@@ -93,15 +94,15 @@ class YtDlpEngine:
             if sizes and all(sizes):
                 filesize = sum(int(s) for s in sizes)
         formats = info.get("formats") or []
-        vcodec = fmt.get("vcodec")
-        acodec = fmt.get("acodec")
+        vcodec = fmt.get("vcodec") or info.get("vcodec")
+        acodec = fmt.get("acodec") or info.get("acodec")
         has_audio_in_formats = _formats_have_audio(formats)
         video_only_with_audio_available = (
             not _is_none_codec(vcodec)
             and ((_is_none_codec(acodec) and has_audio_in_formats)
                  or (not _has_codec(acodec) and _formats_have_separate_audio(formats)))
         )
-        audio_only = _is_none_codec(vcodec)
+        audio_only = _is_none_codec(vcodec) or _format_is_audio_only(fmt)
         non_progressive = _is_non_progressive(direct, fmt, info)
         needs_merge = bool(
             (not direct)
@@ -243,6 +244,7 @@ def _extract_headers(fmt: dict, info: dict, req_formats: list) -> dict[str, str]
 
 _PROGRESSIVE_PROTOCOLS = {"http", "https"}
 _MANIFEST_EXTS = {"m3u8", "mpd"}
+_AUDIO_ONLY_EXTS = {"m4a", "mp3", "opus", "aac", "weba", "ogg", "flac", "wav"}
 
 
 def _norm_codec(value: object) -> str:
@@ -258,6 +260,53 @@ def _is_none_codec(value: object) -> bool:
 def _has_codec(value: object) -> bool:
     norm = _norm_codec(value)
     return bool(norm and norm != "none")
+
+
+def _positive_number(value: object) -> bool:
+    if isinstance(value, bool) or value is None:
+        return False
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(num) and num > 0
+
+
+def _format_has_audio(fmt: object) -> bool:
+    if not isinstance(fmt, dict):
+        return False
+    acodec = fmt.get("acodec")
+    if _is_none_codec(acodec):
+        return False
+    if _has_codec(acodec) or _has_codec(fmt.get("audio_ext")):
+        return True
+    ext = str(fmt.get("ext") or "").strip().lower().lstrip(".")
+    if ext in _AUDIO_ONLY_EXTS:
+        return True
+    resolution = fmt.get("resolution")
+    if isinstance(resolution, str) and resolution.strip().lower() == "audio only":
+        return True
+    if _positive_number(fmt.get("abr")) or _positive_number(fmt.get("asr")):
+        return True
+    return False
+
+
+def _format_is_audio_only(fmt: object) -> bool:
+    if not isinstance(fmt, dict):
+        return False
+    vcodec = fmt.get("vcodec")
+    video_ext = fmt.get("video_ext")
+    if _has_codec(vcodec) or _has_codec(video_ext):
+        return False
+    if _is_none_codec(vcodec) or _is_none_codec(video_ext):
+        return True
+    ext = str(fmt.get("ext") or "").strip().lower().lstrip(".")
+    if ext in _AUDIO_ONLY_EXTS:
+        return True
+    resolution = fmt.get("resolution")
+    if isinstance(resolution, str) and resolution.strip().lower() == "audio only":
+        return True
+    return False
 
 
 def _is_non_progressive(url: str | None, fmt: dict | None = None, info: dict | None = None) -> bool:
@@ -289,14 +338,11 @@ def _is_non_progressive(url: str | None, fmt: dict | None = None, info: dict | N
 
 
 def _formats_have_audio(formats: list) -> bool:
-    return any(isinstance(f, dict) and _has_codec(f.get("acodec")) for f in formats)
+    return any(_format_has_audio(f) for f in formats)
 
 
 def _formats_have_separate_audio(formats: list) -> bool:
-    return any(
-        isinstance(f, dict) and _is_none_codec(f.get("vcodec")) and _has_codec(f.get("acodec"))
-        for f in formats
-    )
+    return any(_format_is_audio_only(f) and _format_has_audio(f) for f in formats)
 
 
 def _pick_preview_format(formats: list) -> tuple[str | None, dict[str, str]]:
@@ -319,9 +365,9 @@ def _pick_preview_format(formats: list) -> tuple[str | None, dict[str, str]]:
             continue
         vc = f.get("vcodec")
         ac = f.get("acodec")
-        if _is_none_codec(vc):
+        if _is_none_codec(vc) or _format_is_audio_only(f):
             continue
-        if _has_codec(vc) and _has_codec(ac):
+        if _has_codec(vc) and _format_has_audio(f):
             tier = 2
         elif not _is_none_codec(ac):
             if has_separate_audio:

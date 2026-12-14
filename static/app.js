@@ -50,6 +50,7 @@ let previewCollapsed = false;
 let isParsing = false;
 let activeDownload = null;
 let dlTimer = null;
+let previewHintSeq = 0;
 
 function setLiveText(el, message) {
   if (!el) return;
@@ -116,6 +117,7 @@ function resetDownloadFeedback() {
 }
 
 function resetPreview() {
+  previewHintSeq += 1;
   const preview = $("preview");
   preview.onerror = null;
   preview.pause();
@@ -437,6 +439,7 @@ $("parse").onclick = async () => {
       preview.removeAttribute("poster");
       $("thumb").hidden = true;
     }
+    let pendingPreviewHint = "";
     if (!data.preview_url || data.preview_available !== true) {
       preview.onerror = null;
       preview.pause();
@@ -445,10 +448,8 @@ $("parse").onclick = async () => {
       preview.hidden = true;
       toggle.hidden = true;
       if (currentThumbnail) $("thumb").hidden = false;
-      setLiveText(
-        hint,
-        (data.media_warning || "当前格式没有可用的单文件预览") + "；下载时会重新提取或合并媒体。",
-      );
+      pendingPreviewHint =
+        (data.media_warning || "当前格式没有可用的单文件预览") + "；下载时会重新提取或合并媒体。";
     } else {
       preview.src = data.preview_url;
       preview.hidden = false;
@@ -456,8 +457,16 @@ $("parse").onclick = async () => {
       toggle.setAttribute("aria-expanded", "true");
       toggle.textContent = "收起预览";
     }
+    hint.textContent = "";
     result.hidden = false;
     $("title").focus();
+    if (pendingPreviewHint) {
+      const seq = ++previewHintSeq;
+      requestAnimationFrame(() => {
+        if (seq !== previewHintSeq || result.hidden) return;
+        setLiveText(hint, pendingPreviewHint);
+      });
+    }
   } catch (err) {
     announceStatus("error", "网络错误：" + err);
   } finally {

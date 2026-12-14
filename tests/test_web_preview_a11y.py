@@ -108,6 +108,13 @@ def test_static_html_accessibility_markup():
     assert parsed.by_id["dlReparse"][0] == "button"
     assert parsed.by_id["dlRetry"][0] == "button"
 
+    # DOM order inside #result: heading precedes preview controls, which precede download actions
+    ordered_ids = [attrs["id"] for _, attrs in parsed.tags if attrs.get("id")]
+    assert ordered_ids.index("title") < ordered_ids.index("togglePreview")
+    assert ordered_ids.index("togglePreview") < ordered_ids.index("preview")
+    assert ordered_ids.index("preview") < ordered_ids.index("dl")
+    assert ordered_ids.index("dl") < ordered_ids.index("copyDirect")
+
 
 def test_static_css_hidden_focus_and_contrast_tokens():
     css = STYLES_CSS.read_text(encoding="utf-8")
@@ -196,7 +203,7 @@ def test_stale_download_prepare_cannot_download_after_reparse(page, live_server_
 
     page.locator("#url").focus()
     page.evaluate("window.waiting[1]()")
-    page.wait_for_function("window.saved.length === 1")
+    page.wait_for_function("() => window.saved.length === 1")
     assert page.evaluate("window.saved") == ["/api/download?job=new_job_2"]
     playwright_sync.expect(page.locator("#url")).to_be_focused()
 
@@ -375,8 +382,15 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
     assert after_parse["toggleText"] == "收起预览"
     assert after_parse["dlTag"] == "BUTTON"
 
-    # 4. Keyboard toggle collapse/expand preview keeps focus on #togglePreview and restores #thumb
-    page.locator("#togglePreview").focus()
+    # 4. Forward Tab from #title reaches #togglePreview without wrapping, and collapsing moves Tab to #dl
+    from tests.a11y_helpers import tab_until_selector
+
+    reached_toggle, toggle_path = tab_until_selector(
+        page, "#togglePreview", max_tabs=5, within_selector="#result",
+    )
+    assert reached_toggle, f"Expected forward Tab from #title to #togglePreview inside #result: {toggle_path}"
+    assert toggle_path == ["BUTTON#togglePreview"]
+
     page.keyboard.press("Enter")
     collapsed = page.evaluate(
         """() => ({
@@ -393,6 +407,14 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
     assert collapsed["expanded"] == "false"
     assert collapsed["text"] == "展开预览"
 
+    # With preview collapsed, Tab moves directly from #togglePreview to #dl
+    reached_dl_collapsed, dl_collapsed_path = tab_until_selector(
+        page, "#dl", max_tabs=3, within_selector="#result",
+    )
+    assert reached_dl_collapsed, f"Expected Tab from collapsed #togglePreview to reach #dl: {dl_collapsed_path}"
+    assert dl_collapsed_path == ["BUTTON#dl"]
+
+    page.locator("#togglePreview").focus()
     page.keyboard.press("Space")
     expanded = page.evaluate(
         """() => ({
@@ -408,6 +430,21 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
     assert expanded["thumbHidden"] is True
     assert expanded["expanded"] == "true"
     assert expanded["text"] == "收起预览"
+
+    # With preview expanded, forward Tab visits #preview -> #dl -> #copyDirect without leaving #result
+    reached_preview, preview_path = tab_until_selector(
+        page, "#preview", max_tabs=5, within_selector="#result",
+    )
+    assert reached_preview, f"Expected Tab from #togglePreview to reach #preview inside #result: {preview_path}"
+    reached_dl, dl_path = tab_until_selector(
+        page, "#dl", max_tabs=15, within_selector="#result",
+    )
+    assert reached_dl, f"Expected Tab from #preview to reach #dl inside #result: {dl_path}"
+    reached_copy, copy_path = tab_until_selector(
+        page, "#copyDirect", max_tabs=5, within_selector="#result",
+    )
+    assert reached_copy, f"Expected Tab from #dl to reach #copyDirect inside #result: {copy_path}"
+    assert copy_path == ["BUTTON#copyDirect"]
 
     # 5. Download prepare 404 error stays on / and moves focus to #dlReparse
     page.route(
@@ -485,3 +522,169 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
     assert dl_ok["activeId"] == "dl"
     assert "准备完成" in dl_ok["statusText"]
     assert dl_ok["errorText"] == ""
+
+
+@pytest.mark.web_a11y
+def test_unavailable_preview_reveals_result_before_live_hint_and_cancels_stale_reparse(
+    page,
+    live_server_url: str,
+):
+    from tests.a11y_helpers import get_live_region_attributes
+
+    page.route("**/api/health", lambda route: route.fulfill(json={"engines": []}))
+    page.route(
+        "**/api/parse",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "ok": True,
+                    "title": "无预览分片视频",
+                    "ext": "mp4",
+                    "filesize": 1024000,
+                    "thumbnail": None,
+                    "extractor": "yt-dlp",
+                    "platform": "bilibili.com",
+                    "preview_available": False,
+                    "media_warning": "当前格式需要分片合并",
+                    "media_verification": "manifest",
+                    "job": "job_nopreview_1",
+                }
+            ),
+        ),
+    )
+
+    page.goto(live_server_url, wait_until="networkidle")
+
+    # Record the exact order of #result becoming visible vs #previewHint text mutating
+    page.evaluate(
+        """() => {
+            window.__a11yEvents = [];
+            const resultEl = document.getElementById("result");
+            const hintEl = document.getElementById("previewHint");
+            new MutationObserver(() => {
+                if (!resultEl.hidden) {
+                    window.__a11yEvents.push({
+                        kind: "result-visible",
+                        hintText: hintEl.textContent,
+                    });
+                }
+            }).observe(resultEl, { attributes: true, attributeFilter: ["hidden"] });
+            new MutationObserver(() => {
+                const text = (hintEl.textContent || "").trim();
+                if (text) {
+                    window.__a11yEvents.push({
+                        kind: "preview-hint-text",
+                        resultHidden: resultEl.hidden,
+                        hintText: text,
+                    });
+                }
+            }).observe(hintEl, { childList: true, characterData: true, subtree: true });
+        }"""
+    )
+
+    page.locator("#url").fill("https://www.bilibili.com/video/BV1test")
+    page.locator("#parse").click()
+    page.wait_for_function("() => document.getElementById('previewHint').textContent.trim().length > 0")
+
+    events = page.evaluate("() => window.__a11yEvents")
+    kinds = [e["kind"] for e in events]
+    assert "result-visible" in kinds and "preview-hint-text" in kinds, f"Unexpected events: {events}"
+    assert kinds.index("result-visible") < kinds.index("preview-hint-text"), (
+        f"#result must become visible before #previewHint mutates: {events}"
+    )
+    reveal_event = next(e for e in events if e["kind"] == "result-visible")
+    hint_event = next(e for e in events if e["kind"] == "preview-hint-text")
+    assert reveal_event["hintText"] == ""
+    assert hint_event["resultHidden"] is False
+
+    assert page.evaluate("() => document.activeElement.id") == "title"
+    live_info = get_live_region_attributes(page, "#previewHint")
+    assert live_info["isLive"] is True
+    assert live_info["hidden"] is False
+    assert live_info["role"] == "status"
+    assert live_info["ariaLive"] == "polite"
+    assert live_info["ariaAtomic"] == "true"
+    assert "当前格式需要分片合并" in live_info["text"]
+
+    # Rapid re-parse while a deferred #previewHint frame is pending must not leak the stale warning
+    page.unroute("**/api/parse")
+    parse_responses = [
+        {
+            "ok": True,
+            "title": "旧解析视频",
+            "ext": "mp4",
+            "filesize": 1024,
+            "extractor": "yt-dlp",
+            "platform": "demo",
+            "preview_available": False,
+            "media_warning": "旧解析提示不应泄漏",
+            "job": "job_stale_1",
+        },
+        {
+            "ok": True,
+            "title": "新解析视频",
+            "ext": "mp4",
+            "filesize": 2048,
+            "extractor": "share-page",
+            "platform": "demo",
+            "preview_url": "/api/preview?job=job_fresh_2",
+            "preview_available": True,
+            "job": "job_fresh_2",
+        },
+    ]
+
+    def next_parse_response(route):
+        payload = parse_responses.pop(0)
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+
+    page.route("**/api/parse", next_parse_response)
+    minimal_mp4_chunk = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64
+    page.route(
+        "**/api/preview*",
+        lambda route: route.fulfill(
+            status=206,
+            headers={
+                "Content-Type": "video/mp4",
+                "Content-Range": f"bytes 0-{len(minimal_mp4_chunk) - 1}/1048576",
+                "Accept-Ranges": "bytes",
+            },
+            body=minimal_mp4_chunk,
+        ),
+    )
+
+    # Queue rAF callbacks manually so we can trigger the second parse before the first rAF fires
+    page.evaluate(
+        """() => {
+            window.__pendingRafs = [];
+            window.__origRaf = window.requestAnimationFrame.bind(window);
+            window.requestAnimationFrame = (cb) => {
+                window.__pendingRafs.push(cb);
+                return window.__pendingRafs.length;
+            };
+        }"""
+    )
+
+    page.locator("#url").fill("https://example.com/video/stale")
+    page.locator("#parse").click()
+    page.wait_for_function("() => document.getElementById('title').textContent === '旧解析视频'")
+    assert page.evaluate("() => window.__pendingRafs.length") >= 1
+    assert page.locator("#previewHint").text_content() == ""
+
+    # Immediately trigger the second parse before flushing the pending rAF from the first parse
+    page.locator("#url").fill("https://example.com/video/fresh")
+    page.locator("#parse").click()
+    page.wait_for_function("() => document.getElementById('title').textContent === '新解析视频'")
+
+    # Flush all queued rAF callbacks (including the stale one from the first parse)
+    page.evaluate(
+        """() => {
+            const cbs = window.__pendingRafs.splice(0);
+            for (const cb of cbs) cb(performance.now());
+            window.requestAnimationFrame = window.__origRaf;
+        }"""
+    )
+
+    assert page.locator("#title").text_content() == "新解析视频"
+    assert page.locator("#previewHint").text_content() == ""

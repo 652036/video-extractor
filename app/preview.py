@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 from contextlib import suppress
 from http.cookiejar import CookieJar, DefaultCookiePolicy
+import json
 import logging
 from pathlib import Path
+import re
 import stat
 import threading
 import time
@@ -185,12 +188,78 @@ class _PreviewTransfer:
 
 
 _PREVIEW_MEDIA_KINDS = {"mp4", "webm", "flv", "ogg"}
+_PREVIEW_MAGIC_BYTES = 16
 _PREVIEW_SNIFF_BYTES = 4096
+_BINARY_CONTROL_RE = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_HTML_XML_PREFIX_RE = re.compile(
+    r"^(?:<!doctype\b|<\?xml\b|<!--|<!\[cdata\[|</?[a-z][a-z0-9:._-]*(?:[\s/>]))",
+    re.IGNORECASE,
+)
+_JSON_OBJECT_PREFIX_RE = re.compile(r'^\{\s*(?:\}|"(?:[^"\\]|\\.)*"\s*:)')
+_JSON_TRUNCATED_OBJECT_KEY_RE = re.compile(r'^\{\s*"(?:[^"\\]|\\.)+$')
+_JSON_ARRAY_PREFIX_RE = re.compile(
+    r'^\[\s*(?:'
+    r'\]'
+    r'|\{\s*(?:\}|")'
+    r'|\[\s*(?:\]|\{|\[|"|-?\d|true\b|false\b|null\b)'
+    r'|"(?:[^"\\]|\\.)*"(?:\s*[,\]])'
+    r'|(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)(?:\s*[,\]])'
+    r')'
+)
+_JSON_TRUNCATED_ARRAY_STRING_RE = re.compile(r'^\[\s*"(?:[^"\\]|\\.)+$')
 
 
 def _is_rejected_content_type(content_type: str) -> bool:
     mime = content_type.split(";", 1)[0].strip().lower()
     return "html" in mime or "json" in mime or mime.startswith(("text/", "audio/"))
+
+
+def _decode_utf8_prefix(prefix: bytes) -> str | None:
+    """Decode UTF-8 strictly while tolerating a truncated trailing code point."""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
+    try:
+        return decoder.decode(prefix, final=False)
+    except UnicodeDecodeError:
+        return None
+
+
+def _looks_like_text_error_payload(prefix: bytes) -> bool:
+    if _BINARY_CONTROL_RE.search(prefix):
+        return False
+    text = _decode_utf8_prefix(prefix)
+    if text is None:
+        return False
+    stripped = text.lstrip("\ufeff \t\r\n")
+    if not stripped:
+        return False
+    if stripped.startswith("<"):
+        return _HTML_XML_PREFIX_RE.match(stripped) is not None
+    if stripped.startswith("{"):
+        if _JSON_OBJECT_PREFIX_RE.match(stripped) is not None:
+            return True
+        if len(stripped) >= _PREVIEW_MAGIC_BYTES and _JSON_TRUNCATED_OBJECT_KEY_RE.match(stripped) is not None:
+            return True
+        with suppress(json.JSONDecodeError):
+            return isinstance(json.loads(stripped), dict)
+        return False
+    if stripped.startswith("["):
+        if _JSON_ARRAY_PREFIX_RE.match(stripped) is not None:
+            return True
+        if len(stripped) >= _PREVIEW_MAGIC_BYTES and _JSON_TRUNCATED_ARRAY_STRING_RE.match(stripped) is not None:
+            return True
+        with suppress(json.JSONDecodeError):
+            return isinstance(json.loads(stripped), list)
+        return False
+    return False
+
+
+def _needs_more_midstream_sniff(prefix: bytes) -> bool:
+    if len(prefix) < _PREVIEW_MAGIC_BYTES:
+        return True
+    trimmed = prefix.removeprefix(b"\xef\xbb\xbf").lstrip(b" \t\r\n")
+    if not trimmed:
+        return True
+    return len(trimmed) < _PREVIEW_MAGIC_BYTES and _BINARY_CONTROL_RE.search(trimmed) is None
 
 
 def _is_valid_preview_prefix(prefix: bytes, content_type: str, *, starts_at_zero: bool) -> bool:
@@ -202,7 +271,7 @@ def _is_valid_preview_prefix(prefix: bytes, content_type: str, *, starts_at_zero
     if starts_at_zero:
         # A client can request only the first eight bytes of a complete MP4 file.
         return len(prefix) == 8 and prefix[4:] == b"ftyp" and int.from_bytes(prefix[:4], "big") >= 12
-    return kind is None and not prefix.decode("utf-8", errors="replace").lstrip("\ufeff \t\r\n").startswith(("<", "{", "["))
+    return kind is None and not _looks_like_text_error_payload(prefix)
 
 
 class ManagedStreamingResponse(StreamingResponse):
@@ -293,14 +362,19 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
         headers = _dl_headers(target_url, item.page_url, extra_headers=extra_headers)
         headers["Accept-Encoding"] = "identity"
         rng = request.headers.get("range")
+        client_end: int | None = None
         if request.method == "HEAD" and not rng:
             # Avoid initiating a full upstream body transfer for HEAD metadata probes.
             headers["Range"] = "bytes=0-0"
         else:
             try:
-                headers["Range"] = _bounded_range(rng)
+                bounded = _bounded_range(rng)
             except ValueError as exc:
                 raise HTTPException(416, str(exc)) from exc
+            if request.method == "GET":
+                headers["Range"], client_end = _widen_start_probe_range(bounded)
+            else:
+                headers["Range"] = bounded
 
         opts = CookieOpts(
             cookiefile=extra.get("cookiefile"),
@@ -404,6 +478,14 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
             raise HTTPException(502, "预览响应超过单次传输上限")
 
         budget = MAX_PREVIEW_BYTES if declared_size is None else declared_size
+        if status == 206 and client_end is not None and content_range is not None:
+            received_start, received_end, total_size = content_range
+            slice_end = min(received_end, client_end)
+            total_text = "*" if total_size is None else str(total_size)
+            out["Content-Range"] = f"bytes {received_start}-{slice_end}/{total_text}"
+            budget = slice_end - received_start + 1
+            out["Content-Length"] = str(budget)
+
         chunks = resp.aiter_bytes()
         starts_at_zero = content_range is None or content_range[0] == 0
         first = b""
@@ -414,7 +496,10 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
                 if not chunk:
                     break
                 first += chunk
-                if _is_valid_preview_prefix(first[:_PREVIEW_SNIFF_BYTES], upstream_ct, starts_at_zero=starts_at_zero):
+                sniff_window = first[:_PREVIEW_SNIFF_BYTES]
+                if not starts_at_zero and _needs_more_midstream_sniff(sniff_window):
+                    continue
+                if _is_valid_preview_prefix(sniff_window, upstream_ct, starts_at_zero=starts_at_zero):
                     break
         except (TimeoutError, httpx.HTTPError) as exc:
             raise HTTPException(502, "预览读取失败或超时") from exc
@@ -439,12 +524,16 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
                     data = chunk[:remaining]
                     remaining -= len(data)
                     yield data
-                # Advance past the last chunk to complete HTTPX's response stream.
+                # Advance past any remaining upstream chunks to complete HTTPX's response stream.
                 # Closing a half-consumed iterator forfeits the reusable connection.
                 if remaining == 0 and declared_size is not None:
-                    timeout = PREVIEW_TIMEOUT - (time.monotonic() - started)
-                    if timeout > 0:
-                        await asyncio.wait_for(anext(chunks, b""), timeout=timeout)
+                    with suppress(TimeoutError, httpx.HTTPError):
+                        while True:
+                            timeout = PREVIEW_TIMEOUT - (time.monotonic() - started)
+                            if timeout <= 0:
+                                break
+                            if not await asyncio.wait_for(anext(chunks, b""), timeout=timeout):
+                                break
             finally:
                 try:
                     await chunks.aclose()
@@ -486,6 +575,19 @@ def _bounded_range(raw: str | None) -> str:
     if requested_end < start:
         raise ValueError("无效的字节范围")
     return f"bytes={start}-{min(requested_end, start + MAX_PREVIEW_BYTES - 1)}"
+
+
+def _widen_start_probe_range(bounded: str) -> tuple[str, int | None]:
+    """Expand short bytes=0-N GET probes to 16 bytes so container magic can be verified."""
+    spec = bounded.removeprefix("bytes=")
+    start_text, end_text = spec.split("-", 1)
+    if start_text != "0" or not end_text.isdigit():
+        return bounded, None
+    client_end = int(end_text)
+    probe_end = min(_PREVIEW_MAGIC_BYTES - 1, MAX_PREVIEW_BYTES - 1)
+    if client_end >= probe_end:
+        return bounded, None
+    return f"bytes=0-{probe_end}", client_end
 
 
 def _parse_content_range(raw: str | None) -> tuple[int, int, int | None] | None:
