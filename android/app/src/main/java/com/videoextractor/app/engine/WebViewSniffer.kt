@@ -50,7 +50,7 @@ object SniffHelper {
         "avatar", "logo", "splash", "/ad_", "_ad_", "/ads/", "doubleclick", "googlesyndication",
     )
 
-    private val REDDIT_SILENT_DASH_MP4_RE = Regex("/dash_[^/]*\\.mp4$")
+    private val REDDIT_SILENT_TRACK_MP4_RE = Regex("/(?:dash|cmaf)_[^/]*\\.mp4$")
 
     fun looksLikeMediaUrl(url: String?): Boolean {
         if (url == null || !UrlUtils.isHttpsUrl(url)) return false
@@ -58,7 +58,7 @@ object SniffHelper {
         if (REJECT_WORDS.any { low.contains(it) }) return false
         val path = low.substringBefore('?').substringBefore('#')
         if (UrlUtils.hostMatches(UrlUtils.hostnameOf(url), "v.redd.it") &&
-            REDDIT_SILENT_DASH_MP4_RE.containsMatchIn(path)
+            REDDIT_SILENT_TRACK_MP4_RE.containsMatchIn(path)
         ) return false
         return low.contains(".mp4") ||
             low.contains(".m3u8") ||
@@ -131,6 +131,31 @@ object SniffHelper {
             UrlUtils.isXiaohongshu(url) || UrlUtils.isInstagram(url) || UrlUtils.isFacebook(url) ||
             UrlUtils.isXTwitter(url) || UrlUtils.isXianyu(url) || UrlUtils.isShareLinkUrl(url)
 
+    private fun isStructuredCapture(video: ExtractedVideo): Boolean =
+        video.engine.endsWith("router") || video.engine.endsWith("mtop")
+
+    private fun isRedditCapture(video: ExtractedVideo): Boolean =
+        UrlUtils.isReddit(video.pageUrl) ||
+            UrlUtils.hostMatches(UrlUtils.hostnameOf(video.directUrl), "v.redd.it") ||
+            video.platform.equals("Reddit", ignoreCase = true)
+
+    fun shouldReplaceCapturedVideo(
+        current: ExtractedVideo?,
+        candidate: ExtractedVideo,
+        candidateIsStructured: Boolean = isStructuredCapture(candidate),
+    ): Boolean {
+        if (current == null) return true
+        val currentIsStructured = isStructuredCapture(current)
+        if (currentIsStructured && !candidateIsStructured) return false
+        if (candidateIsStructured) return true
+        val currentIsManifest = current.isHls || current.isDash
+        val candidateIsManifest = candidate.isHls || candidate.isDash
+        if (isRedditCapture(current) && currentIsManifest && !candidateIsManifest) {
+            return false
+        }
+        return true
+    }
+
     fun parseStructuredHtml(html: String, pageUrl: String): ExtractResult? = when {
         UrlUtils.isDouyin(pageUrl) -> DouyinExtractor.parseShareHtml(html, pageUrl)
         UrlUtils.isKuaishou(pageUrl) -> KuaishouExtractor.parseShareHtml(html, pageUrl)
@@ -148,6 +173,14 @@ object SniffHelper {
             UrlUtils.instagramShortcodeOf(requested) != null || UrlUtils.facebookVideoIdOf(requested) != null ||
             UrlUtils.tweetIdOf(requested) != null || UrlUtils.xianyuItemIdOf(requested) != null
         return if (hasTarget || UrlUtils.platformOf(requested) != UrlUtils.platformOf(observed)) requested else observed
+    }
+
+    fun parseDouyinRouter(json: String, requested: String, observed: String?): ExtractResult? {
+        if (observed == null || !UrlUtils.isDouyin(requested) || !UrlUtils.isDouyin(observed) ||
+            !isTrustedBridgeOrigin(requested, observed)
+        ) return null
+        if (UrlUtils.awemeIdOf(requested) == null && !UrlUtils.isShareLinkUrl(requested)) return null
+        return DouyinExtractor.parseRouterDataJson(json, structuredPageUrl(requested, observed))
     }
 
     const val BRIDGE_CHANNEL_NAME = "__veChannel"
@@ -531,13 +564,13 @@ internal class ScopedWebViewBridge(
 
 class WebViewSniffer internal constructor(
     private val appContext: Context,
-    private val webViewDns: Dns = PublicOnlyDns(),
-    private val proxyClient: OkHttpClient = HttpClients.webViewProxy,
+    private val webViewDns: Dns? = null,
+    private val proxyClient: OkHttpClient? = null,
 ) {
     constructor(appContext: Context) : this(
         appContext = appContext,
-        webViewDns = PublicOnlyDns(),
-        proxyClient = HttpClients.webViewProxy,
+        webViewDns = null,
+        proxyClient = null,
     )
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -552,9 +585,10 @@ class WebViewSniffer internal constructor(
         if (!UrlUtils.isHttpsUrl(targetUrl)) return null
         SniffHelper.checkWebViewUrlBlocked(targetUrl)?.let { return ExtractResult.Blocked(it) }
         val dnsBlocked = withContext(Dispatchers.IO) {
-            SniffHelper.checkWebViewUrlBlockedWithDns(canonicalUrl, webViewDns)
+            val activeDns = webViewDns ?: (proxyClient ?: HttpClients.webViewProxy).dns
+            SniffHelper.checkWebViewUrlBlockedWithDns(canonicalUrl, activeDns)
                 ?: if (UrlUtils.hostnameOf(targetUrl) != UrlUtils.hostnameOf(canonicalUrl)) {
-                    SniffHelper.checkWebViewUrlBlockedWithDns(targetUrl, webViewDns)
+                    SniffHelper.checkWebViewUrlBlockedWithDns(targetUrl, activeDns)
                 } else {
                     null
                 }
@@ -658,8 +692,7 @@ class WebViewSniffer internal constructor(
                         if (deferred.isCompleted) return@ScopedWebViewBridge
                         when (type) {
                             "douyin_router" -> {
-                                if (!UrlUtils.isDouyin(canonicalUrl)) return@ScopedWebViewBridge
-                                val parsed = DouyinExtractor.parseRouterDataJson(value, canonicalUrl)
+                                val parsed = SniffHelper.parseDouyinRouter(value, canonicalUrl, wv.url)
                                 if (parsed is ExtractResult.Success && UrlUtils.isHttpsUrl(parsed.video.directUrl)) {
                                     deferred.complete(ExtractionUrlPolicy.enforce(
                                         ExtractResult.Success(parsed.video.copy(engine = "webview-router"))
@@ -825,15 +858,19 @@ class WebViewSniffer internal constructor(
                                 }
                             }
                         }
-                        if (UrlUtils.isDouyin(canonicalUrl) && !deferred.isCompleted) {
+                        if (UrlUtils.isDouyin(canonicalUrl) && !deferred.isCompleted &&
+                            SniffHelper.isTrustedBridgeOrigin(canonicalUrl, url)
+                        ) {
                             val currentUrl = url.orEmpty()
                             view?.evaluateJavascript(
                                 "(function(){try{return window._ROUTER_DATA?JSON.stringify(window._ROUTER_DATA):'';}catch(e){return '';}})()",
                             ) { raw ->
-                                if (deferred.isCompleted || raw.isNullOrBlank() || raw == "null" || raw == "\"\"") return@evaluateJavascript
+                                if (deferred.isCompleted || view.url != currentUrl ||
+                                    raw.isNullOrBlank() || raw == "null" || raw == "\"\""
+                                ) return@evaluateJavascript
                                 try {
                                     val unescaped = JSONTokener(raw).nextValue() as? String ?: return@evaluateJavascript
-                                    val parsed = DouyinExtractor.parseRouterDataJson(unescaped, canonicalUrl)
+                                    val parsed = SniffHelper.parseDouyinRouter(unescaped, canonicalUrl, currentUrl)
                                     if (parsed is ExtractResult.Success &&
                                         UrlUtils.isHttpsUrl(parsed.video.directUrl) &&
                                         !deferred.isCompleted
@@ -884,10 +921,11 @@ class WebViewSniffer internal constructor(
                         request: WebResourceRequest?,
                     ): WebResourceResponse? {
                         val reqUrl = request?.url?.toString()
+                        val activeClient = proxyClient ?: HttpClients.webViewProxy
                         val result = WebViewRequestProxy.interceptRequest(
                             request = request,
-                            client = proxyClient,
-                            dns = webViewDns,
+                            client = activeClient,
+                            dns = webViewDns ?: activeClient.dns,
                         )
                         return when (result) {
                             is WebViewInterceptResult.Blocked -> {

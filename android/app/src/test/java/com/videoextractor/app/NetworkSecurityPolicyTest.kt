@@ -154,6 +154,19 @@ class NetworkSecurityPolicyTest {
     }
 
     @Test
+    fun fakeIpGetsAnActionableDnsErrorWithoutAllowingTheConnection() {
+        val fakeIp = InetAddress.getByAddress(byteArrayOf(198.toByte(), 18, 0, 12))
+        val privateIp = InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 1))
+        val fakeIpDns = PublicOnlyDns(fakeDns { listOf(fakeIp) })
+        val mixedDns = PublicOnlyDns(fakeDns { listOf(fakeIp, privateIp) })
+        val fakeIpError = assertThrows(BlockedUrlException::class.java) { fakeIpDns.lookup("v.douyin.com") }
+        assertTrue(fakeIpError.message.orEmpty().contains("Redir-Host"))
+        val mixedError = assertThrows(BlockedUrlException::class.java) { mixedDns.lookup("v.douyin.com") }
+        assertEquals(UrlUtils.NON_PUBLIC_HOST_ERROR, mixedError.message)
+        assertTrue(UrlUtils.isNonPublicUrl("https://198.18.0.12/"))
+    }
+
+    @Test
     fun localLoopbackListenerReceivesZeroConnectionsFromExtractorAndHttpClients() {
         val loopbackConnections = AtomicInteger(0)
         val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
