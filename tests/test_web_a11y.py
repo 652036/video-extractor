@@ -22,10 +22,12 @@ from tests.a11y_helpers import (
     BASELINE_AXE_ALLOWLIST,
     FlowCheckResult,
     WebA11yReportCollector,
+    assert_control_border_contrast,
     assert_no_unexpected_axe_violations,
     get_accessible_name,
     get_active_element_info,
     get_live_region_attributes,
+    measure_control_border_contrast,
     run_axe_scan,
     tab_until_selector,
 )
@@ -236,6 +238,85 @@ def test_web_a11y_gate_fails_on_injected_regressions(
     page.evaluate("document.querySelector('#status').hidden = true")
     live_info = get_live_region_attributes(page, "#status")
     assert live_info["isLive"] is False
+
+    # Inject a low-contrast border below 3.0:1 on #url and verify the gate fails.
+    page.evaluate("() => { document.getElementById('url').style.borderColor = '#2a3140'; }")
+    with pytest.raises(AssertionError, match="Control border contrast below WCAG 1.4.11"):
+        assert_control_border_contrast(page, ["#url"])
+
+
+def test_control_border_contrast_meets_wcag_1_4_11(
+    page: Page,
+    offline_web_server: str,
+    a11y_report: WebA11yReportCollector,
+) -> None:
+    """Verify >= 3.0:1 computed border contrast across all interactive form and ghost controls."""
+    all_controls = [
+        "#url",
+        "#cookiesFile",
+        "#cookiesBrowser",
+        "#clear",
+        "#paste",
+        "#togglePreview",
+        "#copyDirect",
+        "#dlRetry",
+    ]
+    checked: dict[str, dict] = {}
+
+    # 1. Initial state: #url, #clear, #paste are visible; hidden controls are skipped
+    page.goto(offline_web_server, wait_until="networkidle")
+    initial_results = assert_control_border_contrast(page, all_controls)
+    by_sel = {r["selector"]: r for r in initial_results}
+    for sel in ("#url", "#clear", "#paste"):
+        assert not by_sel[sel]["skipped"], f"Expected {sel} to be visible and checked"
+        checked[sel] = by_sel[sel]
+    for sel in ("#cookiesFile", "#cookiesBrowser", "#togglePreview", "#copyDirect", "#dlRetry"):
+        assert by_sel[sel]["skipped"] and by_sel[sel]["reason"] == "hidden"
+
+    # Disabled controls are exempt under WCAG 1.4.11 and must be skipped
+    page.evaluate("() => { document.getElementById('clear').setAttribute('aria-disabled', 'true'); }")
+    disabled_check = measure_control_border_contrast(page, ["#clear"])[0]
+    assert disabled_check["skipped"] and disabled_check["reason"] == "disabled"
+    page.evaluate("() => { document.getElementById('clear').removeAttribute('aria-disabled'); }")
+
+    # 2. Expanded cookie options: #cookiesFile and #cookiesBrowser become visible
+    page.click(".cookie-opt summary")
+    cookie_results = assert_control_border_contrast(page, ["#cookiesFile", "#cookiesBrowser"])
+    for r in cookie_results:
+        assert not r["skipped"], f"Expected {r['selector']} to be visible after expanding details"
+        checked[r["selector"]] = r
+
+    # 3. Parsed + preview state: #togglePreview and #copyDirect become visible
+    page.fill("#url", "https://example.com/video/ok")
+    page.click("#parse")
+    page.wait_for_selector("#result:not([hidden])")
+    page.wait_for_selector("#togglePreview:not([hidden])")
+    page.wait_for_selector("#copyDirect:not([hidden])")
+    parsed_results = assert_control_border_contrast(page, ["#togglePreview", "#copyDirect"])
+    for r in parsed_results:
+        assert not r["skipped"], f"Expected {r['selector']} to be visible in parsed state"
+        checked[r["selector"]] = r
+
+    # 4. Download error state: #dlRetry becomes visible
+    _parse_via_ui(page, offline_web_server, "https://example.com/video/download-error")
+    page.wait_for_selector("#result:not([hidden])")
+    page.click("#dl")
+    page.wait_for_selector("#dlErrorActions:not([hidden])")
+    retry_results = assert_control_border_contrast(page, ["#dlRetry"])
+    assert not retry_results[0]["skipped"], "Expected #dlRetry to be visible in download error state"
+    checked["#dlRetry"] = retry_results[0]
+
+    assert set(checked.keys()) == set(all_controls)
+    min_measured = min(r["contrast_ratio"] for r in checked.values())
+    a11y_report.add_flow_check(
+        FlowCheckResult(
+            flow_id="contrast-1.4.11",
+            step="Interactive form and ghost button borders meet >= 3.0:1 contrast",
+            wcag_criteria=["SC 1.4.11 (G209)"],
+            status="passed",
+            details=f"Checked {len(checked)} controls; minimum contrast={min_measured:.2f}:1",
+        )
+    )
 
 
 def test_flow1_keyboard_input_and_parse(
