@@ -5,8 +5,9 @@ import android.webkit.CookieManager
 import androidx.annotation.VisibleForTesting
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.videoextractor.app.core.AppUpdate
+import com.videoextractor.app.core.GitHubAppUpdates
 import com.videoextractor.app.core.HttpClients
-import com.videoextractor.app.core.PublicOnlyDns
 import com.videoextractor.app.BuildConfig
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.download.DownloadBus
@@ -19,6 +20,7 @@ import com.videoextractor.app.engine.VideoExtractorEngine
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
+import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +32,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
+import org.json.JSONException
 
 data class ExtractorUiState(
     val inputText: String = "",
@@ -43,11 +46,20 @@ data class ExtractorUiState(
     val snackbarMessage: String? = null,
 )
 
+internal sealed interface AppUpdateState {
+    data object Idle : AppUpdateState
+    data object Checking : AppUpdateState
+    data object UpToDate : AppUpdateState
+    data object Unavailable : AppUpdateState
+    data class Available(val update: AppUpdate) : AppUpdateState
+}
+
 class ExtractorViewModel internal constructor(
     application: Application,
     private val extractAction: suspend (String, (String) -> Unit) -> ExtractResult,
     observeDownloads: Boolean,
-    private val webViewDns: Dns = PublicOnlyDns(),
+    private val checkForUpdate: suspend () -> AppUpdate? = GitHubAppUpdates::check,
+    private val webViewDns: Dns? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(
@@ -58,9 +70,12 @@ class ExtractorViewModel internal constructor(
 
     private val _state = MutableStateFlow(ExtractorUiState())
     val state: StateFlow<ExtractorUiState> = _state.asStateFlow()
+    private val _appUpdateState = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+    internal val appUpdateState = _appUpdateState.asStateFlow()
 
     private var parseJob: Job? = null
     internal var openBrowserJob: Job? = null
+    private var updateCheckJob: Job? = null
 
     init {
         if (observeDownloads) {
@@ -90,6 +105,26 @@ class ExtractorViewModel internal constructor(
 
     fun onInputChanged(text: String) {
         _state.update { it.copy(inputText = text) }
+    }
+
+    internal fun checkForUpdates() {
+        if (_appUpdateState.value == AppUpdateState.Checking) return
+        _appUpdateState.value = AppUpdateState.Checking
+        updateCheckJob = viewModelScope.launch {
+            _appUpdateState.value = try {
+                val update = checkForUpdate()
+                if (update == null) AppUpdateState.UpToDate else AppUpdateState.Available(update)
+            } catch (_: IOException) {
+                AppUpdateState.Unavailable
+            } catch (_: JSONException) {
+                AppUpdateState.Unavailable
+            }
+        }
+    }
+
+    internal fun dismissUpdateCheck() {
+        updateCheckJob?.cancel()
+        _appUpdateState.value = AppUpdateState.Idle
     }
 
     fun enablePreview() {
@@ -266,7 +301,7 @@ class ExtractorViewModel internal constructor(
         openBrowserJob?.cancel()
         openBrowserJob = viewModelScope.launch {
             val dnsBlocked = withContext(ioDispatcher) {
-                SniffHelper.checkWebViewUrlBlockedWithDns(url, webViewDns)
+                SniffHelper.checkWebViewUrlBlockedWithDns(url, webViewDns ?: HttpClients.webViewProxy.dns)
             }
             if (dnsBlocked != null) {
                 _state.update {

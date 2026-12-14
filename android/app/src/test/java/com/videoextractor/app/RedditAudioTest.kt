@@ -1,6 +1,7 @@
 package com.videoextractor.app
 
 import com.videoextractor.app.engine.RedditExtractor
+import com.videoextractor.app.engine.SniffHelper
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
 import org.json.JSONObject
@@ -135,5 +136,37 @@ class RedditAudioTest {
             assertFalse(result.isDash)
             assertTrue(result.canDownload)
         }
+    }
+
+    @Test
+    fun interactiveCapturePreservesRedditManifestsOverLaterMp4Hits() {
+        val redditPage = "https://www.reddit.com/r/test/comments/abc/demo/"
+        val hlsCapture = ExtractedVideo("demo", hls, redditPage, "Reddit", "browser-sniff")
+        val dashCapture = ExtractedVideo("demo", dash, redditPage, "Reddit", "browser-sniff")
+        val mp4Capture = ExtractedVideo("demo", "https://v.redd.it/example/CMAF_1080.mp4", redditPage, "Reddit", "browser-dom")
+
+        assertTrue(SniffHelper.shouldReplaceCapturedVideo(null, hlsCapture))
+        assertFalse(SniffHelper.shouldReplaceCapturedVideo(hlsCapture, mp4Capture))
+        assertFalse(SniffHelper.shouldReplaceCapturedVideo(dashCapture, mp4Capture))
+        assertTrue(SniffHelper.shouldReplaceCapturedVideo(mp4Capture, hlsCapture))
+        assertTrue(SniffHelper.shouldReplaceCapturedVideo(mp4Capture, dashCapture))
+        assertTrue(SniffHelper.shouldReplaceCapturedVideo(dashCapture, hlsCapture))
+    }
+
+    @Test
+    fun capturePrecedencePreservesStructuredCapturesAndNonRedditBehavior() {
+        val douyinPage = "https://www.douyin.com/video/7321000000000000001"
+        val routerCapture = ExtractedVideo("douyin", "https://cdn.example.com/a.mp4", douyinPage, "抖音", "browser-router")
+        val mtopCapture = ExtractedVideo("xianyu", "https://cdn.example.com/b.mp4", "https://www.goofish.com/item?id=123", "闲鱼", "browser-mtop")
+        val genericSniff = ExtractedVideo("sniff", "https://cdn.example.com/c.mp4", douyinPage, "抖音", "browser-sniff")
+
+        assertFalse(SniffHelper.shouldReplaceCapturedVideo(routerCapture, genericSniff))
+        assertFalse(SniffHelper.shouldReplaceCapturedVideo(mtopCapture, genericSniff))
+        assertTrue(SniffHelper.shouldReplaceCapturedVideo(genericSniff, routerCapture))
+        assertTrue(SniffHelper.shouldReplaceCapturedVideo(routerCapture, mtopCapture))
+
+        val otherHls = ExtractedVideo("other", "https://cdn.example.com/stream.m3u8", "https://example.com/post/1", "通用", "browser-sniff")
+        val otherMp4 = ExtractedVideo("other", "https://cdn.example.com/video.mp4", "https://example.com/post/1", "通用", "browser-dom")
+        assertTrue(SniffHelper.shouldReplaceCapturedVideo(otherHls, otherMp4))
     }
 }
