@@ -182,6 +182,7 @@ class ExtractorViewModel internal constructor(
                 elapsedSeconds = null,
                 result = null,
                 previewEnabled = false,
+                snackbarMessage = "已接收分享链接",
             )
         }
     }
