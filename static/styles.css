@@ -4,6 +4,7 @@
   --bg: #0b0d12;
   --card: #141821ee;
   --line: #2a3140;
+  --control-border: #647087;
   --text: #e8edf7;
   --muted: #93a0b8;
   --accent: #7aa2ff;
@@ -46,7 +47,7 @@ label { display: block; font-size: 13px; color: var(--muted); margin-bottom: 8px
 textarea {
   width: 100%; resize: vertical; min-height: 96px;
   background: #0d1118; color: var(--text);
-  border: 1px solid var(--line); border-radius: 12px;
+  border: 1px solid var(--control-border); border-radius: 12px;
   padding: 12px 14px; font-size: 15px;
 }
 textarea:focus { border-color: var(--accent); }
@@ -75,7 +76,7 @@ button, .btn {
 button:disabled,
 button[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
 .primary { background: linear-gradient(135deg, var(--accent), #60a5fa); color: #061018; font-weight: 700; }
-.ghost { background: transparent; color: var(--text); border: 1px solid var(--line); }
+.ghost { background: transparent; color: var(--text); border: 1px solid var(--control-border); }
 .status-regions { margin: 0; }
 .status { margin: 12px 0 0; color: var(--muted); }
 .status:empty { margin: 0; }
@@ -137,7 +138,7 @@ video#preview { width: 100%; max-height: 420px; border-radius: 12px; background:
 .dl-error-text:empty { margin: 0; }
 .dl-error-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
 .muted { color: var(--muted); font-size: 13px; }
-.muted-card h3 { margin: 0 0 10px; font-size: 15px; }
+.muted-card h2 { margin: 0 0 10px; font-size: 15px; }
 .engines { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; padding: 0; margin: 0 0 10px; }
 .engines li {
   font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line);
@@ -158,6 +159,6 @@ footer { margin-top: 8px; }
 .cookie-opt input[type="file"], .cookie-opt select {
   display: block; width: 100%; margin: 6px 0 12px;
   background: #0d1118; color: var(--text);
-  border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px;
+  border: 1px solid var(--control-border); border-radius: 10px; padding: 8px 10px;
 }
 .cookie-opt code { color: var(--accent); }
