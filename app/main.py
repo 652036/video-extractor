@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
 
@@ -42,7 +43,7 @@ from .cookies import (
 from .download import DownloadLimitExceeded, DownloadTimedOut, cleanup_job_artifacts, materialize
 from .extract import engines_status, extract_media, normalize_input
 from .jobs import STORE
-from .network import blocked_result_url
+from .network import async_blocked_result_url
 from .preview import ManagedStreamingResponse, stream_local_file
 from .preview import close_client as close_preview_client, router as preview_router
 from .redaction import redact_exception, redact_text
@@ -192,27 +193,104 @@ class _TrustedHostMiddleware:
         await self.app(scope, receive, send)
 
 
-@app.middleware("http")
-async def reject_cross_origin_work(request: Request, call_next):
-    if request.url.path in {"/api/parse", "/api/download", "/api/download/prepare", "/api/preview"}:
-        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+_CROSS_ORIGIN_GUARDED_PATHS = frozenset(
+    {"/api/parse", "/api/download", "/api/download/prepare", "/api/preview"}
+)
+
+
+class _CrossOriginWorkMiddleware:
+    """Reject cross-origin / cross-site submissions on work endpoints."""
+
+    def __init__(self, app: FastAPI):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("path") not in _CROSS_ORIGIN_GUARDED_PATHS:
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        sec_fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
         if sec_fetch_site == "cross-site":
-            return JSONResponse({"ok": False, "error": "不允许跨站提交任务"}, status_code=403)
-        origin = (request.headers.get("origin") or "").strip().lower()
-        host = (request.headers.get("host") or "").strip()
+            await JSONResponse({"ok": False, "error": "不允许跨站提交任务"}, status_code=403)(
+                scope, receive, send
+            )
+            return
+
+        origin = (headers.get("origin") or "").strip().lower()
+        host = (headers.get("host") or "").strip()
         host_name = parse_host_header(host)
         allowed_hosts = get_allowed_hosts()
+        scheme = scope.get("scheme") or "http"
         same_origin = (
-            f"{request.url.scheme}://{host.lower()}"
+            f"{scheme}://{host.lower()}"
             if host and host_name and host_name in allowed_hosts
             else None
         )
         if origin and origin not in _TRUSTED_UI_ORIGINS and origin != same_origin:
-            return JSONResponse({"ok": False, "error": "不允许跨站提交任务"}, status_code=403)
-    return await call_next(request)
+            await JSONResponse({"ok": False, "error": "不允许跨站提交任务"}, status_code=403)(
+                scope, receive, send
+            )
+            return
+
+        await self.app(scope, receive, send)
 
 
+_DEFAULT_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"no-referrer"),
+)
+_STRICT_CSP = (
+    b"default-src 'self'; "
+    b"script-src 'self'; "
+    b"style-src 'self'; "
+    b"img-src 'self' https: data:; "
+    b"media-src 'self' blob:; "
+    b"connect-src 'self'; "
+    b"object-src 'none'; "
+    b"base-uri 'self'; "
+    b"frame-ancestors 'none'"
+)
+_DOCS_CSP = b"frame-ancestors 'none'"
+_DOCS_CSP_EXEMPT_PATHS = frozenset(
+    {"/api/docs", "/api/docs/oauth2-redirect", "/docs/oauth2-redirect"}
+)
+
+
+class _SecurityHeadersMiddleware:
+    """Inject default HTTP security headers without buffering streaming responses."""
+
+    def __init__(self, app: FastAPI):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = (scope.get("path") or "").rstrip("/") or "/"
+        csp_value = _DOCS_CSP if path in _DOCS_CSP_EXEMPT_PATHS else _STRICT_CSP
+
+        async def send_with_security_headers(message):
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers", ()))
+                existing = {name.lower() for name, _ in headers}
+                for header_name, header_value in _DEFAULT_SECURITY_HEADERS:
+                    if header_name not in existing:
+                        headers.append((header_name, header_value))
+                        existing.add(header_name)
+                if b"content-security-policy" not in existing:
+                    headers.append((b"content-security-policy", csp_value))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
+
+
+app.add_middleware(_CrossOriginWorkMiddleware)
 app.add_middleware(_TrustedHostMiddleware)
+app.add_middleware(_SecurityHeadersMiddleware)
 
 
 class ParseBody(BaseModel):
@@ -299,11 +377,12 @@ async def _parse_core(url_text: str, opts: CookieOpts, uploaded_path: str | None
             platform=result.get("platform"),
             status_code=429 if result.get("busy") else 200,
         )
-    violation = blocked_result_url(result)
-    if violation:
-        _, blocked = violation
-        _unlink_quiet(uploaded_path)
-        return _empty_fail(f"不支持会员/DRM 平台：{blocked}")
+    if result.get("_url_policy_checked") is not True:
+        violation = await async_blocked_result_url(result)
+        if violation:
+            _, blocked = violation
+            _unlink_quiet(uploaded_path)
+            return _empty_fail(f"不支持会员/DRM 平台：{blocked}")
     preview_available = result.get("preview_available") is True
     job = STORE.create(
         page_url=result.get("page_url") or url,

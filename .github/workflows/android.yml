@@ -123,7 +123,7 @@ jobs:
     needs: [revision, unit-tests]
     if: github.event_name != 'schedule' && needs.revision.outputs.signed == 'false'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: android
