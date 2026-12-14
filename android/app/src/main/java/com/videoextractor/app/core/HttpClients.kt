@@ -57,7 +57,7 @@ object HttpClients {
         val scheme: String,
         val host: String,
         val port: Int,
-        val encodedDirectoryPath: String,
+        val encodedPath: String,
     )
 
     private data class CachedCookieEntry(
@@ -181,26 +181,19 @@ object HttpClients {
         runCatching { CookieManager.getInstance() }
     }
 
-    /** Safely reads cookies stored in local Android WebView CookieManager for a URL with short-lived directory-scoped caching. */
+    /** Reads WebView cookies with a short cache lifetime for each exact URL path. */
     fun webViewCookiesFor(url: String): String? {
         val parsed = url.toHttpUrlOrNull() ?: return null
         if (!UrlUtils.isHttpsUrl(url) || UrlUtils.isNonPublicHost(parsed.host) ||
             UrlUtils.checkBlocked(url) != null
         ) return null
-        val directoryPath = canonicalDirectoryPath(parsed.encodedPath)
-        val key = CookieCacheKey(parsed.scheme, parsed.host, parsed.port, directoryPath)
+        val key = CookieCacheKey(parsed.scheme, parsed.host, parsed.port, parsed.encodedPath)
         val cache = cookieCache
         val now = clockMs()
         cache[key]?.let { cached ->
             if (now < cached.expiresAtMs) return cached.cookie
         }
-        val canonicalDirectoryUrl = parsed.newBuilder()
-            .encodedPath(directoryPath)
-            .query(null)
-            .fragment(null)
-            .build()
-            .toString()
-        val fresh = readCookieValue(canonicalDirectoryUrl)
+        val fresh = readCookieValue(url)
         if (cache.size >= MAX_COOKIE_CACHE_ENTRIES) {
             cache.entries.removeIf { it.value.expiresAtMs <= now }
             if (cache.size >= MAX_COOKIE_CACHE_ENTRIES) {
@@ -209,11 +202,6 @@ object HttpClients {
         }
         cache[key] = CachedCookieEntry(fresh, now + COOKIE_CACHE_TTL_MS)
         return fresh
-    }
-
-    private fun canonicalDirectoryPath(encodedPath: String): String {
-        val lastSlash = encodedPath.lastIndexOf('/')
-        return if (lastSlash < 0) "/" else encodedPath.substring(0, lastSlash + 1)
     }
 
     /** Clears all cached WebView cookie lookups immediately. */
