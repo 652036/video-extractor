@@ -68,8 +68,69 @@ class MediaVerificationTest {
         assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/CMAF_1080.mp4?source=fallback"))
         assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/cmaf_480.MP4#t=1"))
         assertTrue(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/HLSPlaylist.m3u8"))
+        assertTrue(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/HLSPlaylist.m3u8?a=1#frag"))
         assertTrue(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/DASHPlaylist.mpd"))
         assertTrue(SniffHelper.looksLikeMediaUrl("https://cdn.example.com/videos/CMAF_1080.mp4"))
+        assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/HLS_720.m3u8"))
+        assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/HLS_720.m3u8?a=1"))
+        assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/HLS_720.m3u8#t=1"))
+        assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/HLS_AUDIO_160_K.m3u8"))
+        assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/CMAF_720.m3u8"))
+        assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/DASH_720.m3u8"))
+        assertTrue(SniffHelper.looksLikeMediaUrl("https://cdn.example.com/videos/HLS_720.m3u8"))
+    }
+
+    @Test fun redditHlsSubPlaylistsAreRejectedWhileMasterAndGenericStreamsPass() {
+        val masterPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=1280x720
+            HLS_720.m3u8
+        """.trimIndent().toByteArray()
+        val mediaPlaylist = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-TARGETDURATION:4
+            #EXTINF:4.0,
+            HLS_720_0.ts
+        """.trimIndent().toByteArray()
+        val targetDurationOnly = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n".toByteArray()
+        val extinfOnly = "#EXTM3U\n#EXTINF:4.0,\nseg0.ts\n".toByteArray()
+
+        assertFalse(MediaContent.isHlsMediaPlaylist(masterPlaylist))
+        assertTrue(MediaContent.isHlsMediaPlaylist(mediaPlaylist))
+        assertTrue(MediaContent.isHlsMediaPlaylist(targetDurationOnly))
+        assertTrue(MediaContent.isHlsMediaPlaylist(extinfOnly))
+
+        val redditPage = "https://www.reddit.com/r/test/comments/abc/demo/"
+        val variantUrlVideo = ExtractedVideo(
+            "demo", "https://v.redd.it/example/HLS_720.m3u8?a=1", redditPage, "Reddit", "webview-sniff",
+        )
+        val audioVariantUrlVideo = ExtractedVideo(
+            "demo", "https://v.redd.it/example/HLS_AUDIO_160_K.m3u8", redditPage, "Reddit", "webview-sniff",
+        )
+        val cmafVariantUrlVideo = ExtractedVideo(
+            "demo", "https://v.redd.it/example/CMAF_720.m3u8", redditPage, "Reddit", "webview-sniff",
+        )
+        val masterUrlVideo = ExtractedVideo(
+            "demo", "https://v.redd.it/example/HLSPlaylist.m3u8", redditPage, "Reddit", "webview-sniff",
+        )
+        val genericHlsVideo = ExtractedVideo(
+            "generic", "https://cdn.example.com/stream.m3u8", "https://example.com/post/1", "通用", "webview-sniff",
+        )
+
+        assertTrue(MediaVerifier.verify(ExtractResult.Success(variantUrlVideo), client(200, masterPlaylist)) is ExtractResult.Failure)
+        assertTrue(MediaVerifier.verify(ExtractResult.Success(audioVariantUrlVideo), client(200, masterPlaylist)) is ExtractResult.Failure)
+        assertTrue(MediaVerifier.verify(ExtractResult.Success(cmafVariantUrlVideo), client(200, masterPlaylist)) is ExtractResult.Failure)
+        assertTrue(MediaVerifier.verify(ExtractResult.Success(masterUrlVideo), client(200, mediaPlaylist)) is ExtractResult.Failure)
+
+        val verifiedMaster = MediaVerifier.verify(ExtractResult.Success(masterUrlVideo), client(200, masterPlaylist)) as ExtractResult.Success
+        assertEquals("m3u8", verifiedMaster.video.ext)
+        assertTrue(verifiedMaster.video.isHls)
+
+        val verifiedGeneric = MediaVerifier.verify(ExtractResult.Success(genericHlsVideo), client(200, mediaPlaylist)) as ExtractResult.Success
+        assertEquals("m3u8", verifiedGeneric.video.ext)
+        assertTrue(verifiedGeneric.video.isHls)
     }
 
     @Test fun sniffedRedditAndBilibiliTracksCannotBypassPlatformCompletenessChecks() {
