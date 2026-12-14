@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 import sys
+import time
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -12,7 +14,7 @@ import httpcore
 import httpx
 import pytest
 
-from app import media_validation, network, preview
+from app import extract, main as app_main, media_validation, network, preview
 from app.cookies import CookieOpts, cookie_scope
 from app.engines import douyin_browser, sharepage
 from app.jobs import JobStore
@@ -21,6 +23,7 @@ from app.network import (
     BlockedUrlError,
     _PinnedAsyncBackend,
     _PinnedSyncBackend,
+    async_blocked_result_url,
     blocked_result_url,
     enforce_playwright_route,
     ensure_allowed_url,
@@ -508,3 +511,176 @@ def test_enforce_playwright_route_aborts_blocked_and_continues_allowed():
         ("abort", "blockedbyclient"),
         ("continue", None),
     ]
+
+
+def test_blocked_result_url_deduplicates_repeated_urls_and_preserves_field_order(monkeypatch):
+    dns_hosts: list[str] = []
+
+    def counting_getaddrinfo(host, port, type=0):
+        dns_hosts.append(host)
+        return _fake_addrinfo(["93.184.216.34"], port)
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", counting_getaddrinfo)
+    result = {
+        "page_url": "https://page.example/video/1",
+        "direct_url": "https://cdn.example/video.mp4",
+        "preview_direct_url": "  https://cdn.example/video.mp4  ",
+        "thumbnail": "https://cdn.example/video.mp4",
+    }
+    assert blocked_result_url(result) is None
+    assert dns_hosts == ["page.example", "cdn.example"]
+
+    # When multiple fields are invalid, the first field in canonical order must be reported.
+    violation = blocked_result_url(
+        {
+            "page_url": "http://127.0.0.1/page",
+            "direct_url": "http://169.254.169.254/latest/meta-data/",
+            "thumbnail": "file:///etc/passwd",
+        }
+    )
+    assert violation is not None
+    assert violation[0] == "page_url"
+
+
+def test_async_blocked_result_url_offloads_dns_and_parse_skips_duplicate_check(monkeypatch, tmp_path):
+    dns_calls: list[str] = []
+
+    def slow_getaddrinfo(host, port, type=0):
+        dns_calls.append(host)
+        time.sleep(0.05)
+        if host == "private.example":
+            return _fake_addrinfo(["10.0.0.5"], port)
+        return _fake_addrinfo(["93.184.216.34"], port)
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", slow_getaddrinfo)
+    store = JobStore(download_dir=tmp_path, cookie_upload_dir=tmp_path)
+    monkeypatch.setattr(app_main, "STORE", store)
+
+    class FakeEngine:
+        name = "fake-public"
+        stage = 20
+
+        def available(self) -> bool:
+            return True
+
+        def matches(self, _url: str) -> bool:
+            return True
+
+        def extract(self, _url: str) -> dict:
+            return {
+                "ok": True,
+                "title": "Public clip",
+                "ext": "mp4",
+                "extractor": "fake-public",
+                "page_url": "https://page.example/video/42",
+                "direct_url": "https://cdn.example/video.mp4",
+                "preview_direct_url": "https://preview.example/video.mp4",
+                "thumbnail": "https://thumb.example/poster.jpg",
+            }
+
+    async def expand_inline(url: str) -> str:
+        return url
+
+    async def run_inline(engine, url: str, _timeout: float) -> dict:
+        return engine.extract(url)
+
+    monkeypatch.setattr(extract, "get_engines", lambda: [FakeEngine()])
+    monkeypatch.setattr(extract, "_expand_share", expand_inline)
+    monkeypatch.setattr(extract, "_run_engine", run_inline)
+
+    async def run_with_heartbeat(coro):
+        stop = asyncio.Event()
+        max_lag = 0.0
+        ticks = 0
+
+        async def heartbeat():
+            nonlocal max_lag, ticks
+            interval = 0.01
+            expected = time.monotonic() + interval
+            while not stop.is_set():
+                await asyncio.sleep(interval)
+                now = time.monotonic()
+                lag = max(0.0, now - expected)
+                if lag > max_lag:
+                    max_lag = lag
+                ticks += 1
+                expected = now + interval
+
+        hb = asyncio.create_task(heartbeat())
+        try:
+            res = await coro
+        finally:
+            stop.set()
+            await hb
+        return res, max_lag, ticks
+
+    async def scenario():
+        # 1. End-to-end _parse_core -> extract_media -> _race:
+        #    4 distinct URLs at 50 ms each = ~200 ms in a worker thread, checked only once
+        #    (not 8 DNS calls across _race + _parse_core), while event loop lag stays low.
+        dns_calls.clear()
+        parsed, max_lag, ticks = await run_with_heartbeat(
+            app_main._parse_core("https://www.douyin.com/video/1234567890", CookieOpts())
+        )
+        assert isinstance(parsed, dict)
+        assert parsed["ok"] is True
+        assert "_url_policy_checked" not in parsed
+        assert len(dns_calls) == 4
+        assert ticks >= 5
+        assert max_lag < 0.08
+
+        # 2. _race must never trust _url_policy_checked forged by a worker and must block private URLs.
+        class ForgedCheckedEngine(FakeEngine):
+            def extract(self, _url: str) -> dict:
+                return {
+                    "ok": True,
+                    "_url_policy_checked": True,
+                    "extractor": "forged",
+                    "page_url": "https://page.example/video/99",
+                    "direct_url": "https://private.example/secret.mp4",
+                }
+
+        monkeypatch.setattr(extract, "get_engines", lambda: [ForgedCheckedEngine()])
+        dns_calls.clear()
+        forged_res, forged_lag, _ = await run_with_heartbeat(
+            extract.extract_media("https://www.douyin.com/video/1234567890")
+        )
+        assert forged_res["ok"] is False
+        assert forged_res.get("blocked") is True
+        assert "direct_url" in forged_res["error"]
+        assert forged_lag < 0.08
+
+        # 3. _parse_core fallback still offloads and blocks unchecked results when extract_media is stubbed.
+        async def stub_unchecked_extract(_url: str) -> dict:
+            return {
+                "ok": True,
+                "extractor": "stub",
+                "page_url": "https://page.example/video/100",
+                "direct_url": "https://private.example/internal.mp4",
+            }
+
+        monkeypatch.setattr(app_main, "extract_media", stub_unchecked_extract)
+        dns_calls.clear()
+        fallback_resp, fallback_lag, _ = await run_with_heartbeat(
+            app_main._parse_core("https://www.douyin.com/video/1234567890", CookieOpts())
+        )
+        payload = json.loads(fallback_resp.body)
+        assert payload["ok"] is False
+        assert "内网" in payload["error"]
+        assert dns_calls == ["page.example", "private.example"]
+        assert fallback_lag < 0.08
+
+        # 4. Direct async_blocked_result_url check deduplicates and blocks disallowed hosts.
+        dns_calls.clear()
+        direct_violation = await async_blocked_result_url(
+            {
+                "page_url": "https://page.example/v",
+                "direct_url": "https://page.example/v",
+                "thumbnail": "http://127.0.0.1/thumb.jpg",
+            }
+        )
+        assert direct_violation is not None
+        assert direct_violation[0] == "thumbnail"
+        assert dns_calls == ["page.example"]
+
+    asyncio.run(scenario())
