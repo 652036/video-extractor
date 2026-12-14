@@ -236,8 +236,61 @@ class _CrossOriginWorkMiddleware:
         await self.app(scope, receive, send)
 
 
+_DEFAULT_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"no-referrer"),
+)
+_STRICT_CSP = (
+    b"default-src 'self'; "
+    b"script-src 'self'; "
+    b"style-src 'self'; "
+    b"img-src 'self' https: data:; "
+    b"media-src 'self' blob:; "
+    b"connect-src 'self'; "
+    b"object-src 'none'; "
+    b"base-uri 'self'; "
+    b"frame-ancestors 'none'"
+)
+_DOCS_CSP = b"frame-ancestors 'none'"
+_DOCS_CSP_EXEMPT_PATHS = frozenset(
+    {"/api/docs", "/api/docs/oauth2-redirect", "/docs/oauth2-redirect"}
+)
+
+
+class _SecurityHeadersMiddleware:
+    """Inject default HTTP security headers without buffering streaming responses."""
+
+    def __init__(self, app: FastAPI):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = (scope.get("path") or "").rstrip("/") or "/"
+        csp_value = _DOCS_CSP if path in _DOCS_CSP_EXEMPT_PATHS else _STRICT_CSP
+
+        async def send_with_security_headers(message):
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers", ()))
+                existing = {name.lower() for name, _ in headers}
+                for header_name, header_value in _DEFAULT_SECURITY_HEADERS:
+                    if header_name not in existing:
+                        headers.append((header_name, header_value))
+                        existing.add(header_name)
+                if b"content-security-policy" not in existing:
+                    headers.append((b"content-security-policy", csp_value))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
+
+
 app.add_middleware(_CrossOriginWorkMiddleware)
 app.add_middleware(_TrustedHostMiddleware)
+app.add_middleware(_SecurityHeadersMiddleware)
 
 
 class ParseBody(BaseModel):

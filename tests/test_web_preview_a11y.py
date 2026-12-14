@@ -203,7 +203,7 @@ def test_stale_download_prepare_cannot_download_after_reparse(page, live_server_
 
     page.locator("#url").focus()
     page.evaluate("window.waiting[1]()")
-    page.wait_for_function("window.saved.length === 1")
+    page.wait_for_function("() => window.saved.length === 1")
     assert page.evaluate("window.saved") == ["/api/download?job=new_job_2"]
     playwright_sync.expect(page.locator("#url")).to_be_focused()
 

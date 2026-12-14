@@ -1435,6 +1435,7 @@ def test_no_base_http_middleware_and_middleware_order():
     middleware_classes = [m.cls for m in app.user_middleware]
     assert BaseHTTPMiddleware not in middleware_classes
     assert [cls.__name__ for cls in middleware_classes] == [
+        "_SecurityHeadersMiddleware",
         "_TrustedHostMiddleware",
         "_CrossOriginWorkMiddleware",
         "CORSMiddleware",
