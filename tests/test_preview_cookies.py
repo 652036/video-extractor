@@ -850,3 +850,178 @@ def test_ranged_head_preserves_206_and_slice_headers(harness):
 
     asyncio.run(scenario())
     assert seen[0].headers["range"] == "bytes=0-9"
+
+
+@pytest.mark.parametrize("range_header,expected_end", [("bytes=0-0", 0), ("bytes=0-1", 1), ("bytes=0-9", 9)])
+@pytest.mark.parametrize("total_suffix", ["1024", "*"])
+def test_short_start_probes_widen_upstream_range_and_slice_206_response(
+    harness, range_header, expected_end, total_suffix
+):
+    seen = []
+    drained = False
+
+    class SplitProbeStream(TrackedStream):
+        async def __aiter__(self):
+            nonlocal drained
+            yield MP4[:8]
+            yield MP4[8:16]
+            drained = True
+
+    stream = SplitProbeStream()
+
+    def handler(req):
+        seen.append(req)
+        return httpx.Response(
+            206,
+            headers={
+                "Content-Type": "video/mp4",
+                "Content-Range": f"bytes 0-15/{total_suffix}",
+                "Content-Length": "16",
+            },
+            stream=stream,
+        )
+
+    harness.install(handler)
+    item = harness.job()
+
+    async def scenario():
+        response = await preview.preview(request("GET", range_header=range_header), item.id)
+        assert response.status_code == 206
+        assert response.headers["content-range"] == f"bytes 0-{expected_end}/{total_suffix}"
+        assert response.headers["content-length"] == str(expected_end + 1)
+        assert await consume(response) == MP4[: expected_end + 1]
+        assert drained and stream.closed and not harness.clients[0].is_closed
+        assert harness.limiter.active == 0
+
+    asyncio.run(scenario())
+    assert seen[0].headers["range"] == "bytes=0-15"
+
+
+def test_short_start_probes_reuse_single_http_connection_after_draining(harness, monkeypatch):
+    from httpcore._backends.mock import AsyncMockBackend, AsyncMockStream
+
+    connections = 0
+    wire_head = (
+        b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\n"
+        b"Content-Range: bytes 0-15/1024\r\nContent-Length: 16\r\n\r\n"
+    )
+    # Deliver each 16-byte upstream response in two chunks so draining must loop to EOF.
+    chunks = [wire_head + MP4[:8], MP4[8:16]] * 3
+
+    class WireStream(AsyncMockStream):
+        async def write(self, buffer, timeout=None):
+            pass
+
+    class WireBackend(AsyncMockBackend):
+        async def connect_tcp(self, *args, **kwargs):
+            nonlocal connections
+            connections += 1
+            return WireStream(chunks)
+
+    def new_client(**kwargs):
+        transport = httpx.AsyncHTTPTransport()
+        transport._pool._network_backend = WireBackend([])
+        return policy_async_client(transport=transport, **kwargs)
+
+    monkeypatch.setattr(preview, "policy_async_client", new_client)
+    item = harness.job("http://media.test/video.mp4")
+
+    async def scenario():
+        try:
+            for rng, expected_len in [("bytes=0-0", 1), ("bytes=0-1", 2), ("bytes=0-9", 10)]:
+                response = await preview.preview(request("GET", range_header=rng), item.id)
+                assert response.status_code == 206
+                assert response.headers["content-length"] == str(expected_len)
+                assert await consume(response) == MP4[:expected_len]
+            assert connections == 1
+            assert harness.limiter.active == 0
+        finally:
+            await preview.close_client()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("lead", [b"<", b"[", b"{"])
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        b"\x00\x01\x02\x03\xff\xfe\x80\x81\x90\x91\xa0\xa1\xb0\xb1\xc0",
+        b"abc\x80\xff0123456789abcdef",
+        b"9not_html_or_json_payload",
+        b"",
+    ],
+)
+def test_midstream_binary_seeks_at_text_delimiters_succeed(harness, lead, suffix):
+    payload = lead + suffix
+    start = 100
+    end = start + len(payload) - 1
+    stream = TrackedStream(payload)
+
+    def handler(req):
+        return httpx.Response(
+            206,
+            headers={
+                "Content-Type": "video/mp4",
+                "Content-Range": f"bytes {start}-{end}/1024",
+                "Content-Length": str(len(payload)),
+            },
+            stream=stream,
+        )
+
+    harness.install(handler)
+    item = harness.job()
+
+    async def scenario():
+        response = await preview.preview(request("GET", range_header=f"bytes={start}-{end}"), item.id)
+        assert response.status_code == 206
+        assert await consume(response) == payload
+        assert stream.closed and not harness.clients[0].is_closed
+        assert harness.limiter.active == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [b"   \n", b"<html><body>secret</body></html>"],
+        [b"\xef\xbb\xbf", b"  ", b'{"secret":"token"}'],
+        [b"<", b'?xml version="1.0"?><Error>denied</Error>'],
+        [b"<html>" + b"a" * (preview._PREVIEW_SNIFF_BYTES - 7) + "中".encode("utf-8") + b"</html>"],
+    ],
+)
+def test_midstream_text_error_payloads_rejected_for_trickled_and_truncated_utf8(harness, chunks):
+    payload = b"".join(chunks)
+    start = 100
+    end = start + len(payload) - 1
+
+    class MultiChunkStream(TrackedStream):
+        async def __aiter__(self):
+            for chunk in chunks:
+                yield chunk
+
+    stream = MultiChunkStream()
+
+    def handler(req):
+        return httpx.Response(
+            206,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Content-Range": f"bytes {start}-{end}/{end + 100}",
+                "Content-Length": str(len(payload)),
+            },
+            stream=stream,
+        )
+
+    harness.install(handler)
+    item = harness.job()
+
+    async def scenario():
+        with pytest.raises(HTTPException) as raised:
+            await preview.preview(request("GET", range_header=f"bytes={start}-{end}"), item.id)
+        assert raised.value.status_code == 502
+        assert stream.closed and not harness.clients[0].is_closed
+        assert harness.limiter.active == 0
+
+    asyncio.run(scenario())
+
