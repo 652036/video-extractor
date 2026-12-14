@@ -763,15 +763,12 @@ private fun VideoPreviewPlayer(
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
     }
     var isTouchExplorationEnabled by remember(accessibilityManager) {
-        mutableStateOf(
-            PreviewAccessibilityPolicy.touchExplorationOverrideForTest
-                ?: (accessibilityManager?.isTouchExplorationEnabled == true),
-        )
+        mutableStateOf(accessibilityManager?.isTouchExplorationEnabled == true)
     }
 
     DisposableEffect(accessibilityManager) {
         val listener = AccessibilityManager.TouchExplorationStateChangeListener { enabled ->
-            isTouchExplorationEnabled = PreviewAccessibilityPolicy.touchExplorationOverrideForTest ?: enabled
+            isTouchExplorationEnabled = enabled
         }
         accessibilityManager?.addTouchExplorationStateChangeListener(listener)
         onDispose {

@@ -17,11 +17,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         if (savedInstanceState == null) {
-            if (!DebugA11yFixtureIntent.apply(intent, viewModel)) {
-                BenchmarkFixtureIntent.extract(intent)?.let { fixture ->
-                    viewModel.loadBenchmarkFixture(fixture)
-                } ?: handleShareIntent(intent)
-            }
+            BenchmarkFixtureIntent.extract(intent)?.let { fixture ->
+                viewModel.loadBenchmarkFixture(fixture)
+            } ?: handleShareIntent(intent)
         }
         setContent {
             VideoExtractorTheme {
@@ -33,11 +31,9 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (!DebugA11yFixtureIntent.apply(intent, viewModel)) {
-            BenchmarkFixtureIntent.extract(intent)?.let { fixture ->
-                viewModel.loadBenchmarkFixture(fixture)
-            } ?: handleShareIntent(intent)
-        }
+        BenchmarkFixtureIntent.extract(intent)?.let { fixture ->
+            viewModel.loadBenchmarkFixture(fixture)
+        } ?: handleShareIntent(intent)
     }
 
     private fun handleShareIntent(intent: Intent?) {
