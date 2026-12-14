@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.VideoExtractor" parent="android:Theme.Material.NoActionBar">
-        <item name="android:statusBarColor">#0F172A</item>
-        <item name="android:navigationBarColor">#0F172A</item>
+    <style name="Theme.VideoExtractor" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F2F9F8</item>
+        <item name="android:statusBarColor">#F2F9F8</item>
+        <item name="android:navigationBarColor">@color/ic_launcher_background</item>
+        <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>
