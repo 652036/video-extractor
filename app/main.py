@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from contextlib import suppress
+import functools
 import logging
 from pathlib import Path
 import shutil
@@ -143,7 +144,7 @@ async def _lifespan(_app: FastAPI):
         await EXTRACT_PROCESS_WORK.close()
         await DOWNLOAD_PROCESS_WORK.close()
         await close_preview_client()
-        STORE.close()
+        await anyio.to_thread.run_sync(STORE.close)
         await asyncio.to_thread(STORE.cleanup_orphans)
 
 
@@ -312,6 +313,29 @@ def _unlink_quiet(path: str | None) -> None:
         pass
 
 
+async def _unlink_uploaded(path: str | None) -> None:
+    if path:
+        await anyio.to_thread.run_sync(_unlink_quiet, path)
+
+
+async def _store_create(**kwargs):
+    if hasattr(STORE, "create_with_evicted") and "create" not in STORE.__dict__:
+        job, evicted = STORE.create_with_evicted(**kwargs)
+        if evicted:
+            await anyio.to_thread.run_sync(STORE.cleanup_jobs, evicted)
+        return job
+    return await anyio.to_thread.run_sync(functools.partial(STORE.create, **kwargs))
+
+
+async def _store_get(job_id: str):
+    if hasattr(STORE, "get_with_expired") and "get" not in STORE.__dict__:
+        item, expired = STORE.get_with_expired(job_id)
+        if expired is not None:
+            await anyio.to_thread.run_sync(STORE.cleanup_jobs, [expired])
+        return item
+    return await anyio.to_thread.run_sync(STORE.get, job_id)
+
+
 def _empty_fail(
     error: str,
     *,
@@ -364,12 +388,12 @@ def _merge_cookie_opts(
 async def _parse_core(url_text: str, opts: CookieOpts, uploaded_path: str | None = None):
     url, err = normalize_input(url_text)
     if err:
-        _unlink_quiet(uploaded_path)
+        await _unlink_uploaded(uploaded_path)
         return _empty_fail(err)
     with cookie_scope(opts):
         result = await extract_media(url)
     if not result.get("ok"):
-        _unlink_quiet(uploaded_path)
+        await _unlink_uploaded(uploaded_path)
         return _empty_fail(
             redact_text(result.get("error") or "解析失败", max_len=400),
             needs_cookie=bool(result.get("needs_cookie")),
@@ -381,10 +405,10 @@ async def _parse_core(url_text: str, opts: CookieOpts, uploaded_path: str | None
         violation = await async_blocked_result_url(result)
         if violation:
             _, blocked = violation
-            _unlink_quiet(uploaded_path)
+            await _unlink_uploaded(uploaded_path)
             return _empty_fail(f"不支持会员/DRM 平台：{blocked}")
     preview_available = result.get("preview_available") is True
-    job = STORE.create(
+    job = await _store_create(
         page_url=result.get("page_url") or url,
         title=result.get("title") or "video",
         ext=result.get("ext") or "mp4",
@@ -424,8 +448,7 @@ async def _parse_core(url_text: str, opts: CookieOpts, uploaded_path: str | None
     }
 
 
-@app.get("/api/health")
-async def health():
+def _health_payload() -> dict:
     env = CookieOpts.from_env()
     return {
         "ok": True,
@@ -439,9 +462,14 @@ async def health():
     }
 
 
+@app.get("/api/health")
+async def health():
+    return await anyio.to_thread.run_sync(_health_payload)
+
+
 @app.get("/api/engines")
 async def engines():
-    return {"engines": engines_status()}
+    return {"engines": await anyio.to_thread.run_sync(engines_status)}
 
 
 async def _parse_request(request: Request):
@@ -467,19 +495,27 @@ async def _parse_request(request: Request):
                     if upload is not None and hasattr(upload, "read"):
                         data = await upload.read(MAX_COOKIE_FILE_BYTES + 1)
                         if data:
-                            uploaded_path = save_uploaded_cookies(data)
+                            uploaded_path = await anyio.to_thread.run_sync(save_uploaded_cookies, data)
                 finally:
                     await form.close()
-                opts = _merge_cookie_opts(
-                    cookies_from_browser=browser, cookies_path=path, uploaded=uploaded_path
+                opts = await anyio.to_thread.run_sync(
+                    functools.partial(
+                        _merge_cookie_opts,
+                        cookies_from_browser=browser,
+                        cookies_path=path,
+                        uploaded=uploaded_path,
+                    )
                 )
             else:
                 body = ParseBody.model_validate(await request.json())
                 url_text = body.url
-                opts = _merge_cookie_opts(
-                    cookies_from_browser=body.cookies_from_browser,
-                    cookies_path=body.cookies_path,
-                    uploaded=None,
+                opts = await anyio.to_thread.run_sync(
+                    functools.partial(
+                        _merge_cookie_opts,
+                        cookies_from_browser=body.cookies_from_browser,
+                        cookies_path=body.cookies_path,
+                        uploaded=None,
+                    )
                 )
         finally:
             _PARSE_INPUT_SLOTS.release()
@@ -489,7 +525,7 @@ async def _parse_request(request: Request):
             uploaded_path=uploaded_path,
         )
     except ValueError as exc:
-        _unlink_quiet(uploaded_path)
+        await _unlink_uploaded(uploaded_path)
         return _empty_fail(redact_text(str(exc), max_len=400))
 
 
@@ -519,7 +555,7 @@ def _cached_download_path(item) -> Path | None:
 
 
 async def _materialize_download_item(item, principal: str) -> Path:
-    cached = _cached_download_path(item)
+    cached = await anyio.to_thread.run_sync(_cached_download_path, item)
     if cached is not None:
         return cached
     # Both endpoints share the existing upstream work budget, and cached transfers have their own limit.
@@ -531,7 +567,7 @@ async def _materialize_download_item(item, principal: str) -> Path:
         cookies_from_browser=extra.get("cookies_from_browser"),
     )
     if not opts.configured():
-        opts = current()
+        opts = await anyio.to_thread.run_sync(current)
     try:
         path = await DOWNLOAD_PROCESS_WORK.run(
             materialize,
@@ -545,21 +581,22 @@ async def _materialize_download_item(item, principal: str) -> Path:
     except ResourceBusy as exc:
         raise HTTPException(429, str(exc)) from exc
     except asyncio.TimeoutError as exc:
-        cleanup_job_artifacts(item)
+        await anyio.to_thread.run_sync(cleanup_job_artifacts, item)
         raise HTTPException(504, "下载超时") from exc
     except asyncio.CancelledError:
-        cleanup_job_artifacts(item)
+        with anyio.CancelScope(shield=True):
+            await anyio.to_thread.run_sync(cleanup_job_artifacts, item)
         raise
     except DownloadTimedOut as exc:
-        cleanup_job_artifacts(item)
+        await anyio.to_thread.run_sync(cleanup_job_artifacts, item)
         log.warning("download timed out job=%s error_type=%s", item.id, redact_exception(exc))
         raise HTTPException(504, "下载超时") from exc
     except DownloadLimitExceeded as exc:
-        cleanup_job_artifacts(item)
+        await anyio.to_thread.run_sync(cleanup_job_artifacts, item)
         log.warning("download limit exceeded job=%s error_type=%s", item.id, redact_exception(exc))
         raise HTTPException(502, "下载失败：文件过大或存储空间不足") from exc
     except Exception as exc:
-        cleanup_job_artifacts(item)
+        await anyio.to_thread.run_sync(cleanup_job_artifacts, item)
         msg = str(exc)
         if msg.startswith("DownloadTimedOut:") or "下载超时" in msg:
             log.warning("download timed out job=%s error_type=%s", item.id, redact_exception(exc))
@@ -586,7 +623,7 @@ async def download_prepare(
     principal = _principal(request)
     if not DOWNLOAD_PREPARE_RATE.allow(principal):
         raise HTTPException(429, "请求过于频繁，请稍后重试")
-    item = STORE.get(job_id)
+    item = await _store_get(job_id)
     if item is None:
         raise HTTPException(404, "任务不存在或已过期，请重新解析")
     transfer_lease = DOWNLOAD_TRANSFER_ADMISSION.try_acquire()
@@ -596,7 +633,7 @@ async def download_prepare(
         path = await _materialize_download_item(item, principal)
         filename = sanitize_filename(item.title) + "." + (path.suffix.lstrip(".") or item.ext or "mp4")
         try:
-            filesize = path.stat().st_size
+            filesize = (await anyio.to_thread.run_sync(path.stat)).st_size
         except OSError as exc:
             raise HTTPException(502, "下载文件不可用，请重试或重新解析") from exc
         if filesize <= 0 or filesize > MAX_DOWNLOAD_BYTES:
@@ -616,7 +653,7 @@ async def download(request: Request, job: str = Query(..., min_length=8, max_len
     principal = _principal(request)
     if not DOWNLOAD_RATE.allow(principal):
         raise HTTPException(429, "请求过于频繁，请稍后重试")
-    item = STORE.get(job)
+    item = await _store_get(job)
     if item is None:
         raise HTTPException(404, "任务不存在或已过期，请重新解析")
     transfer_lease = DOWNLOAD_TRANSFER_ADMISSION.try_acquire()
@@ -692,7 +729,7 @@ def _download_range(raw: str | None, total: int) -> tuple[int, int]:
 @app.get("/")
 async def index():
     index_file = STATIC_DIR / "index.html"
-    if not index_file.is_file():
+    if not await anyio.to_thread.run_sync(index_file.is_file):
         raise HTTPException(500, "前端未找到")
     return FileResponse(index_file)
 

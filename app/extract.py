@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
+
+import anyio
 
 from .config import BROWSER_TIMEOUT, CN_OVERALL_TIMEOUT, ENGINE_TIMEOUT, OVERALL_TIMEOUT, SHARE_TIMEOUT
 from .cookies import current
@@ -22,6 +25,7 @@ from .util import extract_url, hostname_of, is_blocked, is_public_platform_url, 
 log = logging.getLogger("video_extractor")
 
 _ENGINES = None
+_ENGINES_LOCK = threading.Lock()
 _OPAQUE_EGRESS_ENGINES = {"yt-dlp", "videofetch", "you-get", "lux", "webparser"}
 _RESOLVING_ENGINES = {"share-page", "douyin-browser", "xianyu"}
 
@@ -36,7 +40,9 @@ BROWSER_MIN_S = BROWSER_TIMEOUT
 def get_engines():
     global _ENGINES
     if _ENGINES is None:
-        _ENGINES = load_engines()
+        with _ENGINES_LOCK:
+            if _ENGINES is None:
+                _ENGINES = load_engines()
     return _ENGINES
 
 
@@ -230,8 +236,12 @@ def _usable_resolution(original: str, resolved: str, candidate: str) -> bool:
     return False
 
 
+def _available_engines() -> list:
+    return [e for e in get_engines() if _is_available(e)]
+
+
 async def extract_media(url: str) -> dict:
-    engines = [e for e in get_engines() if _is_available(e)]
+    engines = await anyio.to_thread.run_sync(_available_engines)
     if not engines:
         return {"ok": False, "error": "没有可用的解析引擎"}
 
