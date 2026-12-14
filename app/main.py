@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from contextlib import suppress
+import ipaddress
 import logging
 from pathlib import Path
 import shutil
@@ -339,8 +340,26 @@ def _empty_fail(
     return JSONResponse(body, status_code=status_code)
 
 
+_REMOTE_LOCAL_COOKIE_ERROR = "仅本机回环请求允许使用本机 cookies 路径或浏览器 cookies"
+
+
 def _principal(request: Request) -> str:
     return request.client.host if request.client else "local"
+
+
+def _is_loopback_client(request: Request) -> bool:
+    """Return True only when the direct ASGI peer IP is a loopback address."""
+    client = request.client
+    if client is None or not client.host:
+        return False
+    try:
+        ip = ipaddress.ip_address(client.host.strip())
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return bool(mapped is not None and mapped.is_loopback)
 
 
 def _merge_cookie_opts(
@@ -348,16 +367,21 @@ def _merge_cookie_opts(
     cookies_from_browser: str | None,
     cookies_path: str | None,
     uploaded: str | None,
+    is_local: bool = False,
 ) -> CookieOpts:
+    req_browser = (cookies_from_browser or "").strip()
+    req_path = (cookies_path or "").strip()
+    if not is_local and (req_browser or req_path):
+        raise PermissionError(_REMOTE_LOCAL_COOKIE_ERROR)
     env = CookieOpts.from_env()
-    browser = (cookies_from_browser or "").strip() or env.cookies_from_browser
+    browser = req_browser or env.cookies_from_browser
     if browser:
         err = validate_browser(browser)
         if err:
             raise ValueError(err)
-    path = uploaded or cookies_path or env.cookiefile
-    if cookies_path and not uploaded:
-        path = resolve_local_path(cookies_path)
+    path = uploaded or req_path or env.cookiefile
+    if req_path and not uploaded:
+        path = resolve_local_path(req_path)
     return CookieOpts(cookiefile=path, cookies_from_browser=browser)
 
 
@@ -446,6 +470,7 @@ async def engines():
 
 async def _parse_request(request: Request):
     ctype = (request.headers.get("content-type") or "").lower()
+    is_local = _is_loopback_client(request)
     uploaded_path: str | None = None
     try:
         if _PARSE_INPUT_SLOTS.locked():
@@ -471,7 +496,10 @@ async def _parse_request(request: Request):
                 finally:
                     await form.close()
                 opts = _merge_cookie_opts(
-                    cookies_from_browser=browser, cookies_path=path, uploaded=uploaded_path
+                    cookies_from_browser=browser,
+                    cookies_path=path,
+                    uploaded=uploaded_path,
+                    is_local=is_local,
                 )
             else:
                 body = ParseBody.model_validate(await request.json())
@@ -480,6 +508,7 @@ async def _parse_request(request: Request):
                     cookies_from_browser=body.cookies_from_browser,
                     cookies_path=body.cookies_path,
                     uploaded=None,
+                    is_local=is_local,
                 )
         finally:
             _PARSE_INPUT_SLOTS.release()
@@ -488,6 +517,9 @@ async def _parse_request(request: Request):
             opts,
             uploaded_path=uploaded_path,
         )
+    except PermissionError as exc:
+        _unlink_quiet(uploaded_path)
+        return _empty_fail(redact_text(str(exc), max_len=400), status_code=403)
     except ValueError as exc:
         _unlink_quiet(uploaded_path)
         return _empty_fail(redact_text(str(exc), max_len=400))
