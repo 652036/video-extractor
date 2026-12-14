@@ -1,5 +1,6 @@
 package com.videoextractor.app
 
+import android.Manifest
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
@@ -9,6 +10,7 @@ import com.videoextractor.app.download.DownloadService
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractedVideo
 import com.videoextractor.app.ui.DownloadMilestoneTracker
+import com.videoextractor.app.ui.ExtractorViewModel
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -166,5 +168,41 @@ class DownloadAccessibilityAndServiceTest {
             Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP,
             shadowPi.savedIntent.flags,
         )
+    }
+
+    @Test
+    fun areDownloadNotificationsEnabledChecksPermissionAndSystemToggleOnApi33Plus() {
+        val app = RuntimeEnvironment.getApplication()
+        val shadowApp = shadowOf(app)
+        val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val shadowNm = shadowOf(nm)
+
+        shadowNm.setNotificationsEnabled(true)
+        shadowApp.denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        assertFalse(DownloadService.areDownloadNotificationsEnabled(app))
+
+        shadowApp.grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        assertTrue(DownloadService.areDownloadNotificationsEnabled(app))
+
+        shadowNm.setNotificationsEnabled(false)
+        assertFalse(DownloadService.areDownloadNotificationsEnabled(app))
+    }
+
+    @Test
+    fun extractorViewModelUpdatesDownloadNotificationsEnabledState() {
+        val app = RuntimeEnvironment.getApplication()
+        val viewModel = ExtractorViewModel(
+            application = app,
+            extractAction = { _, _ -> error("extractAction should not be called") },
+            observeDownloads = false,
+        )
+
+        assertTrue(viewModel.state.value.downloadNotificationsEnabled)
+
+        viewModel.setDownloadNotificationsEnabled(false)
+        assertFalse(viewModel.state.value.downloadNotificationsEnabled)
+
+        viewModel.setDownloadNotificationsEnabled(true)
+        assertTrue(viewModel.state.value.downloadNotificationsEnabled)
     }
 }
