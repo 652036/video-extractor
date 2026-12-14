@@ -127,6 +127,36 @@ class MediaDownloaderEngineTest {
 
         val state = newEngine().downloadToGallery(videoFor()) {}
         assertTrue("Expected Saved, got $state", state is DownloadState.Saved)
+        assertEquals("Expected single HTTP request when probe returns 200 OK", 1, server.requestCount)
+        assertEquals(1, galleryStore.entries.size)
+        val entry = galleryStore.entries.single()
+        assertTrue(entry.completed.get())
+        assertFalse(entry.cleanedUp.get())
+        assertArrayEquals(payload, entry.bytes())
+        assertTrue("Expected zero leaked ve_dl_* temp files", tempFiles().isEmpty())
+    }
+
+    @Test
+    fun singleUseSignedUrl200DownloadSucceedsOnFirstRequest() = runBlocking {
+        val payload = fixtureMp4(128 * 1024)
+        val requests = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return if (requests.incrementAndGet() == 1) {
+                    MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "video/mp4")
+                        .addHeader("Content-Length", payload.size.toString())
+                        .setBody(Buffer().write(payload))
+                } else {
+                    MockResponse().setResponseCode(403)
+                }
+            }
+        }
+
+        val state = newEngine().downloadToGallery(videoFor("/signed.mp4?token=one-time")) {}
+        assertTrue("Expected Saved on first GET, got $state", state is DownloadState.Saved)
+        assertEquals("Single-use signed URL must only be requested once", 1, server.requestCount)
         assertEquals(1, galleryStore.entries.size)
         val entry = galleryStore.entries.single()
         assertTrue(entry.completed.get())
@@ -158,27 +188,19 @@ class MediaDownloaderEngineTest {
         val truncated = payload.copyOf(payload.size / 2)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                return if (request.getHeader("Range") != null) {
-                    // Probe succeeds as 200 (no Range) so downloader uses single-stream
-                    MockResponse()
-                        .setResponseCode(200)
-                        .addHeader("Content-Type", "video/mp4")
-                        .addHeader("Content-Length", payload.size.toString())
-                        .setBody(Buffer().write(payload))
-                } else {
-                    // Actual single-stream download declares full length but disconnects early
-                    MockResponse()
-                        .setResponseCode(200)
-                        .addHeader("Content-Type", "video/mp4")
-                        .setBody(Buffer().write(truncated))
-                        .setHeader("Content-Length", payload.size.toString())
-                        .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AT_END)
-                }
+                // Single 200 OK response declares full length but disconnects early
+                return MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Content-Type", "video/mp4")
+                    .setBody(Buffer().write(truncated))
+                    .setHeader("Content-Length", payload.size.toString())
+                    .setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.DISCONNECT_AT_END)
             }
         }
 
         val state = newEngine().downloadToGallery(videoFor()) {}
         assertTrue("Expected Failed for truncated stream, got $state", state is DownloadState.Failed)
+        assertEquals("Expected single HTTP request for truncated 200 OK stream", 1, server.requestCount)
         assertTrue(galleryStore.entries.none { it.completed.get() })
         assertTrue(galleryStore.entries.all { it.cleanedUp.get() })
         assertTrue(tempFiles().isEmpty())
@@ -190,11 +212,13 @@ class MediaDownloaderEngineTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 return if (request.getHeader("Range") != null) {
+                    // Valid 206 probe for a small file (< MIN_PARALLEL_BYTES) so downloader falls back to single-stream GET
                     MockResponse()
-                        .setResponseCode(200)
+                        .setResponseCode(206)
                         .addHeader("Content-Type", "video/mp4")
-                        .addHeader("Content-Length", payload.size.toString())
-                        .setBody(Buffer().write(payload))
+                        .addHeader("Content-Range", "bytes 0-${MediaDownloader.MEDIA_PREFIX_BYTES - 1}/${payload.size}")
+                        .addHeader("Content-Length", MediaDownloader.MEDIA_PREFIX_BYTES.toString())
+                        .setBody(Buffer().write(payload, 0, MediaDownloader.MEDIA_PREFIX_BYTES))
                 } else {
                     // Partial 206 response on full GET with mismatched Content-Range
                     MockResponse()
@@ -343,21 +367,13 @@ class MediaDownloaderEngineTest {
         val streamStarted = CountDownLatch(1)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                return if (request.getHeader("Range") != null) {
-                    MockResponse()
-                        .setResponseCode(200)
-                        .addHeader("Content-Type", "video/mp4")
-                        .setBody(Buffer().write(payload, 0, MediaDownloader.MEDIA_PREFIX_BYTES))
-                        .setHeader("Content-Length", payload.size.toString())
-                } else {
-                    streamStarted.countDown()
-                    MockResponse()
-                        .setResponseCode(200)
-                        .addHeader("Content-Type", "video/mp4")
-                        .addHeader("Content-Length", payload.size.toString())
-                        .setBody(Buffer().write(payload))
-                        .throttleBody(4096, 100, TimeUnit.MILLISECONDS)
-                }
+                streamStarted.countDown()
+                return MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Content-Type", "video/mp4")
+                    .addHeader("Content-Length", payload.size.toString())
+                    .setBody(Buffer().write(payload))
+                    .throttleBody(4096, 100, TimeUnit.MILLISECONDS)
             }
         }
 
@@ -380,6 +396,7 @@ class MediaDownloaderEngineTest {
             // Expected
         }
 
+        assertEquals("Expected single HTTP request for cancelled 200 OK stream", 1, server.requestCount)
         assertTrue("Expected gallery entry to be cleaned up on cancel", galleryStore.entries.all { it.cleanedUp.get() })
         assertTrue("Expected gallery entry not marked complete on cancel", galleryStore.entries.none { it.completed.get() })
         assertTrue(tempFiles().isEmpty())
