@@ -472,7 +472,7 @@ class DownloadService : Service() {
         }
     }
 
-    private fun buildProgressNotification(title: String, text: String, progressPercent: Int): Notification {
+    internal fun buildProgressNotification(title: String, text: String, progressPercent: Int): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
