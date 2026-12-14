@@ -176,7 +176,12 @@ object HttpClients {
         }
     }
 
-    /** Safely reads cookies stored in local Android WebView CookieManager for a URL with short-lived caching. */
+    /** Pre-warms Android WebView CookieManager off the critical playback path. */
+    fun warmUpCookieManager() {
+        runCatching { CookieManager.getInstance() }
+    }
+
+    /** Reads WebView cookies with a short cache lifetime for each exact URL path. */
     fun webViewCookiesFor(url: String): String? {
         val parsed = url.toHttpUrlOrNull() ?: return null
         if (!UrlUtils.isHttpsUrl(url) || UrlUtils.isNonPublicHost(parsed.host) ||
