@@ -146,29 +146,37 @@ class JobStore:
             _cleanup_job_files(job, self._cookie_upload_dir)
         return len(removed)
 
-    def create(self, **kwargs) -> Job:
+    def cleanup_jobs(self, jobs: list[Job]) -> None:
+        for job in jobs:
+            _cleanup_job_files(job, self._cookie_upload_dir)
+
+    def create_with_evicted(self, **kwargs) -> tuple[Job, list[Job]]:
         job_id = uuid.uuid4().hex
         job = Job(id=job_id, **kwargs)
         now = time.time()
         with self._lock:
             self._jobs[job_id] = job
             removed = self._evict_locked(now)
-        for old in removed:
-            _cleanup_job_files(old, self._cookie_upload_dir)
+        return job, removed
+
+    def create(self, **kwargs) -> Job:
+        job, removed = self.create_with_evicted(**kwargs)
+        self.cleanup_jobs(removed)
         return job
 
-    def get(self, job_id: str) -> Job | None:
+    def get_with_expired(self, job_id: str) -> tuple[Job | None, Job | None]:
         now = time.time()
         with self._lock:
             job = self._jobs.get(job_id)
             if job is not None and now - job.created_at > self._ttl:
                 self._jobs.pop(job_id, None)
-                expired = job
-                job = None
-            else:
-                expired = None
+                return None, job
+            return job, None
+
+    def get(self, job_id: str) -> Job | None:
+        job, expired = self.get_with_expired(job_id)
         if expired is not None:
-            _cleanup_job_files(expired, self._cookie_upload_dir)
+            self.cleanup_jobs([expired])
         return job
 
     def set_path(self, job_id: str, path: Path) -> None:

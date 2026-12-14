@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import hmac
 import json
 import os
+import stat
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from ..config import ROOT
@@ -16,6 +19,19 @@ from ..util import platform_of
 
 LUX_VERSION = "0.24.1"
 LUX_SHA256_ENV = "VIDEO_EXTRACTOR_LUX_SHA256"
+
+_LUX_CACHE_MAX = 16
+_LUX_CACHE_LOCK = threading.Lock()
+_LuxFingerprint = tuple[str, int, int, int, int, int, str]
+_LUX_READY_CACHE: OrderedDict[_LuxFingerprint, bool] = OrderedDict()
+_LUX_VERSION_CACHE: OrderedDict[_LuxFingerprint, str] = OrderedDict()
+
+
+def clear_lux_cache() -> None:
+    """Clear cached lux readiness and version probe results (intended for tests)."""
+    with _LUX_CACHE_LOCK:
+        _LUX_READY_CACHE.clear()
+        _LUX_VERSION_CACHE.clear()
 
 
 def lux_bin_name() -> str:
@@ -30,23 +46,54 @@ def lux_bin_path() -> Path:
 LUX_BIN = lux_bin_path()
 
 
-def _lux_ready(path: Path | None = None) -> bool:
+def _lux_stat_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size
+
+
+def _lux_verified_fingerprint(path: Path | None = None) -> _LuxFingerprint | None:
     path = path or LUX_BIN
-    if not path.is_file():
-        return False
-    if sys.platform != "win32" and not os.access(path, os.X_OK):
-        return False
     expected = os.environ.get(LUX_SHA256_ENV, "").strip().lower()
     if len(expected) != 64 or any(char not in "0123456789abcdef" for char in expected):
-        return False
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    if sys.platform != "win32" and not os.access(path, os.X_OK):
+        return None
+
+    stat_key = _lux_stat_key(st)
+    fingerprint: _LuxFingerprint = (str(path), *stat_key, expected)
+    with _LUX_CACHE_LOCK:
+        cached = _LUX_READY_CACHE.get(fingerprint)
+        if cached is not None:
+            _LUX_READY_CACHE.move_to_end(fingerprint)
+            return fingerprint if cached else None
+
     try:
         digest = hashlib.sha256()
         with path.open("rb") as binary:
+            before = _lux_stat_key(os.fstat(binary.fileno()))
             for chunk in iter(lambda: binary.read(1024 * 1024), b""):
                 digest.update(chunk)
+            after = _lux_stat_key(os.fstat(binary.fileno()))
     except OSError:
-        return False
-    return hmac.compare_digest(digest.hexdigest(), expected)
+        return None
+
+    ok = hmac.compare_digest(digest.hexdigest(), expected)
+    if before == stat_key and after == stat_key:
+        with _LUX_CACHE_LOCK:
+            _LUX_READY_CACHE[fingerprint] = ok
+            _LUX_READY_CACHE.move_to_end(fingerprint)
+            while len(_LUX_READY_CACHE) > _LUX_CACHE_MAX:
+                _LUX_READY_CACHE.popitem(last=False)
+    return fingerprint if ok else None
+
+
+def _lux_ready(path: Path | None = None) -> bool:
+    return _lux_verified_fingerprint(path) is not None
 
 
 def ensure_lux() -> bool:
@@ -99,14 +146,26 @@ class LuxEngine:
         return _lux_ready(LUX_BIN)
 
     def version(self) -> str:
-        if not _lux_ready(LUX_BIN):
+        fingerprint = _lux_verified_fingerprint(LUX_BIN)
+        if fingerprint is None:
             return "missing"
+        with _LUX_CACHE_LOCK:
+            cached = _LUX_VERSION_CACHE.get(fingerprint)
+            if cached is not None:
+                _LUX_VERSION_CACHE.move_to_end(fingerprint)
+                return cached
         try:
             proc = subprocess.run([str(LUX_BIN), "-v"], capture_output=True, text=True, timeout=5)
             line = (proc.stdout or proc.stderr or "").strip().splitlines()
-            return (line[0] if line else LUX_VERSION)[:80]
+            ver = (line[0] if line else LUX_VERSION)[:80]
         except Exception:
             return LUX_VERSION
+        with _LUX_CACHE_LOCK:
+            _LUX_VERSION_CACHE[fingerprint] = ver
+            _LUX_VERSION_CACHE.move_to_end(fingerprint)
+            while len(_LUX_VERSION_CACHE) > _LUX_CACHE_MAX:
+                _LUX_VERSION_CACHE.popitem(last=False)
+        return ver
 
     def matches(self, url: str) -> bool:
         return is_douyin(url) or is_kuaishou(url)
