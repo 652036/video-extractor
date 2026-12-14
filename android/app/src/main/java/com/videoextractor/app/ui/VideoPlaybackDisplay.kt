@@ -1,27 +1,27 @@
 package com.videoextractor.app.ui
 
-import android.app.Activity
-import android.content.Context
-import android.content.ContextWrapper
-import android.content.pm.ActivityInfo
 import android.view.LayoutInflater
 import android.widget.Button
 import android.widget.ImageButton
 import android.widget.PopupMenu
 import androidx.annotation.OptIn
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,11 +29,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -48,28 +45,15 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.R as MediaR
 import com.videoextractor.app.R
-import kotlin.math.abs
 
 private val playbackSpeeds = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f)
 
 private fun speedLabel(speed: Float): String = "${speed.toString().removeSuffix(".0")}×"
 
-@OptIn(UnstableApi::class)
-@Suppress("DEPRECATION") // Older formats may provide rotation that the renderer has not applied.
-internal fun fullscreenOrientation(size: VideoSize): Int? {
-    if (size.width <= 0 || size.height <= 0) return null
-    val pixelRatio = size.pixelWidthHeightRatio.takeIf { it.isFinite() && it > 0f } ?: 1f
-    val displayWidth = size.width.toDouble() * pixelRatio
-    val quarterTurn = abs(size.unappliedRotationDegrees % 180) == 90
-    val landscape = if (quarterTurn) size.height > displayWidth else displayWidth > size.height
-    return if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-    else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-}
-
 @Composable
 internal fun VideoPlaybackDisplay(
     player: Player,
-    videoSize: VideoSize,
+    @Suppress("UNUSED_PARAMETER") videoSize: VideoSize,
     speed: Float,
     isFullscreen: Boolean,
     isTouchExplorationEnabled: Boolean,
@@ -90,7 +74,7 @@ internal fun VideoPlaybackDisplay(
             onDismissRequest = { onFullscreenChange(false) },
             properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
         ) {
-            FullscreenWindow(fullscreenOrientation(videoSize))
+            FullscreenWindow()
             surface(Modifier.fillMaxSize().background(Color.Black).windowInsetsPadding(WindowInsets.safeDrawing))
         }
     } else {
@@ -177,16 +161,29 @@ private fun VideoPlayerSurface(
             onRelease = target::detach,
         )
         playbackError?.let { message ->
-            Box(
-                modifier = Modifier.fillMaxSize()
+            val bodyStyle = MaterialTheme.typography.bodyMedium
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
                     .background(MaterialTheme.colorScheme.errorContainer)
-                    .padding(16.dp)
-                    .semantics { liveRegion = LiveRegionMode.Assertive },
-                contentAlignment = Alignment.Center,
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterVertically),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Text(message, color = MaterialTheme.colorScheme.onErrorContainer)
+                AccessibleStatusText(
+                    text = message,
+                    liveRegionMode = LiveRegionMode.Assertive,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    fontSize = bodyStyle.fontSize,
+                    lineHeight = bodyStyle.lineHeight,
+                    modifier = Modifier.fillMaxWidth(),
+                )
                 if (isFullscreen) {
-                    TextButton(onClick = { onFullscreenChange(false) }, modifier = Modifier.align(Alignment.BottomEnd)) {
+                    TextButton(
+                        onClick = { onFullscreenChange(false) },
+                        modifier = Modifier.align(Alignment.End),
+                    ) {
                         Text("退出全屏")
                     }
                 }
@@ -196,22 +193,8 @@ private fun VideoPlayerSurface(
 }
 
 @Composable
-internal fun FullscreenWindow(orientation: Int?) {
-    val activity = LocalContext.current.findActivity()
+internal fun FullscreenWindow() {
     val view = LocalView.current
-    DisposableEffect(activity) {
-        val previous = activity?.requestedOrientation
-        onDispose {
-            if (activity != null && previous != null && activity.requestedOrientation != previous) {
-                activity.requestedOrientation = previous
-            }
-        }
-    }
-    LaunchedEffect(activity, orientation) {
-        if (activity != null && orientation != null && activity.requestedOrientation != orientation) {
-            activity.requestedOrientation = orientation
-        }
-    }
     DisposableEffect(view) {
         val window = (view.parent as? DialogWindowProvider)?.window
         if (window != null) {
@@ -222,10 +205,4 @@ internal fun FullscreenWindow(orientation: Int?) {
         }
         onDispose { /* The fullscreen dialog owns its system bars. */ }
     }
-}
-
-private tailrec fun Context.findActivity(): Activity? = when (this) {
-    is Activity -> this
-    is ContextWrapper -> baseContext.findActivity()
-    else -> null
 }
