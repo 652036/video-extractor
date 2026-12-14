@@ -245,4 +245,62 @@ class MediaDownloaderMediaStoreTest {
             countPendingRowsForPrefix(uniquePrefix),
         )
     }
+
+    @Test
+    fun midParallelDownloadCancelLeavesZeroTempFilesAndZeroPendingMediaStoreRows() = runBlocking {
+        val payload = fixtureMp4(1_200_000)
+        val firstChunkStarted = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val range = request.getHeader("Range") ?: return MockResponse().setResponseCode(400)
+                val match = Regex("""bytes=(\d+)-(\d+)""").matchEntire(range) ?: return MockResponse().setResponseCode(400)
+                val start = match.groupValues[1].toInt()
+                val end = match.groupValues[2].toInt().coerceAtMost(payload.size - 1)
+                val len = end - start + 1
+                val response = MockResponse()
+                    .setResponseCode(206)
+                    .addHeader("Content-Type", "video/mp4")
+                    .addHeader("Accept-Ranges", "bytes")
+                    .addHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                    .addHeader("Content-Length", len.toString())
+                    .setBody(Buffer().write(payload, start, len))
+                if (len > MediaDownloader.MEDIA_PREFIX_BYTES) {
+                    firstChunkStarted.countDown()
+                    response.throttleBody(4096, 150, TimeUnit.MILLISECONDS)
+                }
+                return response
+            }
+        }
+
+        val uniquePrefix = "VE_ParallelCancel_${UUID.randomUUID().toString().take(8)}"
+        val url = "http://127.0.0.1:${server.port}/parallel_cancel.mp4"
+        val video = ExtractedVideo(
+            title = uniquePrefix,
+            directUrl = url,
+            pageUrl = url,
+            platform = "AndroidTest",
+            engine = "mock",
+            ext = "mp4",
+        )
+
+        val job = async(Dispatchers.IO) {
+            newEngine().downloadToGallery(video) {}
+        }
+        assertTrue("Timed out waiting for parallel chunk start", firstChunkStarted.await(5, TimeUnit.SECONDS))
+        Thread.sleep(300)
+        job.cancel()
+        try {
+            job.await()
+            fail("Expected CancellationException")
+        } catch (_: CancellationException) {
+            // Expected
+        }
+
+        assertTrue("Expected zero ve_dl_* temp files after parallel cancel, found ${leakedTempFiles()}", leakedTempFiles().isEmpty())
+        assertEquals(
+            "Expected zero IS_PENDING = 1 MediaStore rows after parallel cancel",
+            0,
+            countPendingRowsForPrefix(uniquePrefix),
+        )
+    }
 }
