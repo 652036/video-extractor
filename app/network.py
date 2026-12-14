@@ -468,13 +468,15 @@ def configure_playwright_context(ctx: Any) -> None:
 
 def blocked_result_url(result: dict) -> tuple[str, str] | None:
     """Return the first blocked URL-bearing extraction field, if any."""
+    seen: set[str] = set()
     for field in ("page_url", "direct_url", "preview_direct_url", "thumbnail"):
         value = result.get(field)
         if not isinstance(value, str):
             continue
         candidate = value.strip()
-        if not candidate:
+        if not candidate or candidate in seen:
             continue
+        seen.add(candidate)
         blocked = is_blocked(candidate)
         if blocked:
             return field, blocked
@@ -483,3 +485,8 @@ def blocked_result_url(result: dict) -> tuple[str, str] | None:
         except BlockedUrlError as exc:
             return field, str(exc)
     return None
+
+
+async def async_blocked_result_url(result: dict) -> tuple[str, str] | None:
+    """Offload URL policy checks and synchronous DNS lookups off the event loop."""
+    return await anyio.to_thread.run_sync(blocked_result_url, result)
