@@ -27,6 +27,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -38,7 +39,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -69,6 +69,7 @@ fun InteractiveWebViewDialog(
     onCaptured: (ExtractedVideo) -> Unit,
     onDismiss: (reExtract: Boolean) -> Unit,
 ) {
+    val colors = MaterialTheme.colorScheme
     var loadProgress by remember { mutableIntStateOf(0) }
     var currentTitle by remember { mutableStateOf("内置浏览器嗅探") }
     var capturedVideo by remember { mutableStateOf<ExtractedVideo?>(null) }
@@ -81,19 +82,19 @@ fun InteractiveWebViewDialog(
     ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
-            color = BgDark,
+            color = colors.background,
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(SurfaceDark)
+                        .background(colors.surfaceContainer)
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     IconButton(onClick = { onDismiss(false) }) {
-                        Icon(Icons.Default.Close, contentDescription = "关闭", tint = TextPrimary)
+                        Icon(Icons.Default.Close, contentDescription = "关闭", tint = colors.onSurface)
                     }
                     Column(
                         modifier = Modifier
@@ -102,7 +103,7 @@ fun InteractiveWebViewDialog(
                     ) {
                         Text(
                             text = currentTitle,
-                            color = TextPrimary,
+                            color = colors.onSurface,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -110,7 +111,7 @@ fun InteractiveWebViewDialog(
                         )
                         Text(
                             text = "本地登录 Cookie 仅存于本机；播放视频即可自动嗅探",
-                            color = TextMuted,
+                            color = colors.onSurfaceVariant,
                             fontSize = 11.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
@@ -120,10 +121,10 @@ fun InteractiveWebViewDialog(
                         capturedVideo = null
                         webViewRef?.reload()
                     }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = TextPrimary)
+                        Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = colors.onSurface)
                     }
                     TextButton(onClick = { onDismiss(true) }) {
-                        Text("重试解析", color = AccentSky, fontWeight = FontWeight.SemiBold)
+                        Text("重试解析", color = colors.primary, fontWeight = FontWeight.SemiBold)
                     }
                 }
 
@@ -131,8 +132,8 @@ fun InteractiveWebViewDialog(
                     LinearProgressIndicator(
                         progress = { loadProgress / 100f },
                         modifier = Modifier.fillMaxWidth(),
-                        color = AccentSky,
-                        trackColor = SurfaceVariantDark,
+                        color = colors.primary,
+                        trackColor = colors.surfaceVariant,
                     )
                 }
 
@@ -140,7 +141,7 @@ fun InteractiveWebViewDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(ColorBannerBg)
+                            .background(colors.primaryContainer)
                             .padding(horizontal = 12.dp, vertical = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -148,13 +149,13 @@ fun InteractiveWebViewDialog(
                         Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                             Text(
                                 text = "已捕获 ${video.platform} 视频候选，请预览确认",
-                                color = SuccessGreen,
+                                color = colors.onPrimaryContainer,
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
                                 text = video.title,
-                                color = TextPrimary,
+                                color = colors.onPrimaryContainer,
                                 fontSize = 12.sp,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -163,9 +164,9 @@ fun InteractiveWebViewDialog(
                         Button(
                             onClick = { onCaptured(video) },
                             shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
                         ) {
-                            Text("立即提取", color = BgDark, fontWeight = FontWeight.Bold)
+                            Text("立即提取", fontWeight = FontWeight.Bold)
                         }
                     }
                 }
@@ -383,5 +384,3 @@ fun InteractiveWebViewDialog(
         }
     }
 }
-
-private val ColorBannerBg = Color(0xFF064E3B)

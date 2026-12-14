@@ -1,12 +1,16 @@
 package com.videoextractor.app.a11y
 
 import android.app.Application
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
+import com.videoextractor.app.core.AppUpdate
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
@@ -66,12 +70,12 @@ class MainScreenA11yTest {
         }
 
         // Initial input controls
-        composeRule.onNodeWithText("公开视频提取").assertIsDisplayed()
+        composeRule.onNodeWithText("视频提取").assertIsDisplayed()
         ComposeA11yTestHelper.assertEditableInputPresent(composeRule, flowId = "android-flow1")
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "粘贴", flowId = "android-flow1")
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "清空", flowId = "android-flow1")
+        composeRule.onNodeWithContentDescription("清空").assertIsDisplayed().assertHasClickAction()
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "提取视频", flowId = "android-flow1")
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "清除登录态", flowId = "android-flow1")
+        composeRule.onNodeWithContentDescription("更多操作").assertIsDisplayed()
         ComposeA11yTestHelper.auditTraversalAndHeadings(composeRule, flowId = "android-flow1", stateName = "initial")
 
         // Parsing in-progress state
@@ -133,6 +137,30 @@ class MainScreenA11yTest {
     }
 
     @Test
+    fun updateCheckIsReachableFromMainMenuAndShowsAvailableVersion() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = ExtractorViewModel(
+            application = app,
+            extractAction = { _, _ -> error("Update checking should not start extraction") },
+            observeDownloads = false,
+            checkForUpdate = {
+                AppUpdate("1.3.3", "https://github.com/652036/video-extractor/releases/download/v1.3.3/video-extractor-android.apk")
+            },
+        )
+        composeRule.setContent {
+            VideoExtractorTheme { MainScreen(viewModel = vm) }
+        }
+
+        composeRule.onNodeWithContentDescription("更多操作").performClick()
+        composeRule.onNodeWithText("清除登录态").assertIsDisplayed()
+        composeRule.onNodeWithText("检查更新").performClick()
+        composeRule.onNodeWithText("可下载新版 v1.3.3。", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("下载更新").assertIsDisplayed()
+        composeRule.onNodeWithText("关闭").performClick()
+        composeRule.onNodeWithText("视频提取").assertIsDisplayed()
+    }
+
+    @Test
     fun flow2_previewControlsAndPreviewOnlyRestrictionsExposeAccessibleLabels() {
         val video = sampleVideo()
         val vm = createViewModel(
@@ -152,9 +180,9 @@ class MainScreenA11yTest {
 
         // Metadata and on-demand preview trigger
         composeRule.onNodeWithText(video.title).assertIsDisplayed()
-        composeRule.onNodeWithText("演示平台").assertIsDisplayed()
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "点击在线预览", flowId = "android-flow2")
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "多线程保存到相册", flowId = "android-flow2")
+        composeRule.onNodeWithText("演示平台 · MP4", substring = true).assertIsDisplayed()
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在线播放", flowId = "android-flow2")
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "保存到相册", flowId = "android-flow2")
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "复制直链", flowId = "android-flow2")
         ComposeA11yTestHelper.auditTraversalAndHeadings(composeRule, flowId = "android-flow2", stateName = "preview-ready")
 
