@@ -167,4 +167,33 @@ class DownloadAccessibilityAndServiceTest {
             shadowPi.savedIntent.flags,
         )
     }
+
+    @Test
+    fun progressNotificationIncludesCancelActionTargetingDownloadService() {
+        val service = Robolectric.buildService(DownloadService::class.java).create().get()
+        val notification = service.buildProgressNotification(
+            title = "测试视频标题",
+            text = "多线程下载中 45%",
+            progressPercent = 45,
+        )
+
+        assertNotNull(notification.contentIntent)
+        val contentShadow = shadowOf(notification.contentIntent)
+        assertEquals(MainActivity::class.java.name, contentShadow.savedIntent.component?.className)
+        assertEquals(
+            Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP,
+            contentShadow.savedIntent.flags,
+        )
+
+        val actions = notification.actions
+        assertNotNull("Expected progress notification to expose actions", actions)
+        val cancelAction = actions!!.firstOrNull { it.title?.toString() == "取消下载" }
+        assertNotNull("Expected '取消下载' action on progress notification", cancelAction)
+        assertNotNull("Expected cancel action PendingIntent", cancelAction!!.actionIntent)
+
+        val cancelShadow = shadowOf(cancelAction.actionIntent)
+        assertTrue("Expected cancel PendingIntent to target a Service", cancelShadow.isServiceIntent)
+        assertEquals(DownloadService::class.java.name, cancelShadow.savedIntent.component?.className)
+        assertEquals(DownloadService.ACTION_CANCEL, cancelShadow.savedIntent.action)
+    }
 }
