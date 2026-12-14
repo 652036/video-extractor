@@ -28,7 +28,12 @@ from app.engines.ytdlp import (
 )
 from app.extract import extract_media
 from app.jobs import Job, JobStore
-from app.main import MAX_PARSE_BODY_BYTES, _download_range, app, reject_cross_origin_work
+from app.main import (
+    MAX_PARSE_BODY_BYTES,
+    _CrossOriginWorkMiddleware,
+    _download_range,
+    app,
+)
 from app.network import BlockedUrlError, blocked_result_url, policy_async_client, policy_client
 from app.preview import _bounded_range, _local_range
 from app.resources import CapacityLimiter, ProcessWork, SlidingWindowRateLimiter
@@ -1384,11 +1389,11 @@ def test_dns_rebinding_matching_host_and_origin_rejected(monkeypatch):
         )
         assert health_resp.status_code == 400
 
-    # Defense-in-depth: reject_cross_origin_work itself must not trust non-allowlisted Host
-    from starlette.requests import Request
-
+    # Defense-in-depth: _CrossOriginWorkMiddleware itself must not trust non-allowlisted Host
     scope = {
         "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
         "method": "POST",
         "scheme": "http",
         "path": "/api/parse",
@@ -1400,15 +1405,88 @@ def test_dns_rebinding_matching_host_and_origin_rejected(monkeypatch):
         ],
     }
     direct_called = False
+    sent_messages: list[dict] = []
 
-    async def next_handler(_req):
+    async def next_app(_scope, _receive, _send):
         nonlocal direct_called
         direct_called = True
-        raise AssertionError("call_next must not run")
+        raise AssertionError("wrapped app must not run")
 
-    direct_resp = asyncio.run(reject_cross_origin_work(Request(scope), next_handler))
-    assert direct_resp.status_code == 403
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent_messages.append(message)
+
+    middleware = _CrossOriginWorkMiddleware(next_app)
+    asyncio.run(middleware(scope, receive, send))
+    start_msg = next(msg for msg in sent_messages if msg["type"] == "http.response.start")
+    body_bytes = b"".join(
+        msg.get("body", b"") for msg in sent_messages if msg["type"] == "http.response.body"
+    )
+    assert start_msg["status"] == 403
+    assert json.loads(body_bytes) == {"ok": False, "error": "不允许跨站提交任务"}
     assert direct_called is False
+
+
+def test_no_base_http_middleware_and_middleware_order():
+    from starlette.middleware.base import BaseHTTPMiddleware
+
+    middleware_classes = [m.cls for m in app.user_middleware]
+    assert BaseHTTPMiddleware not in middleware_classes
+    assert [cls.__name__ for cls in middleware_classes] == [
+        "_TrustedHostMiddleware",
+        "_CrossOriginWorkMiddleware",
+        "CORSMiddleware",
+        "_ParseBodyLimitMiddleware",
+    ]
+
+
+def test_cross_origin_work_middleware_edge_cases():
+    async def run_middleware(scope: dict) -> tuple[bool, int | None, bytes]:
+        forwarded = False
+        status: int | None = None
+        body_parts: list[bytes] = []
+
+        async def next_app(_scope, _receive, _send):
+            nonlocal forwarded
+            forwarded = True
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body":
+                body_parts.append(message.get("body", b""))
+
+        await _CrossOriginWorkMiddleware(next_app)(scope, receive, send)
+        return forwarded, status, b"".join(body_parts)
+
+    # Non-HTTP scopes must pass straight through without header inspection
+    for scope_type in ("lifespan", "websocket"):
+        forwarded, status, _ = asyncio.run(run_middleware({"type": scope_type, "path": "/api/parse"}))
+        assert forwarded is True
+        assert status is None
+
+    # Missing scheme defaults to "http" when computing same_origin
+    forwarded, status, _ = asyncio.run(
+        run_middleware(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/parse",
+                "headers": [
+                    (b"host", b"localhost:9999"),
+                    (b"origin", b"http://localhost:9999"),
+                ],
+            }
+        )
+    )
+    assert forwarded is True
+    assert status is None
 
 
 def test_sec_fetch_site_cross_site_rejected_without_origin():
@@ -1418,14 +1496,22 @@ def test_sec_fetch_site_cross_site_rejected_without_origin():
             headers={"Host": "127.0.0.1:8787", "Sec-Fetch-Site": "cross-site"},
         )
         assert dl_resp.status_code == 403
-        assert dl_resp.json()["ok"] is False
+        assert dl_resp.json() == {"ok": False, "error": "不允许跨站提交任务"}
+
+        prepare_resp = client.post(
+            "/api/download/prepare",
+            headers={"Host": "127.0.0.1:8787", "Sec-Fetch-Site": "cross-site"},
+            json={"job": "12345678"},
+        )
+        assert prepare_resp.status_code == 403
+        assert prepare_resp.json() == {"ok": False, "error": "不允许跨站提交任务"}
 
         preview_resp = client.get(
             "/api/preview?job=12345678",
             headers={"Host": "127.0.0.1:8787", "Sec-Fetch-Site": "cross-site"},
         )
         assert preview_resp.status_code == 403
-        assert preview_resp.json()["ok"] is False
+        assert preview_resp.json() == {"ok": False, "error": "不允许跨站提交任务"}
 
         parse_resp = client.post(
             "/api/parse",
@@ -1433,7 +1519,23 @@ def test_sec_fetch_site_cross_site_rejected_without_origin():
             json={"url": "https://www.netflix.com/title/123"},
         )
         assert parse_resp.status_code == 403
-        assert parse_resp.json()["ok"] is False
+        assert parse_resp.json() == {"ok": False, "error": "不允许跨站提交任务"}
+
+        # Also verify untrusted Origin is rejected across all four guarded paths
+        for method, url, kwargs in (
+            ("POST", "/api/parse", {"json": {"url": "https://www.netflix.com/title/123"}}),
+            ("GET", "/api/download?job=12345678", {}),
+            ("POST", "/api/download/prepare", {"json": {"job": "12345678"}}),
+            ("GET", "/api/preview?job=12345678", {}),
+        ):
+            resp = client.request(
+                method,
+                url,
+                headers={"Host": "127.0.0.1:8787", "Origin": "https://evil.example"},
+                **kwargs,
+            )
+            assert resp.status_code == 403, f"expected 403 for {method} {url}"
+            assert resp.json() == {"ok": False, "error": "不允许跨站提交任务"}
 
 
 def test_valid_loopback_and_configured_hosts_allowed(monkeypatch):

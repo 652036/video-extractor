@@ -17,6 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
 
@@ -192,26 +193,50 @@ class _TrustedHostMiddleware:
         await self.app(scope, receive, send)
 
 
-@app.middleware("http")
-async def reject_cross_origin_work(request: Request, call_next):
-    if request.url.path in {"/api/parse", "/api/download", "/api/download/prepare", "/api/preview"}:
-        sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+_CROSS_ORIGIN_GUARDED_PATHS = frozenset(
+    {"/api/parse", "/api/download", "/api/download/prepare", "/api/preview"}
+)
+
+
+class _CrossOriginWorkMiddleware:
+    """Reject cross-origin / cross-site submissions on work endpoints."""
+
+    def __init__(self, app: FastAPI):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http" or scope.get("path") not in _CROSS_ORIGIN_GUARDED_PATHS:
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
+        sec_fetch_site = (headers.get("sec-fetch-site") or "").strip().lower()
         if sec_fetch_site == "cross-site":
-            return JSONResponse({"ok": False, "error": "不允许跨站提交任务"}, status_code=403)
-        origin = (request.headers.get("origin") or "").strip().lower()
-        host = (request.headers.get("host") or "").strip()
+            await JSONResponse({"ok": False, "error": "不允许跨站提交任务"}, status_code=403)(
+                scope, receive, send
+            )
+            return
+
+        origin = (headers.get("origin") or "").strip().lower()
+        host = (headers.get("host") or "").strip()
         host_name = parse_host_header(host)
         allowed_hosts = get_allowed_hosts()
+        scheme = scope.get("scheme") or "http"
         same_origin = (
-            f"{request.url.scheme}://{host.lower()}"
+            f"{scheme}://{host.lower()}"
             if host and host_name and host_name in allowed_hosts
             else None
         )
         if origin and origin not in _TRUSTED_UI_ORIGINS and origin != same_origin:
-            return JSONResponse({"ok": False, "error": "不允许跨站提交任务"}, status_code=403)
-    return await call_next(request)
+            await JSONResponse({"ok": False, "error": "不允许跨站提交任务"}, status_code=403)(
+                scope, receive, send
+            )
+            return
+
+        await self.app(scope, receive, send)
 
 
+app.add_middleware(_CrossOriginWorkMiddleware)
 app.add_middleware(_TrustedHostMiddleware)
 
 
