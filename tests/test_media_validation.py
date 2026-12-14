@@ -193,6 +193,109 @@ def test_ytdlp_streaming_primary_selects_and_validates_progressive_preview(monke
     assert checked_prog["preview_available"] is True
 
 
+def test_non_merge_distinct_preview_validation_and_fallbacks(monkeypatch):
+    flv_bytes = b"FLV\x01\x05\x00\x00\x00\x09" + b"\x00" * 16
+
+    # 1. Valid distinct preview probes both direct_url and preview_direct_url with their own headers
+    seen: list[tuple[str, str | None]] = []
+
+    def valid_handler(request: httpx.Request) -> httpx.Response:
+        seen.append((str(request.url), request.headers.get("X-Probe-Role")))
+        if str(request.url).endswith(".flv"):
+            return httpx.Response(206, headers={"Content-Range": f"bytes 0-{len(flv_bytes) - 1}/{len(flv_bytes)}", "Content-Type": "video/x-flv"}, content=flv_bytes)
+        return httpx.Response(206, headers={"Content-Range": f"bytes 0-{len(MP4) - 1}/{len(MP4)}", "Content-Type": "video/mp4"}, content=MP4)
+
+    install_transport(monkeypatch, valid_handler)
+    with cookie_scope(CookieOpts()):
+        checked = media_validation.validate_result(
+            result(
+                extractor="yt-dlp",
+                ext="flv",
+                needs_merge=False,
+                direct_url="https://media.test/video.flv",
+                http_headers={"X-Probe-Role": "direct"},
+                preview_direct_url="https://media.test/muxed.mp4",
+                preview_http_headers={"X-Probe-Role": "preview"},
+            )
+        )
+    assert seen == [
+        ("https://media.test/video.flv", "direct"),
+        ("https://media.test/muxed.mp4", "preview"),
+    ]
+    assert checked["ok"] is True
+    assert checked["needs_merge"] is False
+    assert checked["direct_url"] == "https://media.test/video.flv"
+    assert checked["preview_direct_url"] == "https://media.test/muxed.mp4"
+    assert checked["preview_available"] is True
+    assert checked["media_verification"] == "header"
+    assert not checked.get("media_warning")
+
+    # 2. HTTP error on distinct preview keeps valid direct download but clears preview and sets media_warning
+    def failed_preview_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("video.mp4"):
+            return httpx.Response(206, headers={"Content-Range": f"bytes 0-{len(MP4) - 1}/{len(MP4)}", "Content-Type": "video/mp4"}, content=MP4)
+        return httpx.Response(403, content=b"Forbidden")
+
+    install_transport(monkeypatch, failed_preview_handler)
+    with cookie_scope(CookieOpts()):
+        failed = media_validation.validate_result(
+            result(
+                extractor="yt-dlp",
+                needs_merge=False,
+                direct_url="https://media.test/video.mp4",
+                preview_direct_url="https://media.test/preview_403.mp4",
+                preview_http_headers={"Referer": "https://preview.test/"},
+            )
+        )
+    assert failed["ok"] is True
+    assert failed["needs_merge"] is False
+    assert failed["direct_url"] == "https://media.test/video.mp4"
+    assert failed["preview_direct_url"] is None
+    assert failed["preview_available"] is False
+    assert "403" in failed["media_warning"]
+
+    # 3. Manifest returned on distinct preview keeps valid direct download but clears preview and sets media_warning
+    def manifest_preview_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("video.mp4"):
+            return httpx.Response(206, headers={"Content-Range": f"bytes 0-{len(MP4) - 1}/{len(MP4)}", "Content-Type": "video/mp4"}, content=MP4)
+        return httpx.Response(200, content=b"#EXTM3U\n#EXT-X-VERSION:3\n")
+
+    install_transport(monkeypatch, manifest_preview_handler)
+    with cookie_scope(CookieOpts()):
+        manifest_preview = media_validation.validate_result(
+            result(
+                extractor="yt-dlp",
+                needs_merge=False,
+                direct_url="https://media.test/video.mp4",
+                preview_direct_url="https://media.test/hidden_hls.mp4",
+            )
+        )
+    assert manifest_preview["ok"] is True
+    assert manifest_preview["direct_url"] == "https://media.test/video.mp4"
+    assert manifest_preview["preview_direct_url"] is None
+    assert manifest_preview["preview_available"] is False
+    assert manifest_preview.get("media_warning")
+
+    # 4. BlockedUrlError during distinct preview probe rejects result with blocked=True
+    def blocked_preview_handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("video.mp4"):
+            return httpx.Response(206, headers={"Content-Range": f"bytes 0-{len(MP4) - 1}/{len(MP4)}", "Content-Type": "video/mp4"}, content=MP4)
+        return httpx.Response(302, headers={"Location": "https://www.netflix.com/title/1"})
+
+    install_transport(monkeypatch, blocked_preview_handler)
+    with cookie_scope(CookieOpts()):
+        blocked = media_validation.validate_result(
+            result(
+                extractor="yt-dlp",
+                needs_merge=False,
+                direct_url="https://media.test/video.mp4",
+                preview_direct_url="https://media.test/redirect_blocked.mp4",
+            )
+        )
+    assert blocked["ok"] is False
+    assert blocked.get("blocked") is True
+
+
 def test_youget_rejects_m4a_and_gates_multipart_streams(monkeypatch):
     # Larger m4a audio stream must not beat smaller mp4 video stream
     streams = {
