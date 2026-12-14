@@ -83,6 +83,8 @@ button[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
 .status.err { color: var(--danger); }
 .status.ok { color: var(--ok); }
 .result { display: grid; grid-template-columns: 1fr; gap: 16px; align-items: start; }
+.result-header #info { margin: 0; }
+.result-preview { display: flex; flex-direction: column; }
 .result img { width: 140px; height: 88px; object-fit: cover; border-radius: 10px; background: #0d1118; }
 .preview-wrap { display: flex; flex-direction: column; }
 .preview-bar { display: flex; justify-content: flex-end; margin-bottom: 8px; }
@@ -90,7 +92,7 @@ button[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
 video#preview { width: 100%; max-height: 420px; border-radius: 12px; background: #000; }
 .preview-hint { margin: 0; }
 .preview-hint:not(:empty) { margin-top: 8px; }
-.result h2 { font-size: 18px; margin: 4px 0 8px; border-radius: 6px; }
+.result h2 { font-size: 18px; margin: 6px 0 4px; border-radius: 6px; }
 .meta { display: flex; gap: 8px; margin: 0; }
 .meta span {
   font-size: 12px; padding: 2px 8px; border-radius: 999px;
