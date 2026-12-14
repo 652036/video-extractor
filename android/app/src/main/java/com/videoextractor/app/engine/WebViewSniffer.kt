@@ -46,7 +46,7 @@ object SniffHelper {
         "avatar", "logo", "splash", "/ad_", "_ad_", "/ads/", "doubleclick", "googlesyndication",
     )
 
-    private val REDDIT_SILENT_DASH_MP4_RE = Regex("/dash_[^/]*\\.mp4$")
+    private val REDDIT_SILENT_TRACK_MP4_RE = Regex("/(?:dash|cmaf)_[^/]*\\.mp4$")
 
     fun looksLikeMediaUrl(url: String?): Boolean {
         if (url == null || !UrlUtils.isHttpsUrl(url)) return false
@@ -54,7 +54,7 @@ object SniffHelper {
         if (REJECT_WORDS.any { low.contains(it) }) return false
         val path = low.substringBefore('?').substringBefore('#')
         if (UrlUtils.hostMatches(UrlUtils.hostnameOf(url), "v.redd.it") &&
-            REDDIT_SILENT_DASH_MP4_RE.containsMatchIn(path)
+            REDDIT_SILENT_TRACK_MP4_RE.containsMatchIn(path)
         ) return false
         return low.contains(".mp4") ||
             low.contains(".m3u8") ||
@@ -126,6 +126,31 @@ object SniffHelper {
         UrlUtils.isDouyin(url) || UrlUtils.isKuaishou(url) || UrlUtils.isTikTok(url) ||
             UrlUtils.isXiaohongshu(url) || UrlUtils.isInstagram(url) || UrlUtils.isFacebook(url) ||
             UrlUtils.isXTwitter(url) || UrlUtils.isXianyu(url) || UrlUtils.isShareLinkUrl(url)
+
+    private fun isStructuredCapture(video: ExtractedVideo): Boolean =
+        video.engine.endsWith("router") || video.engine.endsWith("mtop")
+
+    private fun isRedditCapture(video: ExtractedVideo): Boolean =
+        UrlUtils.isReddit(video.pageUrl) ||
+            UrlUtils.hostMatches(UrlUtils.hostnameOf(video.directUrl), "v.redd.it") ||
+            video.platform.equals("Reddit", ignoreCase = true)
+
+    fun shouldReplaceCapturedVideo(
+        current: ExtractedVideo?,
+        candidate: ExtractedVideo,
+        candidateIsStructured: Boolean = isStructuredCapture(candidate),
+    ): Boolean {
+        if (current == null) return true
+        val currentIsStructured = isStructuredCapture(current)
+        if (currentIsStructured && !candidateIsStructured) return false
+        if (candidateIsStructured) return true
+        val currentIsManifest = current.isHls || current.isDash
+        val candidateIsManifest = candidate.isHls || candidate.isDash
+        if (isRedditCapture(current) && currentIsManifest && !candidateIsManifest) {
+            return false
+        }
+        return true
+    }
 
     fun parseStructuredHtml(html: String, pageUrl: String): ExtractResult? = when {
         UrlUtils.isDouyin(pageUrl) -> DouyinExtractor.parseShareHtml(html, pageUrl)

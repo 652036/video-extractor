@@ -123,7 +123,7 @@ jobs:
     needs: [revision, unit-tests]
     if: github.event_name != 'schedule' && needs.revision.outputs.signed == 'false'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: android
@@ -157,6 +157,8 @@ jobs:
     defaults:
       run:
         working-directory: android
+    outputs:
+      version_code: ${{ steps.apk-version.outputs.code }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -192,6 +194,14 @@ jobs:
           }
           ./gradlew :app:assembleRelease --stacktrace
           cp app/build/outputs/apk/release/app-release.apk app/build/outputs/apk/release/video-extractor-android.apk
+
+      - name: Read the APK version code
+        id: apk-version
+        run: |
+          code=$(jq -er '.elements[] | select(.outputFile == "app-release.apk") | .versionCode' \
+            app/build/outputs/apk/release/output-metadata.json)
+          [[ "$code" =~ ^[1-9][0-9]*$ ]]
+          printf 'code=%s\n' "$code" >> "$GITHUB_OUTPUT"
 
       - name: Verify the APK was signed by the expected release certificate
         env:
@@ -263,17 +273,20 @@ jobs:
           GH_REPO: ${{ github.repository }}
           EXPECTED_SHA: ${{ needs.revision.outputs.sha }}
           TARGET_TAG: ${{ needs.revision.outputs.tag }}
+          APK_VERSION_CODE: ${{ needs.sign.outputs.version_code }}
         run: |
           refs=$(git ls-remote "$GITHUB_SERVER_URL/$GH_REPO.git" "refs/tags/$TARGET_TAG" "refs/tags/$TARGET_TAG^{}")
           actual_sha=$(printf '%s\n' "$refs" | awk -v ref="refs/tags/$TARGET_TAG" '$2 == ref { tag = $1 } $2 == ref "^{}" { peeled = $1 } END { print peeled ? peeled : tag }')
           test "$actual_sha" = "$EXPECTED_SHA" || { echo "Release tag has moved" >&2; exit 1; }
+          [[ "$APK_VERSION_CODE" =~ ^[1-9][0-9]*$ ]]
+          apk="video-extractor-android.apk#video-extractor-android.apk (build $APK_VERSION_CODE)"
           if [ "$GITHUB_EVENT_NAME" = release ]; then
             assets=$(gh release view --json assets --jq '.assets[].name' -- "$TARGET_TAG")
             if grep -Fxq video-extractor-android.apk <<< "$assets"; then
               echo "The release already has its APK; leaving it unchanged."
               exit 0
             fi
-            gh release upload -- "$TARGET_TAG" video-extractor-android.apk
+            gh release upload -- "$TARGET_TAG" "$apk"
           else
-            gh release upload --clobber -- "$TARGET_TAG" video-extractor-android.apk
+            gh release upload --clobber -- "$TARGET_TAG" "$apk"
           fi

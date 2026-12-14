@@ -7,6 +7,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -19,6 +20,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
+import com.videoextractor.app.core.AppUpdate
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
@@ -94,16 +96,12 @@ class MainScreenA11yTest {
         }
 
         // Initial input controls
-        composeRule.onNodeWithText("公开视频提取").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription(
-            "支持平台：抖音、快手、闲鱼、小红书、B站、YouTube、TikTok、X、Instagram、Facebook、Reddit、Vimeo、网页嗅探",
-        ).assertIsDisplayed()
-        composeRule.onAllNodesWithText("快手").assertCountEquals(0)
+        composeRule.onNodeWithText("视频提取").assertIsDisplayed()
         ComposeA11yTestHelper.assertEditableInputPresent(composeRule, flowId = "android-flow1")
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "粘贴", flowId = "android-flow1")
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "清空", flowId = "android-flow1")
+        composeRule.onNodeWithContentDescription("清空").assertIsDisplayed().assertHasClickAction()
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "提取视频", flowId = "android-flow1")
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "清除登录态", flowId = "android-flow1")
+        composeRule.onNodeWithContentDescription("更多操作").assertIsDisplayed()
         ComposeA11yTestHelper.auditTraversalAndHeadings(composeRule, flowId = "android-flow1", stateName = "initial")
 
         // Parsing in-progress state
@@ -165,6 +163,30 @@ class MainScreenA11yTest {
     }
 
     @Test
+    fun updateCheckIsReachableFromMainMenuAndShowsAvailableVersion() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = ExtractorViewModel(
+            application = app,
+            extractAction = { _, _ -> error("Update checking should not start extraction") },
+            observeDownloads = false,
+            checkForUpdate = {
+                AppUpdate("1.3.3", "https://github.com/652036/video-extractor/releases/download/v1.3.3/video-extractor-android.apk")
+            },
+        )
+        composeRule.setContent {
+            VideoExtractorTheme { MainScreen(viewModel = vm) }
+        }
+
+        composeRule.onNodeWithContentDescription("更多操作").performClick()
+        composeRule.onNodeWithText("清除登录态").assertIsDisplayed()
+        composeRule.onNodeWithText("检查更新").performClick()
+        composeRule.onNodeWithText("可下载新版 v1.3.3。", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("下载更新").assertIsDisplayed()
+        composeRule.onNodeWithText("关闭").performClick()
+        composeRule.onNodeWithText("视频提取").assertIsDisplayed()
+    }
+
+    @Test
     fun flow2_previewControlsAndPreviewOnlyRestrictionsExposeAccessibleLabels() {
         val video = sampleVideo(thumbnailUrl = "https://cdn.example.invalid/thumb.jpg")
         val vm = createViewModel(
@@ -186,9 +208,9 @@ class MainScreenA11yTest {
         composeRule.onAllNodesWithText(video.title).assertCountEquals(1)
         composeRule.onAllNodesWithContentDescription(video.title).assertCountEquals(0)
         composeRule.onNodeWithText(video.title).assertIsDisplayed()
-        composeRule.onNodeWithText("演示平台").assertIsDisplayed()
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "点击在线预览", flowId = "android-flow2")
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "多线程保存到相册", flowId = "android-flow2")
+        composeRule.onNodeWithText("演示平台 · MP4", substring = true).assertIsDisplayed()
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在线播放", flowId = "android-flow2")
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "保存到相册", flowId = "android-flow2")
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "复制直链", flowId = "android-flow2")
         ComposeA11yTestHelper.auditTraversalAndHeadings(composeRule, flowId = "android-flow2", stateName = "preview-ready")
 
@@ -302,25 +324,25 @@ class MainScreenA11yTest {
         }
 
         // User explicitly opens inline preview.
-        composeRule.onNodeWithText("点击在线预览").performScrollTo().performClick()
+        composeRule.onNodeWithText("在线播放").performScrollTo().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("关闭预览").assertIsDisplayed()
 
-        // Starting download disables preview programmatically; focus must NOT jump back to "点击在线预览".
+        // Starting download disables preview programmatically; focus must NOT jump back to "在线播放".
         composeRule.runOnIdle {
             vm.downloadCurrent()
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("点击在线预览")
+        composeRule.onNodeWithText("在线播放")
             .assertIsDisplayed()
             .assertIsNotFocused()
 
-        // Explicitly opening and then closing preview via user taps still restores focus to "点击在线预览".
-        composeRule.onNodeWithText("点击在线预览").performScrollTo().performClick()
+        // Explicitly opening and then closing preview via user taps still restores focus to "在线播放".
+        composeRule.onNodeWithText("在线播放").performScrollTo().performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("关闭预览").performScrollTo().performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("点击在线预览")
+        composeRule.onNodeWithText("在线播放")
             .assertIsDisplayed()
             .assertIsFocused()
 

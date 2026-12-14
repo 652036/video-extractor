@@ -1,5 +1,7 @@
 package com.videoextractor.app
 
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.material3.Text
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -14,6 +16,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
@@ -22,7 +25,9 @@ import com.videoextractor.app.ui.DownloadStatusSection
 import com.videoextractor.app.ui.ExtractorUiState
 import com.videoextractor.app.ui.InteractiveWebViewDialogContent
 import com.videoextractor.app.ui.MainScreenContent
+import com.videoextractor.app.ui.MergedChipGroup
 import com.videoextractor.app.ui.VideoExtractorTheme
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -72,7 +77,7 @@ class AccessibleComponentsSemanticsTest {
             }
         }
 
-        composeRule.onNodeWithText("公开视频提取")
+        composeRule.onNodeWithText("视频提取")
             .assertIsDisplayed()
             .assert(hasHeading())
 
@@ -107,6 +112,7 @@ class AccessibleComponentsSemanticsTest {
     @Test
     fun successStateExposesHeadingAndPoliteLiveRegionSummary() {
         val video = sampleVideo()
+        var playbackRequests = 0
         composeRule.setContent {
             VideoExtractorTheme {
                 MainScreenContent(
@@ -114,6 +120,7 @@ class AccessibleComponentsSemanticsTest {
                         result = ExtractResult.Success(video),
                         elapsedSeconds = 1.2,
                     ),
+                    onEnablePreview = { playbackRequests++ },
                 )
             }
         }
@@ -124,6 +131,9 @@ class AccessibleComponentsSemanticsTest {
 
         composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
             .assertIsDisplayed()
+
+        composeRule.onNodeWithText("在线播放").performClick()
+        composeRule.runOnIdle { assertEquals(1, playbackRequests) }
     }
 
     @Test
@@ -317,21 +327,26 @@ class AccessibleComponentsSemanticsTest {
             .assert(hasNoLiveRegion())
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Test
-    fun platformChipsCollapseIntoSingleSemanticNode() {
+    fun mergedChipGroupCollapsesChipsIntoSingleSemanticNode() {
+        val chips = listOf("抖音", "快手", "闲鱼", "小红书", "B站", "YouTube", "TikTok", "Vimeo", "网页嗅探")
+        val combinedDescription = "支持平台：${chips.joinToString("、")}"
         composeRule.setContent {
             VideoExtractorTheme {
-                MainScreenContent(state = ExtractorUiState())
+                MergedChipGroup(contentDescription = combinedDescription) {
+                    chips.forEach { chip ->
+                        Text(chip)
+                    }
+                }
             }
         }
 
-        composeRule.onNodeWithContentDescription(
-            "支持平台：抖音、快手、闲鱼、小红书、B站、YouTube、TikTok、X、Instagram、Facebook、Reddit、Vimeo、网页嗅探",
-        ).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription(combinedDescription).assertIsDisplayed()
 
-        listOf("抖音", "快手", "闲鱼", "小红书", "B站", "YouTube", "TikTok", "Vimeo", "网页嗅探").forEach { chip ->
+        chips.forEach { chip ->
             assertTrue(
-                "Expected decorative platform chip '$chip' to be collapsed into MergedChipGroup",
+                "Expected decorative chip '$chip' to be collapsed into MergedChipGroup",
                 composeRule.onAllNodesWithText(chip).fetchSemanticsNodes().isEmpty(),
             )
         }
