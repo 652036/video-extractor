@@ -14,6 +14,7 @@ import androidx.test.core.app.ApplicationProvider
 import com.videoextractor.app.core.BlockedUrlException
 import com.videoextractor.app.core.HttpClients
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
@@ -32,38 +33,19 @@ import org.robolectric.shadows.ShadowNetworkInfo
 import org.robolectric.util.ReflectionHelpers
 import org.robolectric.util.ReflectionHelpers.ClassParameter
 import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], shadows = [VpnNetworkClientsTest.FakeDnsNetwork::class])
+@Config(
+    sdk = [34],
+    shadows = [
+        VpnNetworkClientsTest.FakeDnsNetwork::class,
+        VpnNetworkClientsTest.CountingConnectivityManager::class,
+    ],
+)
 class VpnNetworkClientsTest {
-    @Test
-    fun syntheticDnsUsesTheCurrentVpnRegardlessOfThePublicHost() {
-        val context = ApplicationProvider.getApplicationContext<Context>()
-        val manager = context.getSystemService(ConnectivityManager::class.java)
-        val shadow = Shadow.extract<ShadowConnectivityManager>(manager)
-        val originalNetwork = manager.activeNetworkInfo
-        val direct = HttpClients.default
 
-        val info = ShadowNetworkInfo.newInstance(
-            NetworkInfo.DetailedState.CONNECTED, ConnectivityManager.TYPE_VPN, 0, true, true,
-        )
-        shadow.setActiveNetworkInfo(info)
-        val vpn = manager.activeNetwork!!
-        val caps = ShadowNetworkCapabilities.newInstance()
-        Shadow.extract<ShadowNetworkCapabilities>(caps).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
-        shadow.setNetworkCapabilities(vpn, caps)
-
-        val client = HttpClients.default
-        assertNotSame(direct, client)
-        assertSame(client, HttpClients.default)
-        assertSame(vpn.socketFactory, client.socketFactory)
-        assertSame(vpn.socketFactory, HttpClients.downloadH1.socketFactory)
-        client.socketFactory.createSocket().use { socket ->
-            assertTrue(Shadow.extract<ShadowNetwork>(vpn).isSocketBound(socket))
-        }
-        assertThrows(BlockedUrlException::class.java) { client.dns.lookup("v.douyin.com") }
-        assertThrows(BlockedUrlException::class.java) { client.dns.lookup("video.twimg.com") }
-
+    private fun fakeIpLinkProperties(): LinkProperties {
         val prefix = IpPrefix(InetAddress.getByAddress(byteArrayOf(198.toByte(), 18, 0, 0)), 15)
         val route = ReflectionHelpers.callConstructor(
             RouteInfo::class.java,
@@ -71,10 +53,61 @@ class VpnNetworkClientsTest {
             ClassParameter.from(InetAddress::class.java, null),
             ClassParameter.from(String::class.java, "tun0"),
         )
-        shadow.setLinkProperties(vpn, LinkProperties().apply {
+        return LinkProperties().apply {
             interfaceName = "tun0"
             addRoute(route)
-        })
+        }
+    }
+
+    private fun vpnCapabilities(): NetworkCapabilities {
+        val caps = ShadowNetworkCapabilities.newInstance()
+        Shadow.extract<ShadowNetworkCapabilities>(caps).addTransportType(NetworkCapabilities.TRANSPORT_VPN)
+        return caps
+    }
+
+    private fun wifiCapabilities(): NetworkCapabilities {
+        val caps = ShadowNetworkCapabilities.newInstance()
+        Shadow.extract<ShadowNetworkCapabilities>(caps).addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+        return caps
+    }
+
+    @Test
+    fun syntheticDnsUsesTheCurrentVpnRegardlessOfThePublicHost() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+        val shadow = Shadow.extract<CountingConnectivityManager>(manager)
+        shadow.failCallbackRegistration = false
+        HttpClients.initializeNetworkSelection(context)
+
+        val callbacks = shadow.networkCallbacks
+        assertTrue("Expected default NetworkCallback to be registered", callbacks.isNotEmpty())
+
+        val direct = HttpClients.default
+        val vpn1 = ShadowNetwork.newInstance(101)
+
+        // Fail-closed after onAvailable before TRANSPORT_VPN capability arrives
+        callbacks.forEach { it.onAvailable(vpn1) }
+        assertSame(direct, HttpClients.default)
+
+        // VPN capability arrives without routes yet -> VPN client selected, Fake-IP still blocked
+        callbacks.forEach { it.onCapabilitiesChanged(vpn1, vpnCapabilities()) }
+        val client = HttpClients.default
+        val downloadClient = HttpClients.download
+        val downloadH1Client = HttpClients.downloadH1
+        assertNotSame(direct, client)
+        assertSame(client, HttpClients.default)
+        assertSame(vpn1.socketFactory, client.socketFactory)
+        assertSame(vpn1.socketFactory, downloadH1Client.socketFactory)
+        client.socketFactory.createSocket().use { socket ->
+            assertTrue(Shadow.extract<ShadowNetwork>(vpn1).isSocketBound(socket))
+        }
+        assertThrows(BlockedUrlException::class.java) { client.dns.lookup("v.douyin.com") }
+        assertThrows(BlockedUrlException::class.java) { client.dns.lookup("video.twimg.com") }
+
+        // Routes arrive -> Fake-IP allowed for public hosts, with zero ConnectivityManager IPC
+        callbacks.forEach { it.onLinkPropertiesChanged(vpn1, fakeIpLinkProperties()) }
+        shadow.resetCounts()
+
         val publicHosts = listOf(
             "v.douyin.com", "www.iesdouyin.com", "ttwid.bytedance.com",
             "aweme.snssdk.com", "v5-dy-ov-experiment.zjcdn.com",
@@ -95,11 +128,156 @@ class VpnNetworkClientsTest {
         for (host in blockedHosts) {
             assertThrows(BlockedUrlException::class.java) { client.dns.lookup(host) }
         }
+        // Repeated client accesses also pay zero Binder IPC
+        assertSame(client, HttpClients.default)
+        assertSame(downloadClient, HttpClients.download)
+        assertSame(downloadH1Client, HttpClients.downloadH1)
+        assertEquals("Expected zero ConnectivityManager IPC lookups", 0, shadow.totalQueries())
 
-        shadow.setActiveNetworkInfo(originalNetwork)
-        assertSame(direct, HttpClients.default)
+        // VPN reconnect to a new Network retires previous VPN pools and executors
+        val vpn2 = ShadowNetwork.newInstance(102)
+        callbacks.forEach { it.onAvailable(vpn2) }
+        assertTrue(client.dispatcher.executorService.isShutdown)
+        assertEquals(0, client.connectionPool.connectionCount())
+        assertTrue(downloadClient.dispatcher.executorService.isShutdown)
+        assertEquals(0, downloadClient.connectionPool.connectionCount())
+        assertTrue(downloadH1Client.dispatcher.executorService.isShutdown)
+        assertEquals(0, downloadH1Client.connectionPool.connectionCount())
+        assertFalse("systemClients must never be closed", direct.dispatcher.executorService.isShutdown)
         assertThrows(BlockedUrlException::class.java) { client.dns.lookup("v.douyin.com") }
-        assertThrows(BlockedUrlException::class.java) { client.dns.lookup("video.twimg.com") }
+
+        callbacks.forEach { it.onCapabilitiesChanged(vpn2, vpnCapabilities()) }
+        callbacks.forEach { it.onLinkPropertiesChanged(vpn2, fakeIpLinkProperties()) }
+        val client2 = HttpClients.default
+        val downloadH1Client2 = HttpClients.downloadH1
+        assertNotSame(client, client2)
+        assertNotSame(direct, client2)
+        assertFalse(client2.dispatcher.executorService.isShutdown)
+        assertEquals("198.18.0.34", client2.dns.lookup("v.douyin.com").single().hostAddress)
+
+        // VPN disconnect retires active VPN clients and falls back to systemClients
+        callbacks.forEach { it.onLost(vpn2) }
+        assertSame(direct, HttpClients.default)
+        assertTrue(client2.dispatcher.executorService.isShutdown)
+        assertEquals(0, client2.connectionPool.connectionCount())
+        assertTrue(downloadH1Client2.dispatcher.executorService.isShutdown)
+        assertEquals(0, downloadH1Client2.connectionPool.connectionCount())
+        assertFalse("systemClients must never be closed", direct.dispatcher.executorService.isShutdown)
+        assertThrows(BlockedUrlException::class.java) { client2.dns.lookup("v.douyin.com") }
+        assertThrows(BlockedUrlException::class.java) { client2.dns.lookup("video.twimg.com") }
+    }
+
+    @Test
+    fun capabilitiesClearingVpnRetiresPoolsAndFallsBackToSystemClients() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+        val shadow = Shadow.extract<CountingConnectivityManager>(manager)
+        shadow.failCallbackRegistration = false
+        HttpClients.initializeNetworkSelection(context)
+
+        val callbacks = shadow.networkCallbacks
+        val direct = HttpClients.default
+        val vpn = ShadowNetwork.newInstance(201)
+
+        callbacks.forEach { it.onAvailable(vpn) }
+        callbacks.forEach { it.onCapabilitiesChanged(vpn, vpnCapabilities()) }
+        callbacks.forEach { it.onLinkPropertiesChanged(vpn, fakeIpLinkProperties()) }
+
+        val vpnDefault = HttpClients.default
+        val vpnDownloadH1 = HttpClients.downloadH1
+        assertNotSame(direct, vpnDefault)
+        assertEquals("198.18.0.34", vpnDefault.dns.lookup("v.douyin.com").single().hostAddress)
+
+        callbacks.forEach { it.onCapabilitiesChanged(vpn, wifiCapabilities()) }
+
+        assertSame(direct, HttpClients.default)
+        assertTrue(vpnDefault.dispatcher.executorService.isShutdown)
+        assertEquals(0, vpnDefault.connectionPool.connectionCount())
+        assertTrue(vpnDownloadH1.dispatcher.executorService.isShutdown)
+        assertEquals(0, vpnDownloadH1.connectionPool.connectionCount())
+        assertFalse(direct.dispatcher.executorService.isShutdown)
+        assertThrows(BlockedUrlException::class.java) { vpnDefault.dns.lookup("v.douyin.com") }
+    }
+
+    @Test
+    fun fallsBackToDirectConnectivityManagerWhenCallbackRegistrationFails() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+        val shadow = Shadow.extract<CountingConnectivityManager>(manager)
+        val originalNetwork = manager.activeNetworkInfo
+        try {
+            shadow.failCallbackRegistration = true
+            HttpClients.initializeNetworkSelection(context)
+
+            val direct = HttpClients.default
+            val info = ShadowNetworkInfo.newInstance(
+                NetworkInfo.DetailedState.CONNECTED, ConnectivityManager.TYPE_VPN, 0, true, true,
+            )
+            shadow.setActiveNetworkInfo(info)
+            val vpn = manager.activeNetwork!!
+            shadow.setNetworkCapabilities(vpn, vpnCapabilities())
+            shadow.setLinkProperties(vpn, fakeIpLinkProperties())
+
+            val vpnClient = HttpClients.default
+            val vpnDownloadH1 = HttpClients.downloadH1
+            assertNotSame(direct, vpnClient)
+            assertEquals("198.18.0.34", vpnClient.dns.lookup("v.douyin.com").single().hostAddress)
+
+            shadow.setActiveNetworkInfo(originalNetwork)
+            assertSame(direct, HttpClients.default)
+            assertTrue(vpnClient.dispatcher.executorService.isShutdown)
+            assertEquals(0, vpnClient.connectionPool.connectionCount())
+            assertTrue(vpnDownloadH1.dispatcher.executorService.isShutdown)
+            assertEquals(0, vpnDownloadH1.connectionPool.connectionCount())
+            assertFalse(direct.dispatcher.executorService.isShutdown)
+        } finally {
+            shadow.failCallbackRegistration = false
+            shadow.setActiveNetworkInfo(originalNetwork)
+            HttpClients.initializeNetworkSelection(context)
+        }
+    }
+
+    @Implements(ConnectivityManager::class)
+    class CountingConnectivityManager : ShadowConnectivityManager() {
+        var failCallbackRegistration: Boolean = false
+        private val activeNetworkQueries = AtomicInteger(0)
+        private val capabilitiesQueries = AtomicInteger(0)
+        private val linkPropertiesQueries = AtomicInteger(0)
+
+        fun resetCounts() {
+            activeNetworkQueries.set(0)
+            capabilitiesQueries.set(0)
+            linkPropertiesQueries.set(0)
+        }
+
+        fun totalQueries(): Int =
+            activeNetworkQueries.get() + capabilitiesQueries.get() + linkPropertiesQueries.get()
+
+        @Implementation
+        override fun getActiveNetwork(): Network? {
+            activeNetworkQueries.incrementAndGet()
+            return super.getActiveNetwork()
+        }
+
+        @Implementation
+        override fun getNetworkCapabilities(network: Network?): NetworkCapabilities? {
+            capabilitiesQueries.incrementAndGet()
+            return super.getNetworkCapabilities(network)
+        }
+
+        @Implementation
+        override fun getLinkProperties(network: Network?): LinkProperties? {
+            linkPropertiesQueries.incrementAndGet()
+            return super.getLinkProperties(network)
+        }
+
+        @Implementation
+        override fun registerDefaultNetworkCallback(networkCallback: ConnectivityManager.NetworkCallback) {
+            if (failCallbackRegistration) {
+                throw SecurityException("Simulated callback registration failure")
+            }
+            super.registerDefaultNetworkCallback(networkCallback)
+        }
     }
 
     @Implements(Network::class)

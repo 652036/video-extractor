@@ -113,6 +113,7 @@ import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
+import okhttp3.Call
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -734,8 +735,12 @@ private fun VideoPreviewPlayer(
     }
 
     val player = remember(playbackKey, fixture, previewTrace) {
-        val playbackClient = if (fixture) HttpClients.benchmarkPlayback else HttpClients.playback(playbackKey.directUrl)
-        val dataSourceFactory = OkHttpDataSource.Factory(playbackClient)
+        val playbackCallFactory: Call.Factory = if (fixture) {
+            Call.Factory { request -> HttpClients.benchmarkPlayback.newCall(request) }
+        } else {
+            HttpClients.playbackCallFactory(playbackKey.directUrl)
+        }
+        val dataSourceFactory = OkHttpDataSource.Factory(playbackCallFactory)
             .setDefaultRequestProperties(if (fixture) emptyMap() else playbackKey.headers)
         ExoPlayer.Builder(context)
             .setLoadControl(buildPreviewLoadControl())
