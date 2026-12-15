@@ -107,6 +107,25 @@ class NetworkSecurityPolicyTest {
     }
 
     @Test
+    fun singleStreamDownloadClientKeepsLongTimeoutAndSecurityPolicies() {
+        val downloadClient = HttpClients.download
+        assertEquals(120_000, downloadClient.readTimeoutMillis)
+        assertEquals(java.net.Proxy.NO_PROXY, downloadClient.proxy)
+        assertTrue(downloadClient.dns is PublicOnlyDns)
+        assertTrue(downloadClient.interceptors.any { it is PolicyRedirectInterceptor })
+        assertFalse(downloadClient.followRedirects)
+        assertFalse(downloadClient.followSslRedirects)
+        assertTrue(downloadClient.protocols.contains(Protocol.HTTP_2))
+
+        val parallelClient = HttpClients.downloadH1
+        assertEquals(25_000, parallelClient.readTimeoutMillis)
+        assertEquals(listOf(Protocol.HTTP_1_1), parallelClient.protocols)
+        assertEquals(java.net.Proxy.NO_PROXY, parallelClient.proxy)
+        assertTrue(parallelClient.dns is PublicOnlyDns)
+        assertTrue(parallelClient.interceptors.any { it is PolicyRedirectInterceptor })
+    }
+
+    @Test
     fun publicOnlyDnsRejectsNonPublicAndMixedDualStackResponses() {
         val publicV4 = InetAddress.getByAddress("public.example", byteArrayOf(93, 184.toByte(), 216.toByte(), 34))
         val publicV6 = InetAddress.getByAddress(
