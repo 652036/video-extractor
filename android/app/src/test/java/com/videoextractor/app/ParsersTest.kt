@@ -74,6 +74,172 @@ class ParsersTest {
     }
 
     @Test
+    fun kuaishouPrefersMuxedFieldsOverSplitAdaptationSets() {
+        val pageUrl = "https://www.kuaishou.com/short-video/3xmuxed01"
+        val withMainMvUrls = """
+            <script>window.__APOLLO_STATE__ = {
+              "defaultClient": {
+                "VisionVideoDetailPhoto:3xmuxed01": {
+                  "id": "3xmuxed01",
+                  "caption": "优先主直链",
+                  "mainMvUrls": [{"url": "https://cdn.example.com/muxed_main.mp4"}],
+                  "photoUrl": "https://txmov2.a.kwaicdn.com/upic/2026/photo_fallback.mp4",
+                  "manifest": {
+                    "adaptationSet": [
+                      {"contentType": "video", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/2026/video_only.mp4", "maxBitrate": 5000000}]},
+                      {"contentType": "audio", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/2026/audio_only.mp4", "maxBitrate": 128000}]}
+                    ]
+                  }
+                }
+              }
+            };</script>
+        """.trimIndent()
+        val resMain = KuaishouExtractor.parseShareHtml(withMainMvUrls, pageUrl)
+        assertTrue(resMain is ExtractResult.Success)
+        assertEquals("https://cdn.example.com/muxed_main.mp4", (resMain as ExtractResult.Success).video.directUrl)
+
+        val withPhotoUrl = """
+            <script>window.__APOLLO_STATE__ = {
+              "defaultClient": {
+                "VisionVideoDetailPhoto:3xmuxed01": {
+                  "id": "3xmuxed01",
+                  "photoUrl": "https://cdn.example.com/muxed_photo.mp4",
+                  "manifest": {
+                    "adaptationSet": [
+                      {"contentType": "video", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/2026/video_only.mp4", "maxBitrate": 5000000}]},
+                      {"contentType": "audio", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/2026/audio_only.mp4", "maxBitrate": 128000}]}
+                    ]
+                  }
+                }
+              }
+            };</script>
+        """.trimIndent()
+        val resPhoto = KuaishouExtractor.parseShareHtml(withPhotoUrl, pageUrl)
+        assertTrue(resPhoto is ExtractResult.Success)
+        assertEquals("https://cdn.example.com/muxed_photo.mp4", (resPhoto as ExtractResult.Success).video.directUrl)
+    }
+
+    @Test
+    fun kuaishouSingleAdaptationSetSelectsHighestBitrateAndNormalizesUrl() {
+        val pageUrl = "https://www.kuaishou.com/short-video/3xsingle1"
+        val html = """
+            <script>window.__APOLLO_STATE__ = {
+              "defaultClient": {
+                "VisionVideoDetailPhoto:3xsingle1": {
+                  "id": "3xsingle1",
+                  "caption": "单轨选最高码率",
+                  "manifest": {
+                    "adaptationSet": [
+                      {
+                        "representation": [
+                          {"url": "http:\/\/v2.kwaicdn.com\/upic\/low.mp4?a=1\u0026b=2", "avgBitrate": 800000},
+                          {"url": "http:\/\/v2.kwaicdn.com\/upic\/high.mp4?a=1\u0026b=2", "maxBitrate": 2400000},
+                          {"url": "https://v2.kwaicdn.com/upic/mid.mp4", "maxBitrate": 1200000}
+                        ]
+                      }
+                    ]
+                  }
+                }
+              }
+            };</script>
+        """.trimIndent()
+        val res = KuaishouExtractor.parseShareHtml(html, pageUrl)
+        assertTrue(res is ExtractResult.Success)
+        val vid = (res as ExtractResult.Success).video
+        assertEquals("https://v2.kwaicdn.com/upic/high.mp4?a=1&b=2", vid.directUrl)
+    }
+
+    @Test
+    fun kuaishouRejectsSplitAdaptationSetsInBothOrdersAndVideoResource() {
+        val pageUrl = "https://www.kuaishou.com/short-video/3xsplit01"
+
+        val videoThenAudio = """
+            <script>window.__APOLLO_STATE__ = {
+              "defaultClient": {
+                "VisionVideoDetailPhoto:3xsplit01": {
+                  "id": "3xsplit01",
+                  "manifest": {
+                    "adaptationSet": [
+                      {"contentType": "video", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/video_only.mp4", "maxBitrate": 3000000}]},
+                      {"contentType": "audio", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/audio_only.mp4", "maxBitrate": 128000}]}
+                    ]
+                  }
+                }
+              }
+            };</script>
+        """.trimIndent()
+        assertNull(KuaishouExtractor.parseShareHtml(videoThenAudio, pageUrl))
+
+        val audioThenVideo = """
+            <script>window.__APOLLO_STATE__ = {
+              "defaultClient": {
+                "VisionVideoDetailPhoto:3xsplit01": {
+                  "id": "3xsplit01",
+                  "manifest": {
+                    "adaptationSet": [
+                      {"mime_type": "audio/mp4", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/audio_only.mp4", "maxBitrate": 128000}]},
+                      {"mime_type": "video/mp4", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/video_only.mp4", "maxBitrate": 3000000}]}
+                    ]
+                  }
+                }
+              }
+            };</script>
+        """.trimIndent()
+        assertNull(KuaishouExtractor.parseShareHtml(audioThenVideo, pageUrl))
+
+        val videoResourceSplit = """
+            <script>window.__APOLLO_STATE__ = {
+              "defaultClient": {
+                "VisionVideoDetailPhoto:3xsplit01": {
+                  "id": "3xsplit01",
+                  "videoResource": {
+                    "json": {
+                      "h264": {
+                        "adaptationSet": [
+                          {"representation": [{"mimeType": "video/mp4", "url": "https://txmov2.a.kwaicdn.com/upic/h264_video.mp4", "maxBitrate": 2500000}]},
+                          {"representation": [{"mimeType": "audio/mp4", "url": "https://txmov2.a.kwaicdn.com/upic/h264_audio.mp4", "maxBitrate": 96000}]}
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            };</script>
+        """.trimIndent()
+        assertNull(KuaishouExtractor.parseShareHtml(videoResourceSplit, pageUrl))
+
+        // When short-video page only has split DASH, extract falls back to v.m.chenzhongtech.com/fw/photo/{id}
+        val muxedShareHtml = """
+            <script>window.INIT_STATE = {
+              "photo": {
+                "photoId": "3xsplit01",
+                "caption": "分享页完整流",
+                "mainMvUrls": [{"url": "https://txmov2.a.kwaicdn.com/upic/muxed_share.mp4"}]
+              }
+            };</script>
+        """.trimIndent()
+        val seenUrls = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            seenUrls.add(url)
+            val body = if (url.contains("v.m.chenzhongtech.com/fw/photo/3xsplit01")) muxedShareHtml else videoThenAudio
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(body.toResponseBody()).build()
+        }.build()
+        val extracted = KuaishouExtractor.extract(pageUrl, client)
+        assertTrue(extracted is ExtractResult.Success)
+        assertEquals("https://txmov2.a.kwaicdn.com/upic/muxed_share.mp4", (extracted as ExtractResult.Success).video.directUrl)
+        assertEquals(
+            listOf(
+                "https://www.kuaishou.com/short-video/3xsplit01",
+                "https://v.m.chenzhongtech.com/fw/photo/3xsplit01",
+            ),
+            seenUrls,
+        )
+    }
+
+    @Test
     fun xianyuParsesPcItemDoH5ItemDoImageOnlyAndRisk() {
         val pcJson = JSONObject(
             """
