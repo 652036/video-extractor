@@ -89,7 +89,7 @@ object GenericHtmlExtractor {
                     )
                 }
                 if (!contentType.contains("html") && !contentType.contains("xml")) return null
-                parseHtml(HttpClients.readBoundedUtf8(resp, MAX_HTML_BYTES), resp.request.url.toString())
+                parseHtml(HttpClients.readBoundedString(resp, MAX_HTML_BYTES), resp.request.url.toString())
             }
         } catch (blocked: BlockedUrlException) {
             ExtractResult.Blocked(blocked.message ?: UrlUtils.NON_PUBLIC_HOST_ERROR)
