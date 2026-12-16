@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from ..config import MOBILE_UA, ROOT, UA
-from ..network import BlockedUrlError, enforce_playwright_route, ensure_allowed_url, policy_client
+from ..network import BlockedUrlError, configure_playwright_context, ensure_allowed_url, policy_client
 from ..media_content import media_kind
 from ..redaction import redact_exception, redact_url
 from ..urls import aweme_id_of, is_douyin
@@ -46,8 +46,9 @@ RANGE_HEADERS = {
     "Accept": "*/*",
 }
 
+CHROME_NO_SANDBOX_ENV = "VIDEO_EXTRACTOR_CHROME_NO_SANDBOX"
+
 CHROME_ARGS = [
-    "--no-sandbox",
     "--disable-dev-shm-usage",
     "--autoplay-policy=no-user-gesture-required",
     "--mute-audio",
@@ -334,12 +335,37 @@ class DouyinBrowserEngine:
             _LOCK.release()
 
 
+def _chrome_no_sandbox_enabled() -> bool:
+    return (os.environ.get(CHROME_NO_SANDBOX_ENV) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _chrome_launch_args() -> list[str]:
+    args = list(CHROME_ARGS)
+    if _chrome_no_sandbox_enabled():
+        args.append("--no-sandbox")
+    return args
+
+
 def _launch_browser(p):
+    no_sandbox = _chrome_no_sandbox_enabled()
+    args = _chrome_launch_args()
+    sandbox = not no_sandbox
     try:
-        return p.chromium.launch(channel="chrome", headless=True, args=CHROME_ARGS)
+        return p.chromium.launch(channel="chrome", headless=True, args=args, chromium_sandbox=sandbox)
     except Exception as exc:
         log.info("douyin-browser chrome channel failed: %s; trying bundled chromium", redact_exception(exc))
-        return p.chromium.launch(headless=True, args=CHROME_ARGS)
+        try:
+            return p.chromium.launch(headless=True, args=args, chromium_sandbox=sandbox)
+        except Exception as fallback_exc:
+            if not no_sandbox:
+                log.warning(
+                    "Chromium sandboxed launch failed (%s). If running in an unprivileged container "
+                    "without user namespaces or setuid sandbox support, set %s=1 to explicitly opt in "
+                    "to --no-sandbox.",
+                    redact_exception(fallback_exc),
+                    CHROME_NO_SANDBOX_ENV,
+                )
+            raise
 
 
 def _extract_locked(url: str) -> dict:
@@ -439,7 +465,7 @@ def _extract_locked(url: str) -> dict:
                     extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
                 )
                 try:
-                    mobile.route("**/*", enforce_playwright_route)
+                    configure_playwright_context(mobile)
                     mobile.add_init_script(
                         "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                     )
@@ -521,7 +547,7 @@ def _extract_locked(url: str) -> dict:
                         extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
                     )
                     try:
-                        desktop.route("**/*", enforce_playwright_route)
+                        configure_playwright_context(desktop)
                         desktop.add_init_script(
                             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                         )
