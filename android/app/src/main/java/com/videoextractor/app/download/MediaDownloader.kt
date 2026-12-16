@@ -12,6 +12,7 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.os.StatFs
 import android.provider.MediaStore
+import com.videoextractor.app.core.BlockedUrlException
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.IsoBmffValidator
 import com.videoextractor.app.core.MediaContent
@@ -40,6 +41,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.ProtocolException
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.util.concurrent.ConcurrentHashMap
@@ -81,6 +83,7 @@ internal class AndroidMediaStoreGalleryStore(private val context: Context) : Gal
 
 internal class MediaDownloaderEngine(
     internal val httpClient: OkHttpClient,
+    internal val singleStreamClient: OkHttpClient = httpClient,
     internal val cookieProvider: (String) -> String?,
     internal val availableBytesProvider: (File) -> Long,
     internal val tempDirProvider: () -> File,
@@ -106,6 +109,7 @@ object MediaDownloader {
     private const val GALLERY_SUBDIR = "VideoExtractor"
     private val CONTENT_RANGE_RE = Regex("""bytes\s+(\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE)
     private val NON_RETRYABLE_HTTP = setOf(401, 403, 404, 410, 416)
+    private const val MAX_SINGLE_STREAM_RETRIES = 2
     private val tempFileSeq = AtomicLong(0L)
     private val activeTempFiles = ConcurrentHashMap.newKeySet<String>()
     private val activePendingUris = ConcurrentHashMap.newKeySet<String>()
@@ -485,6 +489,7 @@ object MediaDownloader {
         onProgress: (DownloadState.Downloading) -> Unit,
     ): DownloadState = MediaDownloaderEngine(
         httpClient = HttpClients.downloadH1,
+        singleStreamClient = HttpClients.download,
         cookieProvider = HttpClients::webViewCookiesFor,
         availableBytesProvider = ::availableBytesAt,
         tempDirProvider = { context.cacheDir },
@@ -631,11 +636,12 @@ object MediaDownloader {
             cookieHeader = fallbackCookies,
             displayName = displayName,
             expectedTotalBytes = probeInfo.totalBytes,
-            client = engine.httpClient,
+            client = engine.singleStreamClient,
             openOutput = { engine.galleryStore.open(displayName, mimeType) },
             validateIsoBmff = engine.galleryStore::validateIsoBmff,
             markComplete = { engine.galleryStore.markComplete(it, mimeType) },
             onProgress = onProgress,
+            retryDelayMs = engine.retryDelayMs,
         )
     }
 
@@ -803,6 +809,24 @@ object MediaDownloader {
         return ParallelDownloadResult(prefix = prefix, contentType = capturedContentType.get())
     }
 
+    private fun isRetryableSingleStreamHttp(code: Int): Boolean =
+        code !in NON_RETRYABLE_HTTP && (code == 408 || code == 429 || code in 500..599)
+
+    private fun isPrematureEofProtocolException(e: ProtocolException): Boolean =
+        e.message.orEmpty().contains("unexpected end of stream", ignoreCase = true)
+
+    private fun isDiskFullError(e: Throwable): Boolean {
+        var cur: Throwable? = e
+        while (cur != null) {
+            val msg = cur.message.orEmpty()
+            if (msg.contains("ENOSPC", ignoreCase = true) || msg.contains("No space", ignoreCase = true)) {
+                return true
+            }
+            cur = cur.cause
+        }
+        return false
+    }
+
     internal suspend fun downloadSingleStreamWithTarget(
         targetUrl: String,
         headers: Map<String, String>,
@@ -814,112 +838,170 @@ object MediaDownloader {
         validateIsoBmff: (OutputTarget, Long) -> IsoBmffValidator.ValidationResult,
         markComplete: (OutputTarget) -> Unit,
         onProgress: (DownloadState.Downloading) -> Unit,
+        retryDelayMs: (Int) -> Long = { attempt -> 300L * attempt },
     ): DownloadState = withContext(Dispatchers.IO) {
-        var target: OutputTarget? = null
-        var completed = false
-        try {
-            val req = baseRequestBuilder(targetUrl, headers, cookieHeader).get().build()
-            executeCancellable(client, req) { resp ->
-                if (!resp.isSuccessful) {
-                    return@executeCancellable DownloadState.Failed("下载失败（HTTP ${resp.code}）")
-                }
-                val ct = resp.header("Content-Type")
-                if (isBadMediaContentType(ct)) {
-                    return@executeCancellable DownloadState.Failed("视频直链已失效（返回 $ct），请重新解析")
-                }
-                val body = resp.body ?: return@executeCancellable DownloadState.Failed("响应体为空")
-                val declaredLength = body.contentLength()
-                if (declaredLength > MAX_DOWNLOAD_BYTES || expectedTotalBytes > MAX_DOWNLOAD_BYTES) {
-                    return@executeCancellable DownloadState.Failed("视频超过 800 MB 下载上限")
-                }
-                val rangeHeader = resp.header("Content-Range")
-                if (!isCompleteSingleResponse(resp.code, rangeHeader, declaredLength, expectedTotalBytes)) {
-                    return@executeCancellable DownloadState.Failed("服务器只返回了部分视频内容或未提供文件大小，已停止保存，请重新解析")
-                }
-                val total = resolveExpectedTotalBytes(resp.code, rangeHeader, declaredLength, expectedTotalBytes)
-                if (total !in 1L..MAX_DOWNLOAD_BYTES) {
-                    return@executeCancellable DownloadState.Failed("无法确认视频总大小，已停止保存，请重新解析")
-                }
-                val prefix = responsePrefix(body)
-                val mediaKind = MediaContent.classify(prefix, ct)
-                if (!MediaContent.isSingleFile(mediaKind)) {
-                    return@executeCancellable DownloadState.Failed(INVALID_MEDIA_PREFIX_MSG)
-                }
-                val outTarget = openOutput()
-                    ?: return@executeCancellable DownloadState.Failed("无法创建系统相册视频文件（请检查存储权限）")
-                target = outTarget
-
-                outTarget.stream.use { os ->
-                    body.byteStream().use { input ->
-                        val buf = ByteArray(IO_BUF_SIZE)
-                        var readTotal = 0L
-                        var lastTime = System.currentTimeMillis()
-                        var lastBytes = 0L
-                        var emaSpeed = 0.0
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            if (readTotal > MAX_DOWNLOAD_BYTES - n.toLong()) {
-                                return@executeCancellable DownloadState.Failed("视频超过 800 MB 下载上限，已自动清理残余文件")
-                            }
-                            if (readTotal + n.toLong() > total) {
-                                return@executeCancellable DownloadState.Failed("下载字节数超出预期（已收 ${readTotal + n} / $total 字节），已自动清理残余文件")
-                            }
-                            os.write(buf, 0, n)
-                            readTotal += n
-                            val now = System.currentTimeMillis()
-                            val dt = now - lastTime
-                            if (dt >= 250L || readTotal >= total) {
-                                if (dt >= 250L) {
-                                    val instant = ((readTotal - lastBytes) * 1000.0) / dt
-                                    emaSpeed = if (emaSpeed <= 0.0) instant else (0.3 * instant + 0.7 * emaSpeed)
-                                    lastTime = now
-                                    lastBytes = readTotal
-                                }
-                                val progress = (readTotal.toFloat() / total.toFloat()).coerceIn(0f, 1f)
-                                onProgress(
-                                    DownloadState.Downloading(
-                                        progress = progress,
-                                        bytesRead = readTotal,
-                                        totalBytes = total,
-                                        speedBytesPerSec = emaSpeed.toLong().coerceAtLeast(0L),
-                                        threads = 1,
-                                        stage = "单线程下载中",
-                                    )
-                                )
-                            }
-                        }
-                        os.flush()
-                        if (readTotal != total) {
-                            return@executeCancellable DownloadState.Failed("下载中断（已收 $readTotal / $total 字节），已自动清理残余文件")
-                        }
-                    }
-                }
-                coroutineContext.ensureActive()
-                if (mediaKind == MediaContent.MediaKind.MP4) {
-                    val validation = validateIsoBmff(outTarget, total)
-                    if (validation is IsoBmffValidator.ValidationResult.Invalid) {
-                        return@executeCancellable DownloadState.Failed("视频文件结构不完整或已截断，已自动清理残余文件，请重试")
-                    }
-                }
-                coroutineContext.ensureActive()
-                markComplete(outTarget)
-                completed = true
-                DownloadState.Saved(displayName = displayName, uriString = outTarget.uriString)
-            }
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (e: Exception) {
+        var lastFailure = DownloadState.Failed("网络下载失败：未知错误")
+        for (attempt in 0..MAX_SINGLE_STREAM_RETRIES) {
             coroutineContext.ensureActive()
-            DownloadState.Failed("网络下载失败：${e.message ?: "未知错误"}")
-        } finally {
-            if (!completed) {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    target?.cleanup?.invoke()
+            var target: OutputTarget? = null
+            var completed = false
+            var retryFailure: DownloadState.Failed? = null
+            // Once a gallery target exists, retry only failures reading the network.
+            // Writes, flushes, closes and local validation can all throw IOException.
+            var networkIo = true
+            try {
+                val req = baseRequestBuilder(targetUrl, headers, cookieHeader).get().build()
+                val attemptResult: DownloadState? = executeCancellable(client, req) { resp ->
+                    if (!resp.isSuccessful) {
+                        val failed = DownloadState.Failed("下载失败（HTTP ${resp.code}）")
+                        if (isRetryableSingleStreamHttp(resp.code)) {
+                            retryFailure = failed
+                            return@executeCancellable null
+                        }
+                        return@executeCancellable failed
+                    }
+                    val ct = resp.header("Content-Type")
+                    if (isBadMediaContentType(ct)) {
+                        return@executeCancellable DownloadState.Failed("视频直链已失效（返回 $ct），请重新解析")
+                    }
+                    val body = resp.body ?: return@executeCancellable DownloadState.Failed("响应体为空")
+                    val declaredLength = body.contentLength()
+                    if (declaredLength > MAX_DOWNLOAD_BYTES || expectedTotalBytes > MAX_DOWNLOAD_BYTES) {
+                        return@executeCancellable DownloadState.Failed("视频超过 800 MB 下载上限")
+                    }
+                    val rangeHeader = resp.header("Content-Range")
+                    if (!isCompleteSingleResponse(resp.code, rangeHeader, declaredLength, expectedTotalBytes)) {
+                        return@executeCancellable DownloadState.Failed("服务器只返回了部分视频内容或未提供文件大小，已停止保存，请重新解析")
+                    }
+                    val total = resolveExpectedTotalBytes(resp.code, rangeHeader, declaredLength, expectedTotalBytes)
+                    if (total !in 1L..MAX_DOWNLOAD_BYTES) {
+                        return@executeCancellable DownloadState.Failed("无法确认视频总大小，已停止保存，请重新解析")
+                    }
+                    val prefix = responsePrefix(body)
+                    val mediaKind = MediaContent.classify(prefix, ct)
+                    if (!MediaContent.isSingleFile(mediaKind)) {
+                        return@executeCancellable DownloadState.Failed(INVALID_MEDIA_PREFIX_MSG)
+                    }
+                    val outTarget = try {
+                        openOutput()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        coroutineContext.ensureActive()
+                        null
+                    } ?: return@executeCancellable DownloadState.Failed("无法创建系统相册视频文件（请检查存储权限）")
+                    target = outTarget
+                    networkIo = false
+
+                    outTarget.stream.use { os ->
+                        body.byteStream().use { input ->
+                            val buf = ByteArray(IO_BUF_SIZE)
+                            var readTotal = 0L
+                            var lastTime = System.currentTimeMillis()
+                            var lastBytes = 0L
+                            var emaSpeed = 0.0
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                networkIo = true
+                                val n = input.read(buf)
+                                networkIo = false
+                                if (n <= 0) break
+                                if (readTotal > MAX_DOWNLOAD_BYTES - n.toLong()) {
+                                    return@executeCancellable DownloadState.Failed("视频超过 800 MB 下载上限，已自动清理残余文件")
+                                }
+                                if (readTotal + n.toLong() > total) {
+                                    return@executeCancellable DownloadState.Failed("下载字节数超出预期（已收 ${readTotal + n} / $total 字节），已自动清理残余文件")
+                                }
+                                os.write(buf, 0, n)
+                                readTotal += n
+                                val now = System.currentTimeMillis()
+                                val dt = now - lastTime
+                                if (dt >= 250L || readTotal >= total) {
+                                    if (dt >= 250L) {
+                                        val instant = ((readTotal - lastBytes) * 1000.0) / dt
+                                        emaSpeed = if (emaSpeed <= 0.0) instant else (0.3 * instant + 0.7 * emaSpeed)
+                                        lastTime = now
+                                        lastBytes = readTotal
+                                    }
+                                    val progress = (readTotal.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                                    onProgress(
+                                        DownloadState.Downloading(
+                                            progress = progress,
+                                            bytesRead = readTotal,
+                                            totalBytes = total,
+                                            speedBytesPerSec = emaSpeed.toLong().coerceAtLeast(0L),
+                                            threads = 1,
+                                            stage = "单线程下载中",
+                                        )
+                                    )
+                                }
+                            }
+                            os.flush()
+                            if (readTotal != total) {
+                                retryFailure = DownloadState.Failed("下载中断（已收 $readTotal / $total 字节），已自动清理残余文件")
+                                return@executeCancellable null
+                            }
+                        }
+                    }
+                    coroutineContext.ensureActive()
+                    if (mediaKind == MediaContent.MediaKind.MP4) {
+                        val validation = validateIsoBmff(outTarget, total)
+                        if (validation is IsoBmffValidator.ValidationResult.Invalid) {
+                            return@executeCancellable DownloadState.Failed("视频文件结构不完整或已截断，已自动清理残余文件，请重试")
+                        }
+                    }
+                    coroutineContext.ensureActive()
+                    try {
+                        markComplete(outTarget)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        coroutineContext.ensureActive()
+                        return@executeCancellable DownloadState.Failed("网络下载失败：${e.message ?: "未知错误"}")
+                    }
+                    completed = true
+                    DownloadState.Saved(displayName = displayName, uriString = outTarget.uriString)
                 }
+                if (attemptResult != null) {
+                    return@withContext attemptResult
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: BlockedUrlException) {
+                coroutineContext.ensureActive()
+                return@withContext DownloadState.Failed("网络下载失败：${e.message ?: "未知错误"}")
+            } catch (e: ProtocolException) {
+                coroutineContext.ensureActive()
+                if (!networkIo || !isPrematureEofProtocolException(e)) {
+                    return@withContext DownloadState.Failed("网络下载失败：${e.message ?: "未知错误"}")
+                }
+                retryFailure = DownloadState.Failed("网络下载失败：${e.message ?: "未知错误"}")
+            } catch (e: IOException) {
+                coroutineContext.ensureActive()
+                if (!networkIo || isDiskFullError(e)) {
+                    return@withContext DownloadState.Failed("保存视频失败：${e.message ?: "未知错误"}")
+                }
+                if (e is javax.net.ssl.SSLPeerUnverifiedException || e is javax.net.ssl.SSLHandshakeException) {
+                    return@withContext DownloadState.Failed("网络下载失败：${e.message ?: "未知错误"}")
+                }
+                retryFailure = DownloadState.Failed("网络下载失败：${e.message ?: "未知错误"}")
+            } catch (e: Exception) {
+                coroutineContext.ensureActive()
+                return@withContext DownloadState.Failed("网络下载失败：${e.message ?: "未知错误"}")
+            } finally {
+                if (!completed) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        target?.cleanup?.invoke()
+                    }
+                }
+            }
+
+            lastFailure = retryFailure ?: DownloadState.Failed("网络下载失败：未知错误")
+            if (attempt < MAX_SINGLE_STREAM_RETRIES) {
+                delay(retryDelayMs(attempt + 1))
             }
         }
+        lastFailure
     }
 
     internal fun validateWrittenIsoBmff(
