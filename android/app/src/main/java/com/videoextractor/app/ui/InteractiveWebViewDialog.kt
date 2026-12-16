@@ -14,18 +14,25 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -52,6 +59,8 @@ import com.videoextractor.app.engine.DouyinExtractor
 import com.videoextractor.app.engine.ExtractionUrlPolicy
 import com.videoextractor.app.engine.ScopedWebViewBridge
 import com.videoextractor.app.engine.SniffHelper
+import com.videoextractor.app.engine.WebViewInterceptResult
+import com.videoextractor.app.engine.WebViewRequestProxy
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
 import org.json.JSONObject
@@ -62,6 +71,7 @@ import org.json.JSONTokener
  * - Lets users sign in or pass verification on their own device (cookies stay local in CookieManager).
  * - Simultaneously sniffs any loaded video stream or MTOP/_ROUTER_DATA JSON and surfaces a one-tap extract banner.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun InteractiveWebViewDialog(
@@ -72,59 +82,94 @@ fun InteractiveWebViewDialog(
     val colors = MaterialTheme.colorScheme
     var loadProgress by remember { mutableIntStateOf(0) }
     var currentTitle by remember { mutableStateOf("内置浏览器嗅探") }
+    var canGoBack by remember { mutableStateOf(false) }
     var capturedVideo by remember { mutableStateOf<ExtractedVideo?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var scopedBridgeRef by remember { mutableStateOf<ScopedWebViewBridge?>(null) }
 
     Dialog(
-        onDismissRequest = { onDismiss(false) },
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        onDismissRequest = {
+            val webView = webViewRef
+            if (webView != null && webView.canGoBack()) {
+                webView.goBack()
+                canGoBack = webView.canGoBack()
+            } else {
+                onDismiss(false)
+            }
+        },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = colors.background,
         ) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Row(
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.safeDrawing),
+            ) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(colors.surfaceContainer)
                         .padding(horizontal = 8.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    IconButton(onClick = { onDismiss(false) }) {
-                        Icon(Icons.Default.Close, contentDescription = "关闭", tint = colors.onSurface)
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        IconButton(onClick = { onDismiss(false) }) {
+                            Icon(Icons.Default.Close, contentDescription = "关闭", tint = colors.onSurface)
+                        }
+                        IconButton(
+                            onClick = {
+                                webViewRef?.let { webView ->
+                                    webView.goBack()
+                                    canGoBack = webView.canGoBack()
+                                }
+                            },
+                            enabled = canGoBack,
+                            colors = IconButtonDefaults.iconButtonColors(contentColor = colors.onSurface),
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = "返回上一页",
+                            )
+                        }
+                        IconButton(onClick = {
+                            capturedVideo = null
+                            webViewRef?.reload()
+                        }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = colors.onSurface)
+                        }
+                        TextButton(onClick = { onDismiss(true) }) {
+                            Text("重试解析", color = colors.primary, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                     Column(
                         modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 6.dp),
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        Text(
+                        SectionHeading(
                             text = currentTitle,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                             color = colors.onSurface,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = "本地登录 Cookie 仅存于本机；播放视频即可自动嗅探",
                             color = colors.onSurfaceVariant,
                             fontSize = 11.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
                         )
-                    }
-                    IconButton(onClick = {
-                        capturedVideo = null
-                        webViewRef?.reload()
-                    }) {
-                        Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = colors.onSurface)
-                    }
-                    TextButton(onClick = { onDismiss(true) }) {
-                        Text("重试解析", color = colors.primary, fontWeight = FontWeight.SemiBold)
                     }
                 }
 
@@ -190,6 +235,9 @@ fun InteractiveWebViewDialog(
                                 settings.domStorageEnabled = true
                                 settings.useWideViewPort = true
                                 settings.loadWithOverviewMode = true
+                                settings.setSupportZoom(true)
+                                settings.builtInZoomControls = true
+                                settings.displayZoomControls = false
                                 settings.mediaPlaybackRequiresUserGesture = false
                                 settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                                 settings.userAgentString = uaString
@@ -300,6 +348,7 @@ fun InteractiveWebViewDialog(
 
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                         super.onPageStarted(view, url, favicon)
+                                        canGoBack = view?.canGoBack() == true
                                         scopedBridge.onNavigationStarted()
                                         if (!UrlUtils.isHttpsUrl(url) || SniffHelper.checkWebViewUrlBlocked(url) != null) {
                                             view?.stopLoading()
@@ -310,6 +359,7 @@ fun InteractiveWebViewDialog(
 
                                     override fun onPageFinished(view: WebView?, url: String?) {
                                         super.onPageFinished(view, url)
+                                        canGoBack = view?.canGoBack() == true
                                         if (!UrlUtils.isHttpsUrl(url) || SniffHelper.checkWebViewUrlBlocked(url) != null) return
                                         runCatching { CookieManager.getInstance().flush() }
                                         scopedBridge.injectIfTrusted(view, url)
@@ -335,6 +385,15 @@ fun InteractiveWebViewDialog(
                                         }
                                     }
 
+                                    override fun doUpdateVisitedHistory(
+                                        view: WebView?,
+                                        url: String?,
+                                        isReload: Boolean,
+                                    ) {
+                                        super.doUpdateVisitedHistory(view, url, isReload)
+                                        canGoBack = view?.canGoBack() == true
+                                    }
+
                                     override fun onRenderProcessGone(
                                         view: WebView?,
                                         detail: RenderProcessGoneDetail?,
@@ -347,21 +406,27 @@ fun InteractiveWebViewDialog(
                                         request: WebResourceRequest?,
                                     ): WebResourceResponse? {
                                         val reqUrl = request?.url?.toString()
-                                        val scheme = request?.url?.scheme?.lowercase().orEmpty()
-                                        if (!reqUrl.isNullOrBlank() && SniffHelper.checkWebViewUrlBlocked(reqUrl) != null) {
-                                            view?.let { blockedView -> blockedView.post { blockedView.stopLoading() } }
-                                            return SniffHelper.blockedWebResponse()
+                                        val result = WebViewRequestProxy.interceptRequest(request = request)
+                                        return when (result) {
+                                            is WebViewInterceptResult.Blocked -> {
+                                                if (result.stopNavigation) {
+                                                    view?.let { blockedView -> blockedView.post { blockedView.stopLoading() } }
+                                                }
+                                                result.toWebResourceResponse()
+                                            }
+                                            is WebViewInterceptResult.Proxied -> {
+                                                if (!reqUrl.isNullOrBlank() &&
+                                                    !SniffHelper.requiresStructuredTarget(initialUrl) &&
+                                                    SniffHelper.looksLikeMediaUrl(reqUrl)
+                                                ) {
+                                                    val ref = request.requestHeaders?.get("Referer")
+                                                    recordVideo(reqUrl, "browser-sniff", refererOverride = ref)
+                                                }
+                                                result.toWebResourceResponse()
+                                            }
+                                            is WebViewInterceptResult.NetworkError -> result.toWebResourceResponse()
+                                            WebViewInterceptResult.AllowNative -> null
                                         }
-                                        if (scheme == "http") {
-                                            return SniffHelper.blockedWebResponse()
-                                        }
-                                        if (!SniffHelper.requiresStructuredTarget(initialUrl) &&
-                                            SniffHelper.looksLikeMediaUrl(reqUrl)
-                                        ) {
-                                            val ref = request?.requestHeaders?.get("Referer")
-                                            recordVideo(reqUrl!!, "browser-sniff", refererOverride = ref)
-                                        }
-                                        return super.shouldInterceptRequest(view, request)
                                     }
                                 }
 
