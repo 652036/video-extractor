@@ -522,7 +522,22 @@ class ParsersTest {
     }
 
     @Test
-    fun readBoundedUtf8HandlesSplitMultibyteUtf8AndGzipStreams() {
+    fun readBoundedStringHonorsCharsetAndBomWithinByteLimit() {
+        fun decode(bytes: ByteArray, limit: Long): String = Response.Builder()
+            .request(Request.Builder().url("https://example.com/charset").build())
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(bytes.toResponseBody("text/html; charset=iso-8859-1".toMediaType()))
+            .build().use { HttpClients.readBoundedString(it, limit) }
+
+        assertEquals("café", decode("cafétail".toByteArray(Charsets.ISO_8859_1), 4L))
+        // A BOM overrides the declared charset and consumes three bytes of the budget.
+        assertEquals("中", decode("\uFEFF中tail".toByteArray(Charsets.UTF_8), 6L))
+    }
+
+    @Test
+    fun readBoundedStringHandlesSplitMultibyteUtf8AndGzipStreams() {
         val dummyReq = Request.Builder().url("https://example.com/utf8").build()
 
         // "AB" (2 bytes) + "中" (3 bytes) + "🎬" (4 bytes) + "tail"
@@ -535,7 +550,7 @@ class ParsersTest {
             .body(multiByteBytes.toResponseBody("text/html; charset=utf-8".toMediaType()))
             .build().use { resp ->
                 // Cut in the middle of 3-byte '中' (bytes 2..4)
-                val decoded = HttpClients.readBoundedUtf8(resp, 4L)
+                val decoded = HttpClients.readBoundedString(resp, 4L)
                 assertTrue(decoded.startsWith("AB"))
                 assertTrue(decoded.contains('\uFFFD'))
             }
@@ -547,7 +562,7 @@ class ParsersTest {
             .message("OK")
             .body(multiByteBytes.toResponseBody("text/html; charset=utf-8".toMediaType()))
             .build().use { resp ->
-                assertEquals("", HttpClients.readBoundedUtf8(resp, 0L))
+                assertEquals("", HttpClients.readBoundedString(resp, 0L))
             }
 
         // Gzip-compressed 128 KiB stream capped at 4,096 decompressed bytes
@@ -575,7 +590,7 @@ class ParsersTest {
             .message("OK")
             .body(countingDecompressed.buffer().asResponseBody("text/html; charset=utf-8".toMediaType(), -1L))
             .build().use { resp ->
-                val text = HttpClients.readBoundedUtf8(resp, 4_096L)
+                val text = HttpClients.readBoundedString(resp, 4_096L)
                 assertEquals(4_096, text.length)
                 assertTrue(
                     "Expected bounded decompressed read <= ${4_096L + 8_192L}, got ${decompressedBytesRead.get()}",

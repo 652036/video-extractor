@@ -865,7 +865,7 @@ object UrlUtils {
                         return resp.request.url.resolve(loc)?.takeIf { it.isHttps }?.toString()
                     }
                 }
-                val body = HttpClients.readBoundedUtf8(resp, TB_SHORT_MAX_BODY_BYTES)
+                val body = HttpClients.readBoundedString(resp, TB_SHORT_MAX_BODY_BYTES)
                 extractTbJsRedirect(body)
             }
         } catch (_: Exception) {
