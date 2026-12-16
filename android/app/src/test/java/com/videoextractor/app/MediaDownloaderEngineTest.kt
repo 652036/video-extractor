@@ -638,7 +638,12 @@ class MediaDownloaderEngineTest {
         assertEquals("Bad Content-Type must not be retried", 1, badCtGets.get())
 
         // 3. BlockedUrlException and ProtocolException fail immediately without retry
-        for (error in listOf(BlockedUrlException("blocked"), ProtocolException("bad protocol"))) {
+        for (error in listOf(
+            BlockedUrlException("blocked"),
+            ProtocolException("bad protocol"),
+            javax.net.ssl.SSLPeerUnverifiedException("unverified"),
+            javax.net.ssl.SSLHandshakeException("handshake failed"),
+        )) {
             val attempts = AtomicInteger(0)
             val failingClient = client.newBuilder()
                 .addInterceptor {
@@ -663,46 +668,48 @@ class MediaDownloaderEngineTest {
             assertEquals("${error.javaClass.simpleName} must not be retried", 1, attempts.get())
         }
 
-        // 4. Disk-full ENOSPC fails immediately without retry and cleans up target
-        val enospcGets = AtomicInteger(0)
-        val enospcCleaned = AtomicBoolean(false)
-        server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse {
-                enospcGets.incrementAndGet()
-                return MockResponse()
-                    .setResponseCode(200)
-                    .addHeader("Content-Type", "video/mp4")
-                    .addHeader("Content-Length", payload.size.toString())
-                    .setBody(Buffer().write(payload))
+        // 4. Storage errors are not transient network failures, even without ENOSPC.
+        for (writeError in listOf("write failed: ENOSPC (No space left on device)", "EACCES", "EIO")) {
+            val writeGets = AtomicInteger(0)
+            val writeCleaned = AtomicBoolean(false)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    writeGets.incrementAndGet()
+                    return MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "video/mp4")
+                        .addHeader("Content-Length", payload.size.toString())
+                        .setBody(Buffer().write(payload))
+                }
             }
+            val writeState = MediaDownloader.downloadSingleStreamWithTarget(
+                targetUrl = server.url("/enospc.mp4").toString(),
+                headers = emptyMap(),
+                cookieHeader = null,
+                displayName = "enospc.mp4",
+                expectedTotalBytes = payload.size.toLong(),
+                client = client,
+                openOutput = {
+                    MediaDownloader.OutputTarget(
+                        stream = object : OutputStream() {
+                            override fun write(b: Int) {
+                                throw IOException(writeError)
+                            }
+                        },
+                        uri = null,
+                        uriString = "content://fake.mediastore/video/enospc",
+                        cleanup = { writeCleaned.set(true) },
+                    )
+                },
+                validateIsoBmff = { _, _ -> IsoBmffValidator.ValidationResult.Valid },
+                markComplete = {},
+                onProgress = {},
+                retryDelayMs = { retryCalls.incrementAndGet(); 0L },
+            )
+            assertTrue("Expected Failed for $writeError, got $writeState", writeState is DownloadState.Failed)
+            assertEquals("$writeError must not be retried", 1, writeGets.get())
+            assertTrue("$writeError target must be cleaned up", writeCleaned.get())
         }
-        val enospcState = MediaDownloader.downloadSingleStreamWithTarget(
-            targetUrl = server.url("/enospc.mp4").toString(),
-            headers = emptyMap(),
-            cookieHeader = null,
-            displayName = "enospc.mp4",
-            expectedTotalBytes = payload.size.toLong(),
-            client = client,
-            openOutput = {
-                MediaDownloader.OutputTarget(
-                    stream = object : OutputStream() {
-                        override fun write(b: Int) {
-                            throw IOException("write failed: ENOSPC (No space left on device)")
-                        }
-                    },
-                    uri = null,
-                    uriString = "content://fake.mediastore/video/enospc",
-                    cleanup = { enospcCleaned.set(true) },
-                )
-            },
-            validateIsoBmff = { _, _ -> IsoBmffValidator.ValidationResult.Valid },
-            markComplete = {},
-            onProgress = {},
-            retryDelayMs = { retryCalls.incrementAndGet(); 0L },
-        )
-        assertTrue("Expected Failed for ENOSPC, got $enospcState", enospcState is DownloadState.Failed)
-        assertEquals("ENOSPC must not be retried", 1, enospcGets.get())
-        assertTrue("ENOSPC target must be cleaned up", enospcCleaned.get())
         assertEquals("Non-retryable errors must never invoke retryDelayMs", 0, retryCalls.get())
     }
 

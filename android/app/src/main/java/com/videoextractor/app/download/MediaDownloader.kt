@@ -810,6 +810,9 @@ object MediaDownloader {
             var target: OutputTarget? = null
             var completed = false
             var retryFailure: DownloadState.Failed? = null
+            // Once a gallery target exists, retry only failures reading the network.
+            // Writes, flushes, closes and local validation can all throw IOException.
+            var networkIo = true
             try {
                 val req = baseRequestBuilder(targetUrl, headers, cookieHeader).get().build()
                 val attemptResult: DownloadState? = executeCancellable(client, req) { resp ->
@@ -852,6 +855,7 @@ object MediaDownloader {
                         null
                     } ?: return@executeCancellable DownloadState.Failed("无法创建系统相册视频文件（请检查存储权限）")
                     target = outTarget
+                    networkIo = false
 
                     outTarget.stream.use { os ->
                         body.byteStream().use { input ->
@@ -862,7 +866,9 @@ object MediaDownloader {
                             var emaSpeed = 0.0
                             while (true) {
                                 coroutineContext.ensureActive()
+                                networkIo = true
                                 val n = input.read(buf)
+                                networkIo = false
                                 if (n <= 0) break
                                 if (readTotal > MAX_DOWNLOAD_BYTES - n.toLong()) {
                                     return@executeCancellable DownloadState.Failed("视频超过 800 MB 下载上限，已自动清理残余文件")
@@ -930,13 +936,16 @@ object MediaDownloader {
                 return@withContext DownloadState.Failed("网络下载失败：${e.message ?: "未知错误"}")
             } catch (e: ProtocolException) {
                 coroutineContext.ensureActive()
-                if (!isPrematureEofProtocolException(e)) {
+                if (!networkIo || !isPrematureEofProtocolException(e)) {
                     return@withContext DownloadState.Failed("网络下载失败：${e.message ?: "未知错误"}")
                 }
                 retryFailure = DownloadState.Failed("网络下载失败：${e.message ?: "未知错误"}")
             } catch (e: IOException) {
                 coroutineContext.ensureActive()
-                if (isDiskFullError(e)) {
+                if (!networkIo || isDiskFullError(e)) {
+                    return@withContext DownloadState.Failed("保存视频失败：${e.message ?: "未知错误"}")
+                }
+                if (e is javax.net.ssl.SSLPeerUnverifiedException || e is javax.net.ssl.SSLHandshakeException) {
                     return@withContext DownloadState.Failed("网络下载失败：${e.message ?: "未知错误"}")
                 }
                 retryFailure = DownloadState.Failed("网络下载失败：${e.message ?: "未知错误"}")
