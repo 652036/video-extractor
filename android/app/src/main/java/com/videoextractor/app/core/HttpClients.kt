@@ -2,10 +2,13 @@ package com.videoextractor.app.core
 
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.RouteInfo
 import android.webkit.CookieManager
 import com.videoextractor.app.BuildConfig
+import okhttp3.Call
 import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -95,24 +98,190 @@ object HttpClients {
         "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 " +
             "(KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
 
+    private data class NetworkSnapshot(
+        val network: Network? = null,
+        val isVpn: Boolean = false,
+        val routes: List<RouteInfo> = emptyList(),
+    )
+
+    private data class ActiveVpnState(
+        val network: Network?,
+        val isVpn: Boolean,
+        val useSnapshot: Boolean,
+    )
+
     private val systemClients = NetworkClients()
     @Volatile private var connectivity: ConnectivityManager? = null
+    @Volatile private var networkSnapshot = NetworkSnapshot()
+    @Volatile private var networkCallbackRegistered = false
+    @Volatile private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var vpnClients: Pair<Network, NetworkClients>? = null
 
     internal fun initializeNetworkSelection(context: Context) {
-        connectivity = context.getSystemService(ConnectivityManager::class.java)
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+        var previousManager: ConnectivityManager? = null
+        var previousCallback: ConnectivityManager.NetworkCallback? = null
+        var retired: NetworkClients? = null
+        synchronized(this) {
+            previousManager = connectivity
+            previousCallback = networkCallback
+            retired = vpnClients?.second
+            vpnClients = null
+            connectivity = manager
+            networkCallback = null
+            networkCallbackRegistered = false
+            networkSnapshot = NetworkSnapshot()
+        }
+        if (previousManager != null && previousCallback != null) {
+            runCatching { previousManager!!.unregisterNetworkCallback(previousCallback!!) }
+        }
+        retired?.close()
+        if (manager == null) return
+
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                var staleClients: NetworkClients? = null
+                synchronized(this@HttpClients) {
+                    if (networkCallback !== this) return
+                    if (networkSnapshot.network != network) {
+                        networkSnapshot = NetworkSnapshot(network = network, isVpn = false, routes = emptyList())
+                        if (vpnClients?.first != network) {
+                            staleClients = vpnClients?.second
+                            vpnClients = null
+                        }
+                    }
+                }
+                staleClients?.close()
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                val isVpn = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                var staleClients: NetworkClients? = null
+                synchronized(this@HttpClients) {
+                    if (networkCallback !== this) return
+                    val current = networkSnapshot
+                    if (current.network != null && current.network != network) return
+                    if (isVpn) {
+                        networkSnapshot = NetworkSnapshot(
+                            network = network,
+                            isVpn = true,
+                            routes = if (current.network == network) current.routes else emptyList(),
+                        )
+                    } else {
+                        networkSnapshot = NetworkSnapshot(network = network, isVpn = false, routes = emptyList())
+                        if (vpnClients != null) {
+                            staleClients = vpnClients?.second
+                            vpnClients = null
+                        }
+                    }
+                }
+                staleClients?.close()
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                val routes = linkProperties.routes.toList()
+                synchronized(this@HttpClients) {
+                    if (networkCallback !== this) return
+                    val current = networkSnapshot
+                    if (current.network != null && current.network != network) return
+                    networkSnapshot = NetworkSnapshot(
+                        network = network,
+                        isVpn = if (current.network == network) current.isVpn else false,
+                        routes = routes,
+                    )
+                }
+            }
+
+            override fun onLost(network: Network) {
+                var staleClients: NetworkClients? = null
+                synchronized(this@HttpClients) {
+                    if (networkCallback !== this) return
+                    if (networkSnapshot.network == network) {
+                        networkSnapshot = NetworkSnapshot()
+                    }
+                    if (vpnClients?.first == network) {
+                        staleClients = vpnClients?.second
+                        vpnClients = null
+                    }
+                }
+                staleClients?.close()
+            }
+        }
+
+        synchronized(this) {
+            networkCallback = callback
+        }
+        val registered = try {
+            manager.registerDefaultNetworkCallback(callback)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+        synchronized(this) {
+            if (networkCallback === callback) {
+                if (registered) {
+                    networkCallbackRegistered = true
+                } else {
+                    networkCallback = null
+                    networkCallbackRegistered = false
+                    networkSnapshot = NetworkSnapshot()
+                }
+            }
+        }
+    }
+
+    private fun currentVpnState(): ActiveVpnState {
+        if (networkCallbackRegistered) {
+            val snapshot = networkSnapshot
+            return ActiveVpnState(snapshot.network, snapshot.isVpn, useSnapshot = true)
+        }
+        val manager = connectivity ?: return ActiveVpnState(null, isVpn = false, useSnapshot = false)
+        val network = manager.activeNetwork
+        return ActiveVpnState(network, network != null && manager.isVpn(network), useSnapshot = false)
     }
 
     private fun selectClients(): NetworkClients {
-        val manager = connectivity ?: return systemClients
-        val network = manager.activeNetwork
-        if (network == null || !manager.isVpn(network)) return systemClients
-        vpnClients?.let { (bound, clients) -> if (bound == network) return clients }
-        return synchronized(this) {
-            vpnClients?.takeIf { it.first == network }?.second ?: NetworkClients(network, manager).also {
-                vpnClients = network to it
+        val state = currentVpnState()
+        if (state.network == null || !state.isVpn) {
+            val retired = if (vpnClients != null) {
+                synchronized(this) {
+                    val latest = currentVpnState()
+                    if (latest.network == null || !latest.isVpn) {
+                        vpnClients?.second.also { vpnClients = null }
+                    } else {
+                        null
+                    }
+                }
+            } else {
+                null
+            }
+            retired?.close()
+            return systemClients
+        }
+        vpnClients?.let { (bound, clients) -> if (bound == state.network) return clients }
+        var retired: NetworkClients? = null
+        val selected = synchronized(this) {
+            val latest = currentVpnState()
+            if (latest.network == null || !latest.isVpn) {
+                retired = vpnClients?.second
+                vpnClients = null
+                systemClients
+            } else {
+                val target = latest.network
+                vpnClients?.takeIf { it.first == target }?.second ?: run {
+                    retired = vpnClients?.second
+                    val clients = if (latest.useSnapshot) {
+                        NetworkClients(network = target, snapshotProvider = { networkSnapshot })
+                    } else {
+                        NetworkClients(network = target, manager = connectivity)
+                    }
+                    vpnClients = target to clients
+                    clients
+                }
             }
         }
+        retired?.close()
+        return selected
     }
 
     val default: OkHttpClient get() = selectClients().default
@@ -137,15 +306,46 @@ object HttpClients {
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    private class NetworkClients(network: Network? = null, manager: ConnectivityManager? = null) {
-        private val dns = if (network != null && manager != null) {
+    internal fun playbackCallFactory(mediaUrl: String): Call.Factory =
+        playbackCallFactory(mediaUrl, ::playback)
+
+    internal fun playbackCallFactory(
+        mediaUrl: String,
+        clientFactory: (String) -> OkHttpClient,
+    ): Call.Factory = object : Call.Factory {
+        private var client: OkHttpClient? = null
+
+        @Synchronized
+        override fun newCall(request: Request): Call {
+            // A player can outlive the VPN that supplied its first segment. Reuse a
+            // derived client only while its dispatcher belongs to the active network.
+            val active = default
+            val selected = client?.takeIf { it.dispatcher === active.dispatcher }
+                ?: clientFactory(mediaUrl).also { client = it }
+            return selected.newCall(request)
+        }
+    }
+
+    private class NetworkClients(
+        network: Network? = null,
+        manager: ConnectivityManager? = null,
+        snapshotProvider: (() -> NetworkSnapshot)? = null,
+    ) {
+        private val dns = if (network != null && (snapshotProvider != null || manager != null)) {
             val networkDns = object : Dns {
                 override fun lookup(hostname: String): List<InetAddress> =
                     network.getAllByName(hostname).toList()
             }
             PublicOnlyDns(networkDns) { address ->
-                manager.activeNetwork == network && manager.isVpn(network) &&
-                    manager.getLinkProperties(network)?.routes?.any { it.matches(address) } == true
+                if (snapshotProvider != null) {
+                    val snapshot = snapshotProvider()
+                    snapshot.network == network && snapshot.isVpn &&
+                        snapshot.routes.any { it.matches(address) }
+                } else {
+                    manager != null &&
+                        manager.activeNetwork == network && manager.isVpn(network) &&
+                        manager.getLinkProperties(network)?.routes?.any { it.matches(address) } == true
+                }
             }
         } else {
             PublicOnlyDns()
@@ -162,12 +362,13 @@ object HttpClients {
             .followRedirects(false)
             .followSslRedirects(false)
 
-        val default: OkHttpClient by lazy {
+        private val defaultLazy: Lazy<OkHttpClient> = lazy {
             builder().connectTimeout(12, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
                 .writeTimeout(15, TimeUnit.SECONDS)
                 .build()
         }
+        val default: OkHttpClient get() = defaultLazy.value
 
         val webViewProxy: OkHttpClient by lazy {
             default.newBuilder()
@@ -186,14 +387,26 @@ object HttpClients {
             .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
             .connectTimeout(15, TimeUnit.SECONDS)
 
-        val download: OkHttpClient by lazy {
+        private val downloadLazy: Lazy<OkHttpClient> = lazy {
             downloadBuilder().readTimeout(120, TimeUnit.SECONDS).build()
         }
+        val download: OkHttpClient get() = downloadLazy.value
 
         // Keep parallel range workers on separate connections for CDNs that throttle per TCP socket.
-        val downloadH1: OkHttpClient by lazy {
+        private val downloadH1Lazy: Lazy<OkHttpClient> = lazy {
             downloadBuilder().protocols(listOf(okhttp3.Protocol.HTTP_1_1))
                 .readTimeout(25, TimeUnit.SECONDS).build()
+        }
+        val downloadH1: OkHttpClient get() = downloadH1Lazy.value
+
+        fun close() {
+            for (clientLazy in arrayOf(defaultLazy, downloadLazy, downloadH1Lazy)) {
+                if (clientLazy.isInitialized()) {
+                    val client = clientLazy.value
+                    client.connectionPool.evictAll()
+                    client.dispatcher.executorService.shutdown()
+                }
+            }
         }
     }
 
