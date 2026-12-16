@@ -111,9 +111,12 @@ def test_spawn_propagates_helper_error_and_releases_slot():
 def test_spawn_without_result_reports_exit_code_and_releases_slot(exit_code):
     worker = ProcessWork(1)
 
-    with pytest.raises(RuntimeError, match=rf"helper exited without a result \({exit_code}\)"):
-        asyncio.run(worker.run(_exit_without_result, exit_code, timeout=10))
+    async def scenario():
+        with pytest.raises(RuntimeError, match=rf"helper exited without a result \({exit_code}\)"):
+            await worker.run(_exit_without_result, exit_code, timeout=10)
+        await worker.wait_reaped()
 
+    asyncio.run(scenario())
     assert worker._limiter.active == 0
 
 
@@ -128,6 +131,7 @@ def test_cancellation_terminates_child_and_releases_slot():
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+        await worker.wait_reaped()
 
     asyncio.run(cancel_running_worker())
 
@@ -139,7 +143,12 @@ def test_spawn_returns_result_and_cleans_up_lingering_non_daemon_thread():
     worker = ProcessWork(1)
     existing_children = {child.pid for child in multiprocessing.active_children()}
 
-    result = asyncio.run(worker.run(_return_with_lingering_thread, timeout=5))
+    async def scenario():
+        result = await worker.run(_return_with_lingering_thread, timeout=5)
+        await worker.wait_reaped()
+        return result
+
+    result = asyncio.run(scenario())
 
     assert result["ok"] is True
     assert result["worker_pid"] != os.getpid()
@@ -182,6 +191,7 @@ def test_dirty_worker_is_recycled_and_next_call_gets_fresh_pid():
             result = await worker.run(_return_with_lingering_thread, timeout=5)
             assert result == {"ok": True, "worker_pid": pid1}
             assert len(worker._idle) == 0
+            await worker.wait_reaped()
             assert {child.pid for child in multiprocessing.active_children()} <= existing_children
 
             pid2 = await worker.run(_worker_pid, timeout=10)
@@ -226,6 +236,7 @@ def test_timeout_hard_kills_process_group_and_releases_slot(tmp_path):
         await worker.run(_worker_pid, timeout=10)
         with pytest.raises(asyncio.TimeoutError):
             await worker.run(_spawn_grandchild_and_sleep, str(pid_file), timeout=0.6)
+        await worker.wait_reaped()
 
     asyncio.run(scenario())
 
@@ -305,7 +316,12 @@ def test_result_survives_eof_and_process_exit(exit_with_result):
     context = _ScriptedContext(exit_with_result=exit_with_result)
     worker._context = context
 
-    assert asyncio.run(worker.run(_return_value, timeout=1)) == {"ok": True}
+    async def scenario():
+        result = await worker.run(_return_value, timeout=1)
+        await worker.wait_reaped()
+        return result
+
+    assert asyncio.run(scenario()) == {"ok": True}
     assert context.joined
     assert context.closed
     assert worker._limiter.active == 0
@@ -320,16 +336,21 @@ def test_result_and_eof_return_after_terminating_a_still_running_helper(monkeypa
     worker._context = context
     terminated = []
 
-    async def terminate(process, group_ready):
+    def terminate(process, group_ready):
         assert process is context.process
         assert group_ready is True
         assert worker._limiter.active == 1
         assert not context.closed
         terminated.append(process.pid)
 
-    monkeypatch.setattr("app.resources._terminate_process", terminate)
+    monkeypatch.setattr("app.resources._terminate_process_sync", terminate)
 
-    assert asyncio.run(worker.run(_return_value, timeout=0.5)) == {"ok": True}
+    async def scenario():
+        result = await worker.run(_return_value, timeout=0.5)
+        await worker.wait_reaped()
+        return result
+
+    assert asyncio.run(scenario()) == {"ok": True}
 
     assert terminated == [123]
     assert not context.joined
@@ -342,8 +363,8 @@ def test_blocked_result_frame_remains_interruptible(monkeypatch, stop):
     worker = ProcessWork(1)
     entered_read = threading.Event()
     release_read = threading.Event()
-    cleanup_started = asyncio.Event()
-    finish_cleanup = asyncio.Event()
+    cleanup_started = threading.Event()
+    finish_cleanup = threading.Event()
 
     class PartialResultContext(_ScriptedContext):
         def recv(self):
@@ -358,17 +379,17 @@ def test_blocked_result_frame_remains_interruptible(monkeypatch, stop):
     context.process.pid = 123
     worker._context = context
 
-    async def terminate(process, group_ready):
+    def terminate(process, group_ready):
         assert process is context.process
         assert group_ready
         assert worker._limiter.active == 1
         if stop == "cancel":
             cleanup_started.set()
-            await finish_cleanup.wait()
+            assert finish_cleanup.wait(3), "test did not release background reaper"
         process.exitcode = -1
         release_read.set()
 
-    monkeypatch.setattr("app.resources._terminate_process", terminate)
+    monkeypatch.setattr("app.resources._terminate_process_sync", terminate)
 
     async def scenario():
         request = asyncio.create_task(worker.run(_return_value, timeout=0.4 if stop == "timeout" else 5))
@@ -377,16 +398,19 @@ def test_blocked_result_frame_remains_interruptible(monkeypatch, stop):
             await worker.close()
             with pytest.raises(RuntimeError, match="helper exited without a result"):
                 await request
+            await worker.wait_reaped()
         elif stop == "cancel":
             request.cancel()
-            await asyncio.wait_for(cleanup_started.wait(), timeout=1)
-            request.cancel()
-            finish_cleanup.set()
             with pytest.raises(asyncio.CancelledError):
                 await request
+            assert await asyncio.to_thread(cleanup_started.wait, 1), "background reaper did not start"
+            assert worker._limiter.active == 1
+            finish_cleanup.set()
+            await worker.wait_reaped()
         else:
             with pytest.raises(asyncio.TimeoutError):
                 await request
+            await worker.wait_reaped()
 
     asyncio.run(scenario())
     assert context.closed
@@ -489,3 +513,45 @@ def test_download_bypasses_worker_for_cached_file_and_falls_back_when_missing(tm
         assert fallback_resp.status_code == 200
         assert fallback_resp.content == payload
         assert len(calls) == 1
+
+
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "timed-out"])
+def test_queued_worker_start_does_not_leak_capacity(cancel):
+    """With no free executor threads, even a queued spawn must release its lease."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    async def exercise():
+        pool = ProcessWork(1)
+        loop = asyncio.get_running_loop()
+        default = ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(default)
+        gate = threading.Event()
+        # Saturate the loop's executor and the pool's I/O thread before submitting.
+        blockers = [executor.submit(gate.wait, 5) for executor in (default, pool._io_executor)]
+        job = asyncio.create_task(pool.run(_return_value, 1, timeout=1 if cancel else 0.05))
+        try:
+            await asyncio.sleep(0)
+            assert pool._limiter.active == 1
+            if cancel:
+                job.cancel()
+            with pytest.raises(asyncio.CancelledError if cancel else asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(job), 0.8)
+            assert job.done(), "timeout must include time queued to start"
+            await asyncio.wait_for(pool.wait_reaped(), 0.8)
+            assert pool._limiter.active == 0
+            assert not pool._workers
+        finally:
+            gate.set()
+            if not job.done():
+                job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+            for task in blockers:
+                task.result(timeout=1)
+            # Unblock a stuck reaper on pre-fix code so a regression cannot hang pytest.
+            with pool._idle_lock:
+                for worker in pool._workers:
+                    if worker.start_done is not None:
+                        worker.start_done.set()
+            await pool.close()
+
+    asyncio.run(exercise())

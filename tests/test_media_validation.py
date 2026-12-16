@@ -1,5 +1,6 @@
 """Regression fixtures use synthetic media and in-memory transports only."""
 
+import asyncio
 import json
 
 import httpx
@@ -511,3 +512,29 @@ def test_download_does_not_publish_html_manifest_or_partial_file(monkeypatch, tm
     with cookie_scope(CookieOpts()):
         assert download._http_download("https://media.test/video.mp4", target) is None
     assert not target.exists() and not target.with_suffix(".mp4.part").exists()
+
+
+def test_async_distinct_preview_timeout_does_not_block_or_lose_download(monkeypatch):
+    direct = "https://media.test/video.mp4"
+    preview = "https://media.test/preview.mp4"
+    seen = []
+
+    async def fake_probe(url, page_url, headers):
+        seen.append(url)
+        if url == preview:
+            raise TimeoutError
+        return {"kind": "mp4"}
+
+    def never_sync(*args):
+        pytest.fail("the asynchronous validator must not block on a synchronous probe")
+
+    monkeypatch.setattr(media_validation, "_probe_async", fake_probe)
+    monkeypatch.setattr(media_validation, "_probe", never_sync)
+    checked = asyncio.run(media_validation.validate_result_async(result(
+        extractor="yt-dlp", needs_merge=False, direct_url=direct, preview_direct_url=preview,
+        preview_http_headers={"X-Probe-Role": "preview"},
+    )))
+    assert seen == [direct, preview]
+    assert checked["ok"] and checked["direct_url"] == direct
+    assert not checked["preview_available"] and checked["preview_direct_url"] is None
+    assert not checked["preview_http_headers"]
