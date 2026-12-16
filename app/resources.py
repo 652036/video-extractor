@@ -325,7 +325,7 @@ class ProcessWork:
                 try:
                     if worker.process.pid is not None:
                         _terminate_process_sync(worker.process, worker.group_ready)
-                    else:
+                    elif worker.start_done is None:
                         worker.process.join(timeout=0.1)
                 finally:
                     try:
@@ -387,14 +387,17 @@ class ProcessWork:
         process = self._context.Process(target=_worker_loop, args=(child_conn,), daemon=False)
         start_done = threading.Event()
 
-        def _start_process() -> None:
-            try:
-                process.start()
-            finally:
-                start_done.set()
-
+        # A queued callable may be cancelled without ever running. Signal the
+        # reaper from the concurrent future, not from inside process.start().
         try:
-            await asyncio.to_thread(_start_process)
+            start = self._io_executor.submit(process.start)
+        except BaseException:
+            parent_conn.close()
+            child_conn.close()
+            raise
+        start.add_done_callback(lambda _: start_done.set())
+        try:
+            await asyncio.wait_for(asyncio.wrap_future(start), deadline - time.monotonic())
         except BaseException:
             if start_done.is_set():
                 if process.pid is not None:
