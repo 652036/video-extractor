@@ -82,13 +82,18 @@ def _lux_verified_fingerprint(path: Path | None = None) -> _LuxFingerprint | Non
     except OSError:
         return None
 
+    # A digest is only meaningful for the same file throughout verification.
+    try:
+        if before != stat_key or after != stat_key or _lux_stat_key(path.stat()) != stat_key:
+            return None
+    except OSError:
+        return None
     ok = hmac.compare_digest(digest.hexdigest(), expected)
-    if before == stat_key and after == stat_key:
-        with _LUX_CACHE_LOCK:
-            _LUX_READY_CACHE[fingerprint] = ok
-            _LUX_READY_CACHE.move_to_end(fingerprint)
-            while len(_LUX_READY_CACHE) > _LUX_CACHE_MAX:
-                _LUX_READY_CACHE.popitem(last=False)
+    with _LUX_CACHE_LOCK:
+        _LUX_READY_CACHE[fingerprint] = ok
+        _LUX_READY_CACHE.move_to_end(fingerprint)
+        while len(_LUX_READY_CACHE) > _LUX_CACHE_MAX:
+            _LUX_READY_CACHE.popitem(last=False)
     return fingerprint if ok else None
 
 
