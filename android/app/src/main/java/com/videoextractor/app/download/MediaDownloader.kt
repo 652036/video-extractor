@@ -468,8 +468,6 @@ object MediaDownloader {
             val finalUrl = resp.request.url.toString()
             val ct = resp.header("Content-Type")
             if (resp.isSuccessful && isBadMediaContentType(ct)) {
-                cancellable.close()
-                openResp = null
                 return ProbeResult(
                     ProbeInfo(
                         resolvedUrl = finalUrl,
@@ -482,8 +480,6 @@ object MediaDownloader {
             if (resp.code == 200 || resp.code == 206) {
                 val prefix = resp.body?.let(::responsePrefix) ?: byteArrayOf()
                 mediaPrefixError(prefix, ct)?.let { reason ->
-                    cancellable.close()
-                    openResp = null
                     return ProbeResult(
                         ProbeInfo(
                             resolvedUrl = finalUrl,
@@ -499,32 +495,28 @@ object MediaDownloader {
                     val range = parseContentRange(resp.header("Content-Range"))
                         ?.takeIf { it.first == 0L && it.second == minOf(MEDIA_PREFIX_BYTES - 1L, it.third - 1L) }
                     val total = range?.third ?: -1L
-                    cancellable.close()
-                    openResp = null
                     ProbeResult(ProbeInfo(resolvedUrl = finalUrl, totalBytes = total, supportsRange = total > 0L))
                 }
                 200 -> {
                     val total = resp.header("Content-Length")?.toLongOrNull() ?: -1L
                     // Server ignored Range and returned 200 -> keep open for direct single-stream reuse.
-                    openResp = null
                     ProbeResult(
                         info = ProbeInfo(resolvedUrl = finalUrl, totalBytes = total, supportsRange = false),
                         openResponse = cancellable,
-                    )
+                    ).also { openResp = null }
                 }
                 else -> {
-                    cancellable.close()
-                    openResp = null
                     ProbeResult(ProbeInfo(resolvedUrl = finalUrl, totalBytes = -1L, supportsRange = false))
                 }
             }
         } catch (ce: CancellationException) {
-            runCatching { openResp?.close() }
             throw ce
         } catch (_: Exception) {
-            runCatching { openResp?.close() }
             coroutineContext.ensureActive()
             ProbeResult(ProbeInfo(resolvedUrl = video.directUrl, totalBytes = -1L, supportsRange = false))
+        } finally {
+            // Only a successful 200 response transfers ownership to the caller.
+            openResp?.close()
         }
     }
 
