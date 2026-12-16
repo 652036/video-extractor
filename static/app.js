@@ -143,8 +143,15 @@ $("url").addEventListener("input", () => {
 $("paste").onclick = async () => {
   clearUrlError();
   try {
-    $("url").value = await navigator.clipboard.readText();
+    const text = await navigator.clipboard.readText();
+    if (!text || !text.trim()) {
+      announceStatus("info", "剪贴板为空");
+      return;
+    }
+    $("url").value = text;
+    announceStatus("ok", "已粘贴剪贴板内容");
   } catch {
+    announceStatus("error", "无法读取剪贴板，请手动粘贴");
     $("url").focus();
   }
 };
@@ -423,6 +430,10 @@ $("parse").onclick = async () => {
     hint.textContent = "";
     currentThumbnail = data.thumbnail || "";
     preview.onerror = () => {
+      const active = document.activeElement;
+      const shouldMoveFocus =
+        !result.hidden &&
+        (active === toggle || active === preview || (active && preview.contains(active)));
       preview.hidden = true;
       toggle.hidden = true;
       if (currentThumbnail) {
@@ -430,6 +441,14 @@ $("parse").onclick = async () => {
         $("thumb").hidden = false;
       }
       setLiveText(hint, "当前候选地址无法预览，可尝试下载；下载是否成功以实际结果为准");
+      if (shouldMoveFocus) {
+        const dl = $("dl");
+        if (dl && !dl.hidden) {
+          dl.focus();
+        } else {
+          $("title").focus();
+        }
+      }
     };
     if (currentThumbnail) {
       preview.poster = currentThumbnail;

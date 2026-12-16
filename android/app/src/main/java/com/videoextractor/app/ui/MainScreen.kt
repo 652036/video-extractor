@@ -51,7 +51,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -81,7 +80,6 @@ import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -105,7 +103,6 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.tracing.Trace
-import coil.ImageLoader
 import coil.compose.AsyncImage
 import com.videoextractor.app.BuildConfig
 import com.videoextractor.app.R
@@ -237,6 +234,7 @@ fun MainScreen(viewModel: ExtractorViewModel) {
             }.getOrNull()
             if (!clip.isNullOrBlank()) {
                 viewModel.onInputChanged(clip)
+                viewModel.showToast("已粘贴剪贴板内容")
             } else {
                 viewModel.showToast("剪贴板为空")
             }
@@ -406,17 +404,48 @@ internal fun MainScreenContent(
                 )
             }
 
+            val politeAnnouncement = when {
+                state.isParsing && state.stageMessage.isNotBlank() -> state.stageMessage
+                else -> when (val res = state.result) {
+                    is ExtractResult.Success -> "提取成功，${res.video.platform}，${res.video.title}"
+                    is ExtractResult.NeedsAuth -> "${res.platform} 需要登录或风控验证，${res.message}"
+                    is ExtractResult.NoVideo -> "未发现视频内容，${res.message}"
+                    else -> ""
+                }
+            }
+            val assertiveAnnouncement = if (!state.isParsing) {
+                when (val res = state.result) {
+                    is ExtractResult.Blocked -> "不支持该平台，${res.message}"
+                    is ExtractResult.Failure -> "解析未成功，${res.message}"
+                    else -> ""
+                }
+            } else {
+                ""
+            }
+
+            // Keep polite and assertive announcers persistently mounted so TalkBack announces
+            // parsing stage changes and extraction outcomes without moving focus.
+            MountedLiveAnnouncer(
+                announcement = politeAnnouncement,
+                liveRegionMode = LiveRegionMode.Polite,
+            )
+            MountedLiveAnnouncer(
+                announcement = assertiveAnnouncement,
+                liveRegionMode = LiveRegionMode.Assertive,
+            )
+
             if (state.isParsing && state.stageMessage.isNotBlank()) {
                 Spacer(modifier = Modifier.height(10.dp))
-                LinearProgressIndicator(
+                AccessibleLinearProgress(
+                    contentDescription = "视频解析进度",
+                    stateDescription = state.stageMessage,
                     modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)),
                     color = colors.primary,
                     trackColor = colors.surfaceVariant,
                 )
                 Spacer(modifier = Modifier.height(6.dp))
-                AccessibleStatusText(
+                Text(
                     text = state.stageMessage,
-                    liveRegionMode = LiveRegionMode.Polite,
                     color = colors.primary,
                     fontSize = 13.sp,
                 )
@@ -428,7 +457,7 @@ internal fun MainScreenContent(
                 Spacer(modifier = Modifier.height(16.dp))
             }
 
-            // Keep the result container wrapper mounted so TalkBack reliably announces live-region transitions.
+            // Keep the result container wrapper mounted alongside the persistent announcers.
             Box(modifier = Modifier.fillMaxWidth()) {
                 when (val res = state.result) {
                     is ExtractResult.Success -> {
@@ -450,7 +479,7 @@ internal fun MainScreenContent(
                             title = "${res.platform} 需要登录或风控验证",
                             message = res.message,
                             accentColor = colors.tertiary,
-                            liveRegionMode = LiveRegionMode.Polite,
+                            liveRegionMode = null,
                             actionLabel = "在内置浏览器打开",
                             onAction = { onOpenInteractiveBrowser(res.pageUrl) },
                         )
@@ -461,7 +490,7 @@ internal fun MainScreenContent(
                             title = "未发现视频内容",
                             message = res.message,
                             accentColor = colors.tertiary,
-                            liveRegionMode = LiveRegionMode.Polite,
+                            liveRegionMode = null,
                         )
                     }
 
@@ -470,7 +499,7 @@ internal fun MainScreenContent(
                             title = "不支持该平台",
                             message = res.message,
                             accentColor = colors.error,
-                            liveRegionMode = LiveRegionMode.Assertive,
+                            liveRegionMode = null,
                         )
                     }
 
@@ -479,7 +508,7 @@ internal fun MainScreenContent(
                             title = "解析未成功",
                             message = res.message,
                             accentColor = colors.error,
-                            liveRegionMode = LiveRegionMode.Assertive,
+                            liveRegionMode = null,
                             actionLabel = if (res.allowBrowserFallback && !res.pageUrl.isNullOrBlank()) "在内置浏览器打开嗅探" else null,
                             onAction = res.pageUrl?.takeIf { res.allowBrowserFallback }?.let { target -> { onOpenInteractiveBrowser(target) } },
                         )
@@ -506,20 +535,11 @@ internal fun ResultSuccessCard(
     onCopyDirect: () -> Unit,
     onOpenSaved: (String) -> Unit,
 ) {
-    val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     val fixture = video.isBenchmarkFixture()
     var previewTrace by remember(video.directUrl) { mutableStateOf<PreviewStartupTrace?>(null) }
     DisposableEffect(video.directUrl) {
         onDispose { previewTrace?.finish() }
-    }
-    val imageLoader = remember(context) {
-        ImageLoader.Builder(context)
-            .okHttpClient(HttpClients.default)
-            .build()
-    }
-    DisposableEffect(imageLoader) {
-        onDispose { imageLoader.shutdown() }
     }
     val openPreviewFocusRequester = remember { FocusRequester() }
     val closePreviewFocusRequester = remember { FocusRequester() }
@@ -540,17 +560,13 @@ internal fun ResultSuccessCard(
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            LiveStatusRegion(
-                liveRegionMode = LiveRegionMode.Polite,
+            Row(
                 modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = colors.primary)
-                    SectionHeading(text = "提取成功", color = colors.onBackground, fontSize = 18.sp)
-                }
+                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = colors.primary)
+                SectionHeading(text = "提取成功", color = colors.onBackground, fontSize = 18.sp)
             }
             if (previewEnabled) {
                 TextButton(
@@ -585,7 +601,6 @@ internal fun ResultSuccessCard(
                     AsyncImage(
                         model = video.thumbnailUrl,
                         contentDescription = null,
-                        imageLoader = imageLoader,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )

@@ -1,31 +1,50 @@
 package com.videoextractor.app.ui
 
-import android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-import android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
 import android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+import android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER
 import android.view.View
+import android.view.ViewGroup
 import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
 import androidx.activity.ComponentActivity
 import androidx.annotation.OptIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.DefaultTimeBar
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.R as MediaR
 import com.videoextractor.app.R
+import kotlin.math.roundToInt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
-import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -40,16 +59,15 @@ class VideoPlaybackDisplayTest {
     @get:Rule
     val composeRule = createAndroidComposeRule<ComponentActivity>()
 
-    @Test
-    @Suppress("DEPRECATION")
-    fun usesDisplayGeometryIncludingRotationAndPixelAspectRatio() {
-        assertEquals(SCREEN_ORIENTATION_SENSOR_LANDSCAPE, fullscreenOrientation(VideoSize(1920, 1080)))
-        assertEquals(SCREEN_ORIENTATION_SENSOR_PORTRAIT, fullscreenOrientation(VideoSize(1080, 1920)))
-        assertEquals(SCREEN_ORIENTATION_SENSOR_PORTRAIT, fullscreenOrientation(VideoSize(1080, 1080)))
-        assertEquals(SCREEN_ORIENTATION_SENSOR_PORTRAIT, fullscreenOrientation(VideoSize(1920, 1080, 90, 1f)))
-        assertEquals(SCREEN_ORIENTATION_SENSOR_LANDSCAPE, fullscreenOrientation(VideoSize(1080, 1920, 270, 1f)))
-        assertEquals(SCREEN_ORIENTATION_SENSOR_LANDSCAPE, fullscreenOrientation(VideoSize(720, 1080, 0, 2f)))
-        assertNull(fullscreenOrientation(VideoSize.UNKNOWN))
+    private fun hasNoLiveRegionInHierarchy(node: SemanticsNode): Boolean {
+        var current: SemanticsNode? = node
+        while (current != null) {
+            if (current.config.getOrNull(SemanticsProperties.LiveRegion) != null) {
+                return false
+            }
+            current = current.parent
+        }
+        return true
     }
 
     @Test
@@ -124,14 +142,111 @@ class VideoPlaybackDisplayTest {
     }
 
     @Test
-    fun delaysOrientationUntilMetadataAndRestoresPreviousSettingOnExit() {
+    @OptIn(UnstableApi::class)
+    fun scrubberMeets48dpTargetAndGroupsTimeViewsForTalkBack() {
+        val player = composeRule.runOnIdle { ExoPlayer.Builder(composeRule.activity).build() }
+        composeRule.setContent {
+            DisposableEffect(player) { onDispose { player.release() } }
+            VideoPlaybackDisplay(
+                player = player,
+                videoSize = VideoSize.UNKNOWN,
+                speed = 1f,
+                isFullscreen = false,
+                isTouchExplorationEnabled = false,
+                playbackError = null,
+                onSpeedChange = {},
+                onFullscreenChange = {},
+                modifier = Modifier.size(288.dp, 162.dp),
+            )
+        }
+
+        composeRule.runOnIdle {
+            val view = checkNotNull(composeRule.activity.findViewById<PlayerView>(R.id.video_player))
+            val controller = view.findViewById<View>(MediaR.id.exo_controller)
+            val density = view.resources.displayMetrics.density
+            val minTargetPx = (48f * density).roundToInt()
+
+            val scrubber = controller.findViewById<DefaultTimeBar>(MediaR.id.exo_progress)
+            assertNotNull(scrubber)
+            assertTrue(scrubber.isShown)
+            assertTrue("Expected scrubber height >= ${minTargetPx}px, got ${scrubber.height}px", scrubber.height >= minTargetPx)
+            assertEquals(minTargetPx, scrubber.layoutParams.height)
+
+            val playPause = controller.findViewById<View>(MediaR.id.exo_play_pause)
+            assertTrue(playPause.isShown)
+            assertTrue(playPause.bottom <= scrubber.top)
+
+            val timeGroup = controller.findViewById<LinearLayout>(R.id.playback_time_group)
+            assertNotNull(timeGroup)
+            assertTrue(timeGroup.isFocusable)
+            assertTrue(timeGroup.isScreenReaderFocusable)
+
+            val separator = (0 until timeGroup.childCount)
+                .map { timeGroup.getChildAt(it) }
+                .firstOrNull { it is TextView && it.id == View.NO_ID }
+            assertNotNull("Expected slash separator TextView in playback_time_group", separator)
+            assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO, separator!!.importantForAccessibility)
+            assertTrue(timeGroup.findViewById<View>(MediaR.id.exo_position) is TextView)
+            assertTrue(timeGroup.findViewById<View>(MediaR.id.exo_duration) is TextView)
+            assertEquals(3, (timeGroup as ViewGroup).childCount)
+        }
+    }
+
+    @Test
+    @OptIn(UnstableApi::class)
+    fun playbackErrorOverlayIsScrollableAt200PercentFontScaleWithIsolatedAssertiveLiveRegion() {
+        val player = composeRule.runOnIdle { ExoPlayer.Builder(composeRule.activity).build() }
         val fullscreen = mutableStateOf(true)
-        val size = mutableStateOf(VideoSize.UNKNOWN)
+        val longError = "预览加载失败 (ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)。" +
+            "当前网络环境受限或直链已过期，请检查网络连接后重试，也可以尝试重新解析或直接下载到本地保存，结果以实际下载为准。"
+
+        composeRule.setContent {
+            DisposableEffect(player) { onDispose { player.release() } }
+            val currentDensity = LocalDensity.current
+            CompositionLocalProvider(
+                LocalDensity provides Density(density = currentDensity.density, fontScale = 2f),
+            ) {
+                VideoPlaybackDisplay(
+                    player = player,
+                    videoSize = VideoSize(1920, 1080),
+                    speed = 1f,
+                    isFullscreen = fullscreen.value,
+                    isTouchExplorationEnabled = false,
+                    playbackError = longError,
+                    onSpeedChange = {},
+                    onFullscreenChange = { fullscreen.value = it },
+                    modifier = Modifier.size(288.dp, 162.dp),
+                )
+            }
+        }
+
+        composeRule.onNode(hasScrollAction())
+            .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
+
+        composeRule.onNodeWithText(longError)
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Assertive))
+
+        val exitButtonNode = composeRule.onNodeWithText("退出全屏")
+        exitButtonNode.performScrollTo().assertIsDisplayed()
+        assertTrue(
+            "Exit fullscreen button must not be inside a live region",
+            hasNoLiveRegionInHierarchy(exitButtonNode.fetchSemanticsNode()),
+        )
+
+        exitButtonNode.performClick()
+        composeRule.runOnIdle {
+            assertFalse(fullscreen.value)
+        }
+    }
+
+    @Test
+    fun fullscreenWindowLeavesActivityOrientationUnchanged() {
+        val fullscreen = mutableStateOf(true)
         composeRule.runOnIdle { composeRule.activity.requestedOrientation = SCREEN_ORIENTATION_UNSPECIFIED }
         composeRule.setContent {
             if (fullscreen.value) {
                 Dialog(onDismissRequest = { fullscreen.value = false }) {
-                    FullscreenWindow(fullscreenOrientation(size.value))
+                    FullscreenWindow()
                     Text("全屏")
                 }
             }
@@ -139,18 +254,11 @@ class VideoPlaybackDisplayTest {
 
         composeRule.runOnIdle {
             assertEquals(SCREEN_ORIENTATION_UNSPECIFIED, composeRule.activity.requestedOrientation)
-            size.value = VideoSize(1920, 1080)
-        }
-        composeRule.runOnIdle {
-            assertEquals(SCREEN_ORIENTATION_SENSOR_LANDSCAPE, composeRule.activity.requestedOrientation)
-            size.value = VideoSize(1080, 1920)
-        }
-        composeRule.runOnIdle {
-            assertEquals(SCREEN_ORIENTATION_SENSOR_PORTRAIT, composeRule.activity.requestedOrientation)
+            composeRule.activity.requestedOrientation = SCREEN_ORIENTATION_USER
             fullscreen.value = false
         }
         composeRule.runOnIdle {
-            assertEquals(SCREEN_ORIENTATION_UNSPECIFIED, composeRule.activity.requestedOrientation)
+            assertEquals(SCREEN_ORIENTATION_USER, composeRule.activity.requestedOrientation)
         }
     }
 }

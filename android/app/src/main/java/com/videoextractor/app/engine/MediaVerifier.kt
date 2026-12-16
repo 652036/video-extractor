@@ -18,8 +18,11 @@ object MediaVerifier {
         val original = checked.video
         val reddit = UrlUtils.isReddit(original.pageUrl) || UrlUtils.hostMatches(UrlUtils.hostnameOf(original.directUrl), "redd.it")
         val bilibili = UrlUtils.isBilibili(original.pageUrl) || UrlUtils.hostMatches(UrlUtils.hostnameOf(original.directUrl), "bilivideo.com")
+        val kuaishou = UrlUtils.isKuaishou(original.pageUrl)
         val video = if (original.downloadRestriction == null &&
-            ((reddit && original.engine != "reddit-json") || (bilibili && original.engine != "bilibili-api"))
+            ((reddit && original.engine != "reddit-json") ||
+                (bilibili && original.engine != "bilibili-api") ||
+                (kuaishou && original.engine != "kuaishou-share"))
         ) {
             original.copy(downloadRestriction = "浏览器捕获的地址无法确认音视频轨道完整性，当前仅供预览和复制")
         } else original
