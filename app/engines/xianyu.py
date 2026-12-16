@@ -25,7 +25,7 @@ import httpx
 
 from ..config import BROWSER_TIMEOUT, UA
 from ..cookies import cookie_jar_for_domains, cookie_jar_to_dicts, current
-from ..network import enforce_playwright_route, policy_client
+from ..network import configure_playwright_context, policy_client
 from ..redaction import redact_exception, redact_url
 from ..urls import expand_share_url, is_xianyu, xianyu_item_id_of
 from ..util import platform_of
@@ -487,7 +487,7 @@ def _extract_via_browser(item_id: str, page_url: str, user_cookies: list[dict]) 
         from playwright.sync_api import sync_playwright
     except Exception:
         return None
-    from .douyin_browser import CHROME_ARGS, IPHONE_UA, _launch_browser
+    from .douyin_browser import IPHONE_UA, _launch_browser
 
     deadline = time.monotonic() + min(BROWSER_TIMEOUT, 18.0)
     saw_auth_block = False
@@ -525,7 +525,7 @@ def _extract_via_browser(item_id: str, page_url: str, user_cookies: list[dict]) 
                             extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
                         )
                         try:
-                            ctx.route("**/*", enforce_playwright_route)
+                            configure_playwright_context(ctx)
                             ctx.add_init_script(
                                 "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                             )
