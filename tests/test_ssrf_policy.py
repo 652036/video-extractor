@@ -494,6 +494,39 @@ def test_douyin_browser_cookie_probe_uses_pinned_policy_on_each_hop(monkeypatch,
     assert calls[-1] == ("https://media.test/hop2", "browser=synthetic")
 
 
+@pytest.mark.parametrize("tail, expected", [(b"34", b"1234"), (b"345", None)])
+def test_playwright_route_bounds_stream_and_closes_response(monkeypatch, tail, expected):
+    events = []
+    closed = []
+
+    class Chunks(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"12"
+            yield tail
+            if expected is None:
+                pytest.fail("should stop at the first over-budget chunk")
+
+        def close(self):
+            closed.append(True)
+
+    def handler(request):
+        return httpx.Response(200, stream=Chunks())
+
+    monkeypatch.setattr(network, "_PW_MAX_RESPONSE_BYTES", 4)
+    monkeypatch.setattr(
+        network,
+        "policy_client",
+        lambda **kwargs: policy_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    route = SimpleNamespace(
+        abort=lambda reason: events.append(("abort", reason)),
+        fulfill=lambda **kwargs: events.append(("fulfill", kwargs["body"])),
+    )
+    enforce_playwright_route(route, SimpleNamespace(url="https://93.184.216.34/sample"))
+    assert events == ([("abort", "failed")] if expected is None else [("fulfill", expected)])
+    assert closed == [True]
+
+
 def test_enforce_playwright_route_aborts_blocked_and_fulfills_allowed_via_pinned_client(monkeypatch):
     events: list[tuple[str, object]] = []
     seen_headers: list[dict[str, str]] = []
