@@ -154,19 +154,11 @@ fun MainScreen(viewModel: ExtractorViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     DisposableEffect(lifecycleOwner, context, viewModel) {
-        var hasPaused = false
         val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_PAUSE -> hasPaused = true
-                Lifecycle.Event.ON_RESUME -> {
-                    if (hasPaused) {
-                        hasPaused = false
-                        viewModel.setDownloadNotificationsEnabled(
-                            DownloadService.areDownloadNotificationsEnabled(context),
-                        )
-                    }
-                }
-                else -> Unit
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.setDownloadNotificationsEnabled(
+                    DownloadService.areDownloadNotificationsEnabled(context),
+                )
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)

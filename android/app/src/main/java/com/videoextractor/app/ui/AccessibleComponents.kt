@@ -398,7 +398,7 @@ fun DownloadStatusSection(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         AccessibleStatusText(
-                            text = "通知权限已关闭：后台不会显示下载进度或结果通知，请在本页面查看或取消下载",
+                            text = "部分或全部下载通知已关闭，请在本页面查看进度、结果或取消下载",
                             liveRegionMode = LiveRegionMode.Polite,
                             color = colors.onTertiaryContainer,
                             fontSize = 12.sp,

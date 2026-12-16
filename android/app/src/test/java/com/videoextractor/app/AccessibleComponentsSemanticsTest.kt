@@ -289,7 +289,7 @@ class AccessibleComponentsSemanticsTest {
 
         composeRule.onNodeWithText("已开启前台保活服务：切到后台或锁屏仍会继续下载，通知栏可随时查看或取消")
             .assertIsDisplayed()
-        composeRule.onNodeWithText("通知权限已关闭：后台不会显示下载进度或结果通知，请在本页面查看或取消下载")
+        composeRule.onNodeWithText("部分或全部下载通知已关闭，请在本页面查看进度、结果或取消下载")
             .assertDoesNotExist()
         composeRule.onNodeWithText("去开启通知")
             .assertDoesNotExist()
@@ -317,7 +317,7 @@ class AccessibleComponentsSemanticsTest {
 
         composeRule.onNodeWithText("已开启前台保活服务：切到后台或锁屏仍会继续下载，通知栏可随时查看或取消")
             .assertDoesNotExist()
-        composeRule.onNodeWithText("通知权限已关闭：后台不会显示下载进度或结果通知，请在本页面查看或取消下载")
+        composeRule.onNodeWithText("部分或全部下载通知已关闭，请在本页面查看进度、结果或取消下载")
             .assertIsDisplayed()
             .assert(hasLiveRegion(LiveRegionMode.Polite))
         composeRule.onNodeWithText("去开启通知")
@@ -344,7 +344,7 @@ class AccessibleComponentsSemanticsTest {
             }
         }
 
-        composeRule.onNodeWithText("通知权限已关闭：后台不会显示下载进度或结果通知，请在本页面查看或取消下载")
+        composeRule.onNodeWithText("部分或全部下载通知已关闭，请在本页面查看进度、结果或取消下载")
             .assertIsDisplayed()
             .assert(hasLiveRegion(LiveRegionMode.Polite))
         composeRule.onNodeWithText("去开启通知")
@@ -374,7 +374,7 @@ class AccessibleComponentsSemanticsTest {
             }
         }
 
-        composeRule.onNodeWithText("通知权限已关闭：后台不会显示下载进度或结果通知，请在本页面查看或取消下载")
+        composeRule.onNodeWithText("部分或全部下载通知已关闭，请在本页面查看进度、结果或取消下载")
             .performScrollTo()
             .assertIsDisplayed()
             .assert(hasLiveRegion(LiveRegionMode.Polite))
