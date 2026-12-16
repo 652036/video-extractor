@@ -105,7 +105,6 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.tracing.Trace
-import coil.ImageLoader
 import coil.compose.AsyncImage
 import com.videoextractor.app.BuildConfig
 import com.videoextractor.app.R
@@ -506,20 +505,11 @@ internal fun ResultSuccessCard(
     onCopyDirect: () -> Unit,
     onOpenSaved: (String) -> Unit,
 ) {
-    val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     val fixture = video.isBenchmarkFixture()
     var previewTrace by remember(video.directUrl) { mutableStateOf<PreviewStartupTrace?>(null) }
     DisposableEffect(video.directUrl) {
         onDispose { previewTrace?.finish() }
-    }
-    val imageLoader = remember(context) {
-        ImageLoader.Builder(context)
-            .okHttpClient(HttpClients.default)
-            .build()
-    }
-    DisposableEffect(imageLoader) {
-        onDispose { imageLoader.shutdown() }
     }
     val openPreviewFocusRequester = remember { FocusRequester() }
     val closePreviewFocusRequester = remember { FocusRequester() }
@@ -585,7 +575,6 @@ internal fun ResultSuccessCard(
                     AsyncImage(
                         model = video.thumbnailUrl,
                         contentDescription = null,
-                        imageLoader = imageLoader,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
