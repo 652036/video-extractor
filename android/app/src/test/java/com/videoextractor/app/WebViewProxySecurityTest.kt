@@ -350,6 +350,38 @@ class WebViewProxySecurityTest {
     }
 
     @Test
+    fun webViewReceivesOnlySupportedHttpStatusesAndPrintableReasons() {
+        val publicDns = fakeDns { listOf(publicV4) }
+        fun intercept(code: Int, message: String): WebViewInterceptResult {
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                assertNull(chain.request().header("If-None-Match"))
+                assertNull(chain.request().header("If-Modified-Since"))
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(message)
+                    .body("".toResponseBody())
+                    .build()
+            }.build()
+            return WebViewRequestProxy.intercept(
+                url = "https://public.example/page",
+                requestHeaders = mapOf("If-None-Match" to "v1", "If-Modified-Since" to "yesterday"),
+                client = client,
+                dns = publicDns,
+                cookieReader = { null },
+            )
+        }
+
+        for (code in listOf(302, 304)) {
+            val result = intercept(code, "Unavailable") as WebViewInterceptResult.NetworkError
+            assertEquals(502, result.statusCode)
+        }
+        val result = intercept(200, "成功") as WebViewInterceptResult.Proxied
+        result.body.use { assertEquals("OK", result.reasonPhrase) }
+    }
+
+    @Test
     fun proxiedResponseEnforcesMaxBodySizeForContentLengthAndStreamingBodies() {
         val publicDns = fakeDns { listOf(publicV4) }
 
