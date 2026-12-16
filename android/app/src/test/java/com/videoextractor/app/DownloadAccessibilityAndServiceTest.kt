@@ -1,6 +1,7 @@
 package com.videoextractor.app
 
 import android.Manifest
+import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
@@ -185,6 +186,31 @@ class DownloadAccessibilityAndServiceTest {
         assertTrue(DownloadService.areDownloadNotificationsEnabled(app))
 
         shadowNm.setNotificationsEnabled(false)
+        assertFalse(DownloadService.areDownloadNotificationsEnabled(app))
+    }
+
+    @Test
+    fun blockedProgressChannelDisablesDownloadNotificationPromise() {
+        val app = RuntimeEnvironment.getApplication()
+        val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        shadowOf(nm).setNotificationsEnabled(true)
+        assertTrue(DownloadService.areDownloadNotificationsEnabled(app))
+        nm.createNotificationChannel(
+            NotificationChannel("video_extractor_progress", "下载进度", NotificationManager.IMPORTANCE_NONE),
+        )
+        assertFalse(DownloadService.areDownloadNotificationsEnabled(app))
+    }
+
+    @Test
+    fun blockedResultChannelDisablesDownloadNotificationPromise() {
+        val app = RuntimeEnvironment.getApplication()
+        val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        shadowOf(app).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        shadowOf(nm).setNotificationsEnabled(true)
+        nm.createNotificationChannel(
+            NotificationChannel("video_extractor_done", "下载结果", NotificationManager.IMPORTANCE_NONE),
+        )
         assertFalse(DownloadService.areDownloadNotificationsEnabled(app))
     }
 

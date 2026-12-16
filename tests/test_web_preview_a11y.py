@@ -126,6 +126,8 @@ def test_static_css_hidden_focus_and_contrast_tokens():
     assert "textarea[aria-invalid=\"true\"]" in css
     assert re.search(r"\.engines\s+li\.off\s*\{[^}]*color:\s*var\(--muted\)[^}]*border-style:\s*dashed", css)
     assert "#64748b" not in css
+    assert "minmax(0, 1fr)" in css
+    assert "overflow-wrap: anywhere" in css
 
 
 def test_index_route_serves_updated_html():
