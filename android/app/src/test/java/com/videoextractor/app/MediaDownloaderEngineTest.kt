@@ -48,6 +48,12 @@ class MediaDownloaderEngineTest {
     private lateinit var galleryStore: FakeGalleryStore
     private lateinit var client: OkHttpClient
 
+    @Test
+    fun directParallelTargetsRequirePendingMediaStoreRows() {
+        for (sdk in 24..28) assertFalse(MediaDownloader.supportsPendingGalleryWrites(sdk))
+        assertTrue(MediaDownloader.supportsPendingGalleryWrites(29))
+    }
+
     @Before
     fun setUp() {
         server = MockWebServer()
