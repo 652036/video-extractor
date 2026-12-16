@@ -142,7 +142,8 @@ internal class PreviewStartupTrace(
     }
 
     fun abort() {
-        closed.set(true)
+        // Always balance beginAsyncSection. The benchmark separately requires a rendered frame.
+        finish()
     }
 }
 
