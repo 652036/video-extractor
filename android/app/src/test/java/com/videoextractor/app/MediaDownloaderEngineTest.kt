@@ -417,8 +417,15 @@ class MediaDownloaderEngineTest {
             }
         }
 
+        val released = AtomicInteger(0)
+        val observedClient = client.newBuilder().eventListener(object : okhttp3.EventListener() {
+            override fun connectionReleased(call: okhttp3.Call, connection: okhttp3.Connection) {
+                released.incrementAndGet()
+            }
+        }).build()
         // Insufficient storage rejects before writing to gallery
         val lowSpaceState = newEngine(
+            httpClient = observedClient,
             cookieProvider = { "scoped_cookie=ok" },
             availableBytesProvider = { 1024L },
         ).downloadToGallery(
@@ -426,6 +433,7 @@ class MediaDownloaderEngineTest {
         ) {}
         assertTrue("Expected low-storage failure, got $lowSpaceState", lowSpaceState is DownloadState.Failed)
         assertTrue(galleryStore.entries.isEmpty())
+        assertEquals("The reused probe must be closed on early return", 1, released.get())
         assertTrue("Expected injected scoped cookie to be sent", seenCookies.isNotEmpty() && seenCookies.all { it == "scoped_cookie=ok" })
     }
 
