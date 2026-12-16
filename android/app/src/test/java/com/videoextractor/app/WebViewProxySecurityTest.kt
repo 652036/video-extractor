@@ -1,0 +1,460 @@
+package com.videoextractor.app
+
+import com.videoextractor.app.core.HttpClients
+import com.videoextractor.app.core.PolicyRedirectInterceptor
+import com.videoextractor.app.core.PublicOnlyDns
+import com.videoextractor.app.core.UrlUtils
+import com.videoextractor.app.engine.SniffHelper
+import com.videoextractor.app.engine.WebViewInterceptResult
+import com.videoextractor.app.engine.WebViewRequestProxy
+import okhttp3.Dns
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.BufferedSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.IOException
+import java.net.InetAddress
+import java.net.Proxy
+import java.net.ServerSocket
+import java.net.SocketException
+import java.net.UnknownHostException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+class WebViewProxySecurityTest {
+
+    private fun fakeDns(lookupBlock: (String) -> List<InetAddress>): Dns = object : Dns {
+        override fun lookup(hostname: String): List<InetAddress> = lookupBlock(hostname)
+    }
+
+    private val publicV4: InetAddress =
+        InetAddress.getByAddress("public.example", byteArrayOf(93, 184.toByte(), 216.toByte(), 34))
+
+    private val loopbackV4: InetAddress =
+        InetAddress.getByAddress("rebind.example", byteArrayOf(127, 0, 0, 1))
+
+    private val rfc1918V4: InetAddress =
+        InetAddress.getByAddress("lan.example", byteArrayOf(192.toByte(), 168.toByte(), 1, 10))
+
+    @After
+    fun tearDown() {
+        HttpClients.resetCookieLookupForTest()
+    }
+
+    @Test
+    fun proxyClientPreservesNoProxyPublicOnlyDnsPolicyRedirectAndCallTimeout() {
+        val client = HttpClients.webViewProxy
+        assertEquals(Proxy.NO_PROXY, client.proxy)
+        assertTrue(client.dns is PublicOnlyDns)
+        assertFalse(client.followRedirects)
+        assertFalse(client.followSslRedirects)
+        assertTrue(client.interceptors.any { it is PolicyRedirectInterceptor })
+        assertTrue("Expected bounded call timeout on webViewProxy", client.callTimeoutMillis in 1..30_000)
+    }
+
+    @Test
+    fun checkWebViewUrlBlockedWithDnsBlocksLoopbackPrivateAndMixedDualStackHosts() {
+        val canaryUrl = "https://rebind.example/canary"
+        // Syntactic check alone cannot detect DNS rebinding.
+        assertNull(SniffHelper.checkWebViewUrlBlocked(canaryUrl))
+
+        val badAddresses = listOf(
+            loopbackV4,
+            rfc1918V4,
+            InetAddress.getByAddress("rebind.example", byteArrayOf(10, 0, 0, 1)),
+            InetAddress.getByAddress("rebind.example", byteArrayOf(172.toByte(), 16, 0, 1)),
+            InetAddress.getByAddress("rebind.example", byteArrayOf(169.toByte(), 254.toByte(), 169.toByte(), 254.toByte())),
+            InetAddress.getByAddress("rebind.example", byteArrayOf(100, 64, 0, 1)),
+            InetAddress.getByAddress("rebind.example", byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)),
+        )
+        for (bad in badAddresses) {
+            val dns = fakeDns { listOf(bad) }
+            assertEquals(
+                UrlUtils.NON_PUBLIC_HOST_ERROR,
+                SniffHelper.checkWebViewUrlBlockedWithDns(canaryUrl, dns),
+            )
+            val mixedDns = fakeDns { listOf(publicV4, bad) }
+            assertEquals(
+                UrlUtils.NON_PUBLIC_HOST_ERROR,
+                SniffHelper.checkWebViewUrlBlockedWithDns(canaryUrl, mixedDns),
+            )
+        }
+
+        val allowDns = fakeDns { listOf(publicV4) }
+        assertNull(SniffHelper.checkWebViewUrlBlockedWithDns("https://public.example/video", allowDns))
+    }
+
+    @Test
+    fun httpsGetAndHeadToLoopbackResolvingHostnameAreBlockedWithZeroSocketConnections() {
+        val loopbackConnections = AtomicInteger(0)
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val acceptThread = Thread {
+            while (!server.isClosed) {
+                try {
+                    server.accept().use {
+                        loopbackConnections.incrementAndGet()
+                    }
+                } catch (_: SocketException) {
+                    break
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }
+        acceptThread.isDaemon = true
+        acceptThread.start()
+
+        try {
+            val fakeLoopbackDns = fakeDns { listOf(loopbackV4) }
+            val rebindClient = HttpClients.webViewProxy.newBuilder()
+                .dns(PublicOnlyDns(fakeLoopbackDns))
+                .build()
+            var cookieReadAttempted = false
+            val canaryUrl = "https://rebind.example:$port/canary"
+
+            for (method in listOf("GET", "HEAD")) {
+                val result = WebViewRequestProxy.intercept(
+                    url = canaryUrl,
+                    method = method,
+                    client = rebindClient,
+                    dns = fakeLoopbackDns,
+                    cookieReader = {
+                        cookieReadAttempted = true
+                        "secret=should_not_leak"
+                    },
+                )
+                assertTrue("Expected Blocked for $method to loopback-resolving host", result is WebViewInterceptResult.Blocked)
+                val blocked = result as WebViewInterceptResult.Blocked
+                assertEquals(UrlUtils.NON_PUBLIC_HOST_ERROR, blocked.reason)
+                assertTrue(blocked.stopNavigation)
+            }
+
+            assertFalse("CookieManager must not be read for blocked hosts", cookieReadAttempted)
+            assertEquals("Expected zero sockets connecting to 127.0.0.1", 0, loopbackConnections.get())
+        } finally {
+            server.close()
+            acceptThread.join(1000)
+        }
+    }
+
+    @Test
+    fun nonHttpsNetworkSchemesAreBlockedWhileSafeNonNetworkSchemesAreAllowed() {
+        val allowed = listOf(
+            "about:blank",
+            "data:text/html;charset=utf-8,<h1>hi</h1>",
+            "blob:https://public.example/550e8400-e29b-41d4-a716-446655440000",
+        )
+        for (url in allowed) {
+            assertEquals(
+                "Expected safe non-network scheme to be allowed: $url",
+                WebViewInterceptResult.AllowNative,
+                WebViewRequestProxy.intercept(url = url, dns = fakeDns { listOf(publicV4) }),
+            )
+        }
+
+        val blockedSchemes = listOf(
+            "http://public.example/video.mp4",
+            "ws://public.example/socket",
+            "wss://public.example/socket",
+            "ftp://public.example/file.bin",
+            "file:///etc/hosts",
+            "content://com.android.contacts/contacts",
+            "intent://scan/#Intent;scheme=zxing;end",
+            "javascript:alert(1)",
+            "https://user:pass@public.example/secret",
+        )
+        for (url in blockedSchemes) {
+            val result = WebViewRequestProxy.intercept(
+                url = url,
+                isForMainFrame = false,
+                dns = fakeDns { listOf(publicV4) },
+            )
+            assertTrue("Expected non-https/credentialed URL to be blocked: $url", result is WebViewInterceptResult.Blocked)
+        }
+    }
+
+    @Test
+    fun nonGetRequestsFailClosedWhenDnsRejectsOrErrorsAndAllowVerifiedPublicHosts() {
+        val loopbackDns = fakeDns { listOf(loopbackV4) }
+        val privateDns = fakeDns { listOf(rfc1918V4) }
+        val failingDns = fakeDns { throw UnknownHostException("dns unavailable") }
+        val publicDns = fakeDns { listOf(publicV4) }
+
+        for (method in listOf("POST", "PUT", "DELETE", "PATCH")) {
+            val loopbackRes = WebViewRequestProxy.intercept(
+                url = "https://rebind.example/api",
+                method = method,
+                dns = loopbackDns,
+            )
+            assertTrue("Expected $method to loopback to be blocked", loopbackRes is WebViewInterceptResult.Blocked)
+            assertEquals(UrlUtils.NON_PUBLIC_HOST_ERROR, (loopbackRes as WebViewInterceptResult.Blocked).reason)
+
+            val privateRes = WebViewRequestProxy.intercept(
+                url = "https://lan.example/api",
+                method = method,
+                dns = privateDns,
+            )
+            assertTrue("Expected $method to RFC1918 to be blocked", privateRes is WebViewInterceptResult.Blocked)
+
+            val errorRes = WebViewRequestProxy.intercept(
+                url = "https://unreachable.example/api",
+                method = method,
+                dns = failingDns,
+            )
+            assertTrue("Expected $method to fail closed on DNS error", errorRes is WebViewInterceptResult.Blocked)
+
+            val publicRes = WebViewRequestProxy.intercept(
+                url = "https://public.example/api",
+                method = method,
+                dns = publicDns,
+            )
+            assertEquals(
+                "Expected validated public $method to proceed natively",
+                WebViewInterceptResult.AllowNative,
+                publicRes,
+            )
+        }
+    }
+
+    @Test
+    fun proxiedHttpsGetForwardsSafeHeadersBridgesCookiesAndPersistsRedirectAndFinalSetCookies() {
+        val publicDns = fakeDns { listOf(publicV4) }
+        val capturedRequests = mutableListOf<Request>()
+        val writtenCookies = mutableListOf<Pair<String, String>>()
+
+        val client = OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .dns(PublicOnlyDns(publicDns))
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .addInterceptor(PolicyRedirectInterceptor())
+            .addInterceptor { chain ->
+                val req = chain.request()
+                capturedRequests.add(req)
+                if (req.url.encodedPath == "/start") {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", "https://public.example/final")
+                        .addHeader("Set-Cookie", "hop_session=abc; Path=/; Secure")
+                        .body("".toResponseBody("text/plain".toMediaType()))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Type", "text/html; charset=utf-8")
+                        .header("Cache-Control", "no-store")
+                        .addHeader("Set-Cookie", "final_token=xyz; Path=/; Secure")
+                        .body("<html>ok</html>".toResponseBody("text/html; charset=utf-8".toMediaType()))
+                        .build()
+                }
+            }
+            .build()
+
+        val result = WebViewRequestProxy.intercept(
+            url = "https://public.example/start",
+            method = "GET",
+            requestHeaders = mapOf(
+                "User-Agent" to HttpClients.MOBILE_UA,
+                "Referer" to "https://public.example/",
+                "Accept-Encoding" to "gzip, deflate, br",
+                "Host" to "spoofed.example",
+                "Cookie" to "raw_webview_cookie=ignored",
+            ),
+            client = client,
+            dns = publicDns,
+            cookieReader = { "cm_session=verified" },
+            cookieWriter = { url, cookies ->
+                cookies.forEach { writtenCookies.add(url to it) }
+            },
+        )
+
+        assertTrue("Expected Proxied response", result is WebViewInterceptResult.Proxied)
+        val proxied = result as WebViewInterceptResult.Proxied
+        assertEquals(200, proxied.statusCode)
+        assertEquals("OK", proxied.reasonPhrase)
+        assertEquals("text/html", proxied.mimeType)
+        assertEquals("UTF-8", proxied.encoding?.uppercase())
+        assertEquals("no-store", proxied.responseHeaders["Cache-Control"])
+        assertNull("Set-Cookie should be bridged to CookieManager, not exposed in header map", proxied.responseHeaders["Set-Cookie"])
+        assertEquals("<html>ok</html>", proxied.body.use { it.readBytes().decodeToString() })
+
+        assertEquals(2, capturedRequests.size)
+        val firstReq = capturedRequests[0]
+        assertEquals(HttpClients.MOBILE_UA, firstReq.header("User-Agent"))
+        assertEquals("https://public.example/", firstReq.header("Referer"))
+        assertEquals("cm_session=verified", firstReq.header("Cookie"))
+        assertNull("Accept-Encoding should be stripped so OkHttp manages gzip", firstReq.header("Accept-Encoding"))
+        assertNull("Raw Host header should be stripped", firstReq.header("Host"))
+
+        assertEquals(
+            listOf(
+                "https://public.example/start" to "hop_session=abc; Path=/; Secure",
+                "https://public.example/final" to "final_token=xyz; Path=/; Secure",
+            ),
+            writtenCookies,
+        )
+    }
+
+    @Test
+    fun redirectFromPublicHostToLoopbackIsBlockedByPolicyRedirectInterceptor() {
+        val publicDns = fakeDns { listOf(publicV4) }
+        val client = OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .dns(PublicOnlyDns(publicDns))
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .addInterceptor(PolicyRedirectInterceptor())
+            .addInterceptor { chain ->
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(302)
+                    .message("Found")
+                    .header("Location", "https://127.0.0.1:8443/internal")
+                    .body("".toResponseBody())
+                    .build()
+            }
+            .build()
+
+        val result = WebViewRequestProxy.intercept(
+            url = "https://public.example/redirect",
+            method = "GET",
+            client = client,
+            dns = publicDns,
+        )
+        assertTrue("Expected Blocked on redirect to loopback", result is WebViewInterceptResult.Blocked)
+        val blocked = result as WebViewInterceptResult.Blocked
+        assertEquals(UrlUtils.NON_PUBLIC_HOST_ERROR, blocked.reason)
+        assertTrue(blocked.stopNavigation)
+    }
+
+    @Test
+    fun webViewReceivesOnlySupportedHttpStatusesAndPrintableReasons() {
+        val publicDns = fakeDns { listOf(publicV4) }
+        fun intercept(code: Int, message: String): WebViewInterceptResult {
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                assertNull(chain.request().header("If-None-Match"))
+                assertNull(chain.request().header("If-Modified-Since"))
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(message)
+                    .body("".toResponseBody())
+                    .build()
+            }.build()
+            return WebViewRequestProxy.intercept(
+                url = "https://public.example/page",
+                requestHeaders = mapOf("If-None-Match" to "v1", "If-Modified-Since" to "yesterday"),
+                client = client,
+                dns = publicDns,
+                cookieReader = { null },
+            )
+        }
+
+        for (code in listOf(302, 304)) {
+            val result = intercept(code, "Unavailable") as WebViewInterceptResult.NetworkError
+            assertEquals(502, result.statusCode)
+        }
+        val result = intercept(200, "成功") as WebViewInterceptResult.Proxied
+        result.body.use { assertEquals("OK", result.reasonPhrase) }
+    }
+
+    @Test
+    fun proxiedResponseEnforcesMaxBodySizeForContentLengthAndStreamingBodies() {
+        val publicDns = fakeDns { listOf(publicV4) }
+
+        // 1) Declared Content-Length exceeding cap returns 413 immediately.
+        val oversizedKnownLengthClient = OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .dns(PublicOnlyDns(publicDns))
+            .addInterceptor { chain ->
+                val payload = ByteArray(1024) { 'a'.code.toByte() }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(payload.toResponseBody("application/octet-stream".toMediaType()))
+                    .build()
+            }
+            .build()
+
+        val knownLengthRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/big.bin",
+            method = "GET",
+            client = oversizedKnownLengthClient,
+            dns = publicDns,
+            maxBodyBytes = 256L,
+        )
+        assertTrue(knownLengthRes is WebViewInterceptResult.NetworkError)
+        assertEquals(413, (knownLengthRes as WebViewInterceptResult.NetworkError).statusCode)
+
+        // 2) Unknown Content-Length streaming body exceeding cap throws IOException and closes underlying source.
+        val sourceClosed = AtomicBoolean(false)
+        val streamingClient = OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .dns(PublicOnlyDns(publicDns))
+            .addInterceptor { chain ->
+                val endlessSource = object : Source {
+                    override fun read(sink: Buffer, byteCount: Long): Long {
+                        val chunk = ByteArray(minOf(byteCount, 128L).toInt()) { 'b'.code.toByte() }
+                        sink.write(chunk)
+                        return chunk.size.toLong()
+                    }
+                    override fun timeout(): Timeout = Timeout.NONE
+                    override fun close() {
+                        sourceClosed.set(true)
+                    }
+                }
+                val streamingBody = object : okhttp3.ResponseBody() {
+                    override fun contentType() = "application/octet-stream".toMediaType()
+                    override fun contentLength(): Long = -1L
+                    override fun source(): BufferedSource = endlessSource.buffer()
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(streamingBody)
+                    .build()
+            }
+            .build()
+
+        val streamRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/stream.bin",
+            method = "GET",
+            client = streamingClient,
+            dns = publicDns,
+            maxBodyBytes = 256L,
+        )
+        assertTrue(streamRes is WebViewInterceptResult.Proxied)
+        val body = (streamRes as WebViewInterceptResult.Proxied).body
+        assertThrows(IOException::class.java) {
+            body.use { it.readBytes() }
+        }
+        assertTrue("Underlying response stream should be closed after hitting cap", sourceClosed.get())
+    }
+}
