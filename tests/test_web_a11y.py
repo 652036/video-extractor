@@ -23,6 +23,7 @@ from tests.a11y_helpers import (
     FlowCheckResult,
     WebA11yReportCollector,
     assert_control_border_contrast,
+    assert_no_horizontal_overflow,
     assert_no_unexpected_axe_violations,
     get_accessible_name,
     get_active_element_info,
@@ -64,6 +65,17 @@ def offline_web_server() -> Iterator[str]:
     orig_create = STORE.create
 
     async def stub_extract_media(url: str) -> dict:
+        if "long-parse-error" in url:
+            return {
+                "ok": False,
+                "error": (
+                    "解析失败：https://cdn-edge-node-01.example.invalid/v2/streams/"
+                    "very_long_unspaced_upstream_error_token_0123456789abcdef0123456789abcdef/manifest.m3u8"
+                ),
+                "needs_cookie": True,
+                "hint": "可上传本地Netscape_cookies_file_without_spaces_0123456789abcdef.txt",
+                "platform": "demo",
+            }
         if "parse-error" in url:
             return {
                 "ok": False,
@@ -82,6 +94,22 @@ def offline_web_server() -> Iterator[str]:
                 "extractor": "fixture",
                 "platform": "demo-dl-err",
                 "direct_url": "https://cdn.example.invalid/fail.webm",
+                "preview_available": True,
+                "media_verification": "header",
+            }
+        if "long-title" in url:
+            return {
+                "ok": True,
+                "title": (
+                    "SuperLongUnspacedVideoTitleAndFilename_0123456789abcdefghijklmnopqrstuvwxyz"
+                    "_ABCDEFGHIJKLMNOPQRSTUVWXYZ_9876543210_final_export_v2"
+                ),
+                "ext": "webm",
+                "filesize": video_size,
+                "thumbnail": None,
+                "extractor": "fixture",
+                "platform": "demo-long-platform-name-for-wrapping",
+                "direct_url": "https://cdn.example.invalid/long-sample.webm",
                 "preview_available": True,
                 "media_verification": "header",
             }
@@ -207,7 +235,7 @@ def test_axe_wcag22_initial_parsed_preview_and_error_states(
     # 4. Error state
     page.fill("#url", "https://example.com/video/parse-error")
     page.click("#parse")
-    page.wait_for_function("document.querySelector('#statusError').textContent.trim().length > 0")
+    page.wait_for_function("() => document.querySelector('#statusError').textContent.trim().length > 0")
     error_scan = run_axe_scan(page, "error", collector=a11y_report)
     assert_no_unexpected_axe_violations(error_scan)
 
@@ -472,3 +500,85 @@ def test_flow3_keyboard_download_and_error_recovery(
         )
     )
     assert inline_error_ok, f"Expected an announced inline error and focused Retry: {live_info}"
+
+
+def test_reflow_320px_long_dynamic_text_no_horizontal_overflow(
+    page: Page,
+    offline_web_server: str,
+    a11y_report: WebA11yReportCollector,
+) -> None:
+    """Verify WCAG 1.4.10 Reflow at 320x640 with long unspaced titles, filenames, and error URLs."""
+    page.set_viewport_size({"width": 320, "height": 640})
+    checked_states: list[str] = []
+
+    # 1. Long unspaced parse error URL in #statusError
+    _parse_via_ui(page, offline_web_server, "https://example.com/video/long-parse-error")
+    page.wait_for_function("() => document.querySelector('#statusError').textContent.includes('manifest.m3u8')")
+    status_err_metrics = assert_no_horizontal_overflow(
+        page,
+        selectors=[".card", ".status-regions", "#statusError"],
+    )
+    status_err_item = next(c for c in status_err_metrics["containers"] if c["selector"] == "#statusError")
+    assert status_err_item["overflowX"] != "hidden"
+    assert status_err_item["textOverflow"] != "ellipsis"
+    checked_states.append(f"statusError(scrollWidth={status_err_metrics['docScrollWidth']})")
+
+    # 2. Long unspaced title in #title and long unspaced filename in #dlStatus
+    _parse_via_ui(page, offline_web_server, "https://example.com/video/long-title")
+    page.wait_for_selector("#result:not([hidden])")
+    title_metrics = assert_no_horizontal_overflow(
+        page,
+        selectors=["#result", ".result-header", "#title", "#info"],
+    )
+    title_item = next(c for c in title_metrics["containers"] if c["selector"] == "#title")
+    assert title_item["overflowX"] != "hidden"
+    assert title_item["textOverflow"] != "ellipsis"
+    checked_states.append(f"title(scrollWidth={title_metrics['docScrollWidth']})")
+
+    with page.expect_download(timeout=5000):
+        page.click("#dl")
+    page.wait_for_function("() => document.querySelector('#dlStatus').textContent.includes('准备完成')")
+    dl_status_metrics = assert_no_horizontal_overflow(
+        page,
+        selectors=["#result", ".result-actions", "#dlStatus"],
+    )
+    dl_status_item = next(c for c in dl_status_metrics["containers"] if c["selector"] == "#dlStatus")
+    assert dl_status_item["overflowX"] != "hidden"
+    assert dl_status_item["textOverflow"] != "ellipsis"
+    checked_states.append(f"dlStatus(scrollWidth={dl_status_metrics['docScrollWidth']})")
+
+    # 3. Long unspaced upstream download error URL in #dlError
+    page.route(
+        "**/api/download/prepare",
+        lambda route: route.fulfill(
+            status=502,
+            content_type="application/json",
+            body=(
+                '{"detail":"上游下载失败：https://storage-node-09.example.invalid/segments/'
+                'unspaced_download_error_payload_0123456789abcdef0123456789abcdef/chunk_0001.ts"}'
+            ),
+        ),
+    )
+    page.click("#dl")
+    page.wait_for_selector("#dlErrorActions:not([hidden])")
+    page.wait_for_function("() => document.querySelector('#dlError').textContent.includes('chunk_0001.ts')")
+    dl_err_metrics = assert_no_horizontal_overflow(
+        page,
+        selectors=["#result", "#dlErrorBox", "#dlError"],
+    )
+    dl_err_item = next(c for c in dl_err_metrics["containers"] if c["selector"] == "#dlError")
+    assert dl_err_item["overflowX"] != "hidden"
+    assert dl_err_item["textOverflow"] != "ellipsis"
+    checked_states.append(f"dlError(scrollWidth={dl_err_metrics['docScrollWidth']})")
+    page.unroute("**/api/download/prepare")
+
+    a11y_report.add_flow_check(
+        FlowCheckResult(
+            flow_id="reflow-1.4.10",
+            step="320x640 reflow wraps long unspaced titles, filenames, and error URLs without overflow",
+            wcag_criteria=["SC 1.4.10 (C32, C33)"],
+            status="passed",
+            details=", ".join(checked_states),
+        )
+    )
+

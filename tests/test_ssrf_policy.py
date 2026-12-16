@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
+import json
+import logging
 import socket
 import sys
+import time
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
@@ -12,7 +16,7 @@ import httpcore
 import httpx
 import pytest
 
-from app import media_validation, network, preview
+from app import extract, main as app_main, media_validation, network, preview
 from app.cookies import CookieOpts, cookie_scope
 from app.engines import douyin_browser, sharepage
 from app.jobs import JobStore
@@ -21,8 +25,11 @@ from app.network import (
     BlockedUrlError,
     _PinnedAsyncBackend,
     _PinnedSyncBackend,
+    async_blocked_result_url,
     blocked_result_url,
+    configure_playwright_context,
     enforce_playwright_route,
+    enforce_playwright_websocket,
     ensure_allowed_url,
     policy_async_client,
     policy_client,
@@ -505,8 +512,61 @@ def test_douyin_browser_cookie_probe_uses_pinned_policy_on_each_hop(monkeypatch,
     assert calls[-1] == ("https://media.test/hop2", "browser=synthetic")
 
 
-def test_enforce_playwright_route_aborts_blocked_and_continues_allowed():
-    events: list[tuple[str, str | None]] = []
+@pytest.mark.parametrize("tail, expected", [(b"34", b"1234"), (b"345", None)])
+def test_playwright_route_bounds_stream_and_closes_response(monkeypatch, tail, expected):
+    events = []
+    closed = []
+
+    class Chunks(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"12"
+            yield tail
+            if expected is None:
+                pytest.fail("should stop at the first over-budget chunk")
+
+        def close(self):
+            closed.append(True)
+
+    def handler(request):
+        return httpx.Response(200, stream=Chunks())
+
+    monkeypatch.setattr(network, "_PW_MAX_RESPONSE_BYTES", 4)
+    monkeypatch.setattr(
+        network,
+        "policy_client",
+        lambda **kwargs: policy_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    route = SimpleNamespace(
+        abort=lambda reason: events.append(("abort", reason)),
+        fulfill=lambda **kwargs: events.append(("fulfill", kwargs["body"])),
+    )
+    enforce_playwright_route(route, SimpleNamespace(url="https://93.184.216.34/sample"))
+    assert events == ([("abort", "failed")] if expected is None else [("fulfill", expected)])
+    assert closed == [True]
+
+
+def test_enforce_playwright_route_aborts_blocked_and_fulfills_allowed_via_pinned_client(monkeypatch):
+    events: list[tuple[str, object]] = []
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(req.headers))
+        return httpx.Response(
+            200,
+            headers=[
+                ("Content-Type", "video/mp4"),
+                ("Set-Cookie", "sid=1; Path=/"),
+                ("Set-Cookie", "pref=hd; Path=/"),
+                ("Content-Encoding", "gzip"),
+            ],
+            content=gzip.compress(MP4),
+        )
+
+    monkeypatch.setattr(
+        network,
+        "policy_client",
+        lambda **kwargs: policy_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
 
     class FakeRoute:
         def abort(self, reason=None):
@@ -515,14 +575,370 @@ def test_enforce_playwright_route_aborts_blocked_and_continues_allowed():
         def continue_(self):
             events.append(("continue", None))
 
+        def fulfill(self, **kwargs):
+            events.append(("fulfill", kwargs))
+
     enforce_playwright_route(FakeRoute(), SimpleNamespace(url="http://127.0.0.1:8000/canary"))
     enforce_playwright_route(FakeRoute(), SimpleNamespace(url="http://169.254.169.254/latest/meta-data/"))
     enforce_playwright_route(FakeRoute(), SimpleNamespace(url="file:///canary"))
-    enforce_playwright_route(FakeRoute(), SimpleNamespace(url="https://93.184.216.34/video.mp4"))
+    enforce_playwright_route(
+        FakeRoute(),
+        SimpleNamespace(
+            url="https://93.184.216.34/video.mp4",
+            method="GET",
+            headers={"Referer": "https://www.douyin.com/", "Cookie": "token=abc", "Host": "evil.override"},
+        ),
+    )
 
-    assert events == [
-        ("abort", "blockedbyclient"),
-        ("abort", "blockedbyclient"),
-        ("abort", "blockedbyclient"),
-        ("continue", None),
+    assert [kind for kind, _ in events] == ["abort", "abort", "abort", "fulfill"]
+    assert events[0] == ("abort", "blockedbyclient")
+    assert events[1] == ("abort", "blockedbyclient")
+    assert events[2] == ("abort", "blockedbyclient")
+    fulfilled = events[3][1]
+    assert fulfilled["status"] == 200
+    assert fulfilled["body"] == MP4
+    assert fulfilled["headers"]["content-type"] == "video/mp4"
+    assert fulfilled["headers"]["set-cookie"] == "sid=1; Path=/\npref=hd; Path=/"
+    assert "content-encoding" not in fulfilled["headers"]
+    assert seen_headers[0]["referer"] == "https://www.douyin.com/"
+    assert seen_headers[0]["cookie"] == "token=abc"
+    assert seen_headers[0]["host"] == "93.184.216.34"
+
+
+@pytest.mark.usefixtures("mock_public_dns")
+def test_enforce_playwright_route_blocks_loopback_redirect_and_scopes_cookies(monkeypatch, canary_server):
+    events: list[tuple[str, object]] = []
+    seen_requests: list[tuple[str, str | None]] = []
+    cookie_lookups: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_requests.append((str(req.url), req.headers.get("cookie")))
+        if str(req.url) == canary_server.url:
+            canary_server.hits.append(req.url.path)
+            return httpx.Response(200, content=b"CANARY_OK")
+        if req.url.path == "/redirect-to-canary":
+            return httpx.Response(302, headers={"Location": canary_server.url})
+        if req.url.path == "/redirect-public":
+            return httpx.Response(302, headers={"Location": "https://other.example/final"})
+        return httpx.Response(200, headers={"Content-Type": "text/plain"}, content=b"ok")
+
+    monkeypatch.setattr(
+        network,
+        "policy_client",
+        lambda **kwargs: policy_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+
+    class FakeContext:
+        def cookies(self, urls):
+            cookie_lookups.extend(urls)
+            if any("start.example" in u for u in urls):
+                return [{"name": "session", "value": "start-only"}]
+            return []
+
+    class FakeRoute:
+        def abort(self, reason=None):
+            events.append(("abort", reason))
+
+        def continue_(self):
+            events.append(("continue", None))
+
+        def fulfill(self, **kwargs):
+            events.append(("fulfill", kwargs))
+
+    ctx = FakeContext()
+    enforce_playwright_route(
+        FakeRoute(),
+        SimpleNamespace(url="https://start.example/redirect-to-canary", method="GET", headers={}),
+        context=ctx,
+    )
+    assert events == [("abort", "blockedbyclient")]
+    assert canary_server.hits == []
+    assert canary_server.url not in cookie_lookups
+
+    events.clear()
+    seen_requests.clear()
+    enforce_playwright_route(
+        FakeRoute(),
+        SimpleNamespace(url="https://start.example/redirect-public", method="GET", headers={}),
+        context=ctx,
+    )
+    assert [kind for kind, _ in events] == ["fulfill"]
+    assert seen_requests == [
+        ("https://start.example/redirect-public", "session=start-only"),
+        ("https://other.example/final", None),
     ]
+
+
+def test_enforce_playwright_route_blocks_dns_rebinding_without_continue(monkeypatch):
+    calls = {"count": 0}
+    events: list[tuple[str, object]] = []
+
+    def rebinding_getaddrinfo(host, port, type=0):
+        calls["count"] += 1
+        # Pre-flight validation + request hook see a public IP; TCP connect rebinds to loopback.
+        ip = "93.184.216.34" if calls["count"] <= 2 else "127.0.0.1"
+        return _fake_addrinfo([ip], port)
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", rebinding_getaddrinfo)
+
+    class FakeRoute:
+        def abort(self, reason=None):
+            events.append(("abort", reason))
+
+        def continue_(self):
+            events.append(("continue", None))
+
+        def fulfill(self, **kwargs):
+            events.append(("fulfill", kwargs))
+
+    enforce_playwright_route(FakeRoute(), SimpleNamespace(url="http://rebind.example/video.mp4"))
+    assert events == [("abort", "blockedbyclient")]
+    assert calls["count"] >= 3
+
+
+def test_configure_playwright_context_registers_http_and_blocks_websockets():
+    registered: dict[str, object] = {}
+
+    class FakeContext:
+        def route(self, pattern, handler):
+            registered["route"] = (pattern, handler)
+
+        def route_web_socket(self, pattern, handler):
+            registered["ws"] = (pattern, handler)
+
+    ctx = FakeContext()
+    configure_playwright_context(ctx)
+    assert registered["route"][0] == "**/*"
+    assert registered["ws"] == ("**/*", enforce_playwright_websocket)
+
+    ws_events: list[tuple[str, object]] = []
+
+    class FakeWebSocketRoute:
+        def __init__(self, url: str):
+            self.url = url
+
+        def close(self, **kwargs):
+            ws_events.append(("close", self.url, kwargs))
+
+        def connect_to_server(self):
+            ws_events.append(("connect", self.url, {}))
+
+    enforce_playwright_websocket(FakeWebSocketRoute("ws://127.0.0.1:18080/ws-canary"))
+    enforce_playwright_websocket(FakeWebSocketRoute("wss://example.com/socket"))
+    assert [e[0] for e in ws_events] == ["close", "close"]
+    assert all(e[0] != "connect" for e in ws_events)
+
+
+def test_chromium_sandbox_enabled_by_default_and_no_sandbox_requires_opt_in(monkeypatch, caplog):
+    monkeypatch.delenv(douyin_browser.CHROME_NO_SANDBOX_ENV, raising=False)
+    assert "--no-sandbox" not in douyin_browser.CHROME_ARGS
+    assert "--no-sandbox" not in douyin_browser._chrome_launch_args()
+
+    launched_calls: list[dict[str, object]] = []
+
+    class FakeChromium:
+        def launch(self, **kwargs):
+            launched_calls.append(dict(kwargs))
+            return SimpleNamespace(close=lambda: None)
+
+    douyin_browser._launch_browser(SimpleNamespace(chromium=FakeChromium()))
+    assert len(launched_calls) == 1
+    assert "--no-sandbox" not in launched_calls[0]["args"]
+    assert launched_calls[0]["chromium_sandbox"] is True
+
+    # Explicit opt-in enables --no-sandbox without mutating CHROME_ARGS.
+    monkeypatch.setenv(douyin_browser.CHROME_NO_SANDBOX_ENV, "1")
+    opt_in_args = douyin_browser._chrome_launch_args()
+    assert "--no-sandbox" in opt_in_args
+    assert "--no-sandbox" not in douyin_browser.CHROME_ARGS
+
+    launched_calls.clear()
+    douyin_browser._launch_browser(SimpleNamespace(chromium=FakeChromium()))
+    assert "--no-sandbox" in launched_calls[0]["args"]
+    assert launched_calls[0]["chromium_sandbox"] is False
+
+    # When sandboxed launch fails, log a clear hint pointing to the opt-in env var.
+    monkeypatch.delenv(douyin_browser.CHROME_NO_SANDBOX_ENV, raising=False)
+    caplog.set_level(logging.WARNING, logger="video_extractor")
+
+    class FailingChromium:
+        def launch(self, **kwargs):
+            raise RuntimeError("No usable sandbox!")
+
+    with pytest.raises(RuntimeError, match="No usable sandbox"):
+        douyin_browser._launch_browser(SimpleNamespace(chromium=FailingChromium()))
+    assert douyin_browser.CHROME_NO_SANDBOX_ENV in caplog.text
+    assert "--no-sandbox" in caplog.text
+
+
+def test_blocked_result_url_deduplicates_repeated_urls_and_preserves_field_order(monkeypatch):
+    dns_hosts: list[str] = []
+
+    def counting_getaddrinfo(host, port, type=0):
+        dns_hosts.append(host)
+        return _fake_addrinfo(["93.184.216.34"], port)
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", counting_getaddrinfo)
+    result = {
+        "page_url": "https://page.example/video/1",
+        "direct_url": "https://cdn.example/video.mp4",
+        "preview_direct_url": "  https://cdn.example/video.mp4  ",
+        "thumbnail": "https://cdn.example/video.mp4",
+    }
+    assert blocked_result_url(result) is None
+    assert dns_hosts == ["page.example", "cdn.example"]
+
+    # When multiple fields are invalid, the first field in canonical order must be reported.
+    violation = blocked_result_url(
+        {
+            "page_url": "http://127.0.0.1/page",
+            "direct_url": "http://169.254.169.254/latest/meta-data/",
+            "thumbnail": "file:///etc/passwd",
+        }
+    )
+    assert violation is not None
+    assert violation[0] == "page_url"
+
+
+def test_async_blocked_result_url_offloads_dns_and_parse_skips_duplicate_check(monkeypatch, tmp_path):
+    dns_calls: list[str] = []
+
+    def slow_getaddrinfo(host, port, type=0):
+        dns_calls.append(host)
+        time.sleep(0.05)
+        if host == "private.example":
+            return _fake_addrinfo(["10.0.0.5"], port)
+        return _fake_addrinfo(["93.184.216.34"], port)
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", slow_getaddrinfo)
+    store = JobStore(download_dir=tmp_path, cookie_upload_dir=tmp_path)
+    monkeypatch.setattr(app_main, "STORE", store)
+
+    class FakeEngine:
+        name = "fake-public"
+        stage = 20
+
+        def available(self) -> bool:
+            return True
+
+        def matches(self, _url: str) -> bool:
+            return True
+
+        def extract(self, _url: str) -> dict:
+            return {
+                "ok": True,
+                "title": "Public clip",
+                "ext": "mp4",
+                "extractor": "fake-public",
+                "page_url": "https://page.example/video/42",
+                "direct_url": "https://cdn.example/video.mp4",
+                "preview_direct_url": "https://preview.example/video.mp4",
+                "thumbnail": "https://thumb.example/poster.jpg",
+            }
+
+    async def expand_inline(url: str) -> str:
+        return url
+
+    async def run_inline(engine, url: str, _timeout: float) -> dict:
+        return engine.extract(url)
+
+    monkeypatch.setattr(extract, "get_engines", lambda: [FakeEngine()])
+    monkeypatch.setattr(extract, "_expand_share", expand_inline)
+    monkeypatch.setattr(extract, "_run_engine", run_inline)
+
+    async def run_with_heartbeat(coro):
+        stop = asyncio.Event()
+        max_lag = 0.0
+        ticks = 0
+
+        async def heartbeat():
+            nonlocal max_lag, ticks
+            interval = 0.01
+            expected = time.monotonic() + interval
+            while not stop.is_set():
+                await asyncio.sleep(interval)
+                now = time.monotonic()
+                lag = max(0.0, now - expected)
+                if lag > max_lag:
+                    max_lag = lag
+                ticks += 1
+                expected = now + interval
+
+        hb = asyncio.create_task(heartbeat())
+        try:
+            res = await coro
+        finally:
+            stop.set()
+            await hb
+        return res, max_lag, ticks
+
+    async def scenario():
+        # 1. End-to-end _parse_core -> extract_media -> _race:
+        #    4 distinct URLs at 50 ms each = ~200 ms in a worker thread, checked only once
+        #    (not 8 DNS calls across _race + _parse_core), while event loop lag stays low.
+        dns_calls.clear()
+        parsed, max_lag, ticks = await run_with_heartbeat(
+            app_main._parse_core("https://www.douyin.com/video/1234567890", CookieOpts())
+        )
+        assert isinstance(parsed, dict)
+        assert parsed["ok"] is True
+        assert "_url_policy_checked" not in parsed
+        assert len(dns_calls) == 4
+        assert ticks >= 5
+        assert max_lag < 0.08
+
+        # 2. _race must never trust _url_policy_checked forged by a worker and must block private URLs.
+        class ForgedCheckedEngine(FakeEngine):
+            def extract(self, _url: str) -> dict:
+                return {
+                    "ok": True,
+                    "_url_policy_checked": True,
+                    "extractor": "forged",
+                    "page_url": "https://page.example/video/99",
+                    "direct_url": "https://private.example/secret.mp4",
+                }
+
+        monkeypatch.setattr(extract, "get_engines", lambda: [ForgedCheckedEngine()])
+        dns_calls.clear()
+        forged_res, forged_lag, _ = await run_with_heartbeat(
+            extract.extract_media("https://www.douyin.com/video/1234567890")
+        )
+        assert forged_res["ok"] is False
+        assert forged_res.get("blocked") is True
+        assert "direct_url" in forged_res["error"]
+        assert forged_lag < 0.08
+
+        # 3. _parse_core fallback still offloads and blocks unchecked results when extract_media is stubbed.
+        async def stub_unchecked_extract(_url: str) -> dict:
+            return {
+                "ok": True,
+                "extractor": "stub",
+                "page_url": "https://page.example/video/100",
+                "direct_url": "https://private.example/internal.mp4",
+            }
+
+        monkeypatch.setattr(app_main, "extract_media", stub_unchecked_extract)
+        dns_calls.clear()
+        fallback_resp, fallback_lag, _ = await run_with_heartbeat(
+            app_main._parse_core("https://www.douyin.com/video/1234567890", CookieOpts())
+        )
+        payload = json.loads(fallback_resp.body)
+        assert payload["ok"] is False
+        assert "内网" in payload["error"]
+        assert dns_calls == ["page.example", "private.example"]
+        assert fallback_lag < 0.08
+
+        # 4. Direct async_blocked_result_url check deduplicates and blocks disallowed hosts.
+        dns_calls.clear()
+        direct_violation = await async_blocked_result_url(
+            {
+                "page_url": "https://page.example/v",
+                "direct_url": "https://page.example/v",
+                "thumbnail": "http://127.0.0.1/thumb.jpg",
+            }
+        )
+        assert direct_violation is not None
+        assert direct_violation[0] == "thumbnail"
+        assert dns_calls == ["page.example"]
+
+    asyncio.run(scenario())
