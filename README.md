@@ -148,6 +148,8 @@ export VIDEO_EXTRACTOR_COOKIES_FROM_BROWSER=chrome
 
 **网页端**
 
+仅未转发的本机回环请求可以指定服务器上的 Cookie 文件路径或浏览器。反向代理可能隐藏原始客户端地址，部署在代理后时请设置 `VIDEO_EXTRACTOR_DISABLE_LOCAL_COOKIE_OPTIONS=1`，禁用请求指定本机登录态。此开关不影响上传文件或服务端配置的默认 Cookie；共享实例请勿配置个人登录态。
+
 展开页面里的「本机 Cookies」，上传 Netscape 格式的 `cookies.txt`（可用 [Get cookies.txt LOCALLY](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc) 导出）或填写浏览器名称。不支持 JSON 格式。
 
 ## 其他文档
