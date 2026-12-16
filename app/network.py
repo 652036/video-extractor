@@ -18,6 +18,7 @@ log = logging.getLogger("video_extractor")
 
 _PW_ROUTE_TIMEOUT = 15.0
 _PW_MAX_REDIRECTS = 5
+_PW_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 _HOP_BY_HOP_REQUEST_HEADERS = frozenset({
     "host",
     "content-length",
@@ -436,7 +437,15 @@ def enforce_playwright_route(route: Any, request: Any, *, context: Any = None) -
             timeout=_PW_ROUTE_TIMEOUT,
             event_hooks={"request": [apply_scoped_cookies]},
         ) as client:
-            resp = client.request(method, url, headers=headers, content=body)
+            # Playwright fulfill needs the whole payload in memory. Bound the
+            # decoded body even if the server does not advertise its size.
+            with client.stream(method, url, headers=headers, content=body) as resp:
+                payload = bytearray()
+                for chunk in resp.iter_bytes():
+                    if len(chunk) > _PW_MAX_RESPONSE_BYTES - len(payload):
+                        route.abort("failed")
+                        return
+                    payload.extend(chunk)
     except BlockedUrlError:
         route.abort("blockedbyclient")
         return
@@ -447,7 +456,7 @@ def enforce_playwright_route(route: Any, request: Any, *, context: Any = None) -
     route.fulfill(
         status=resp.status_code,
         headers=_format_playwright_response_headers(resp),
-        body=resp.content,
+        body=bytes(payload),
     )
 
 
