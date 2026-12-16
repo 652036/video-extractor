@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import random
@@ -13,7 +14,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from ..network import policy_client
+from ..network import policy_async_client, policy_client
 from ..redaction import redact_exception, redact_text
 from ..urls import is_douyin, is_kuaishou
 from ..util import hostname_of, platform_of
@@ -186,13 +187,7 @@ def _json_or_none(resp: httpx.Response) -> Any:
         return None
 
 
-def _try_17change(url: str) -> dict:
-    body = {"link": url}
-    try:
-        with policy_client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
-            resp = client.post(PARSE_17, json=body, headers=_sign_17(body))
-    except Exception as exc:
-        return _fail("17change", redact_exception(exc))
+def _parse_17change_response(url: str, resp: httpx.Response) -> dict:
     if not 200 <= resp.status_code < 300:
         return _fail("17change", f"HTTP {resp.status_code}")
     payload = _json_or_none(resp)
@@ -213,16 +208,26 @@ def _try_17change(url: str) -> dict:
     return out
 
 
-def _try_evil0ctal(url: str) -> dict:
-    if not is_douyin(url):
-        return _fail("douyin.wtf", "仅处理抖音")
-    params = {"url": url, "minimal": "true"}
-    headers = {"User-Agent": SITE_UA, "Accept": "application/json"}
+def _try_17change(url: str) -> dict:
+    body = {"link": url}
     try:
         with policy_client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
-            resp = client.get(EVIL_HYBRID, params=params, headers=headers)
+            resp = client.post(PARSE_17, json=body, headers=_sign_17(body))
     except Exception as exc:
-        return _fail("douyin.wtf", redact_exception(exc))
+        return _fail("17change", redact_exception(exc))
+    return _parse_17change_response(url, resp)
+
+
+async def _try_17change_async(client: httpx.AsyncClient, url: str) -> dict:
+    body = {"link": url}
+    try:
+        resp = await client.post(PARSE_17, json=body, headers=_sign_17(body))
+    except Exception as exc:
+        return _fail("17change", redact_exception(exc))
+    return _parse_17change_response(url, resp)
+
+
+def _parse_evil0ctal_response(url: str, resp: httpx.Response) -> dict:
     if not 200 <= resp.status_code < 300:
         return _fail("douyin.wtf", f"HTTP {resp.status_code}")
     payload = _json_or_none(resp)
@@ -245,15 +250,32 @@ def _try_evil0ctal(url: str) -> dict:
     return out
 
 
-def _try_yujn(url: str) -> dict:
+def _try_evil0ctal(url: str) -> dict:
     if not is_douyin(url):
-        return _fail("yujn", "仅处理抖音")
+        return _fail("douyin.wtf", "仅处理抖音")
+    params = {"url": url, "minimal": "true"}
     headers = {"User-Agent": SITE_UA, "Accept": "application/json"}
     try:
         with policy_client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
-            resp = client.get(YUJN_DY, params={"msg": url}, headers=headers)
+            resp = client.get(EVIL_HYBRID, params=params, headers=headers)
     except Exception as exc:
-        return _fail("yujn", redact_exception(exc))
+        return _fail("douyin.wtf", redact_exception(exc))
+    return _parse_evil0ctal_response(url, resp)
+
+
+async def _try_evil0ctal_async(client: httpx.AsyncClient, url: str) -> dict:
+    if not is_douyin(url):
+        return _fail("douyin.wtf", "仅处理抖音")
+    params = {"url": url, "minimal": "true"}
+    headers = {"User-Agent": SITE_UA, "Accept": "application/json"}
+    try:
+        resp = await client.get(EVIL_HYBRID, params=params, headers=headers)
+    except Exception as exc:
+        return _fail("douyin.wtf", redact_exception(exc))
+    return _parse_evil0ctal_response(url, resp)
+
+
+def _parse_yujn_response(url: str, resp: httpx.Response) -> dict:
     if not 200 <= resp.status_code < 300:
         return _fail("yujn", f"HTTP {resp.status_code}")
     payload = _json_or_none(resp)
@@ -272,13 +294,30 @@ def _try_yujn(url: str) -> dict:
     return out
 
 
-def _try_tenapi(url: str) -> dict:
-    headers = {"User-Agent": SITE_UA}
+def _try_yujn(url: str) -> dict:
+    if not is_douyin(url):
+        return _fail("yujn", "仅处理抖音")
+    headers = {"User-Agent": SITE_UA, "Accept": "application/json"}
     try:
         with policy_client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
-            resp = client.post(TENAPI_V2, data={"url": url}, headers=headers)
+            resp = client.get(YUJN_DY, params={"msg": url}, headers=headers)
     except Exception as exc:
-        return _fail("tenapi", redact_exception(exc))
+        return _fail("yujn", redact_exception(exc))
+    return _parse_yujn_response(url, resp)
+
+
+async def _try_yujn_async(client: httpx.AsyncClient, url: str) -> dict:
+    if not is_douyin(url):
+        return _fail("yujn", "仅处理抖音")
+    headers = {"User-Agent": SITE_UA, "Accept": "application/json"}
+    try:
+        resp = await client.get(YUJN_DY, params={"msg": url}, headers=headers)
+    except Exception as exc:
+        return _fail("yujn", redact_exception(exc))
+    return _parse_yujn_response(url, resp)
+
+
+def _parse_tenapi_response(url: str, resp: httpx.Response) -> dict:
     if not 200 <= resp.status_code < 300:
         return _fail("tenapi", f"HTTP {resp.status_code}")
     payload = _json_or_none(resp)
@@ -297,6 +336,25 @@ def _try_tenapi(url: str) -> dict:
     if cover:
         out["thumbnail"] = cover
     return out
+
+
+def _try_tenapi(url: str) -> dict:
+    headers = {"User-Agent": SITE_UA}
+    try:
+        with policy_client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
+            resp = client.post(TENAPI_V2, data={"url": url}, headers=headers)
+    except Exception as exc:
+        return _fail("tenapi", redact_exception(exc))
+    return _parse_tenapi_response(url, resp)
+
+
+async def _try_tenapi_async(client: httpx.AsyncClient, url: str) -> dict:
+    headers = {"User-Agent": SITE_UA}
+    try:
+        resp = await client.post(TENAPI_V2, data={"url": url}, headers=headers)
+    except Exception as exc:
+        return _fail("tenapi", redact_exception(exc))
+    return _parse_tenapi_response(url, resp)
 
 
 class WebParserEngine:
@@ -351,5 +409,58 @@ class WebParserEngine:
                 errors.append("webparser: 公共解析超时")
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
+        detail = "；".join(errors[:6]) if errors else "所有公共解析均失败"
+        return {"ok": False, "error": detail[:400]}
+
+    async def extract_async(self, url: str) -> dict:
+        from ..media_validation import validate_result_async
+
+        backends: list[tuple[str, Any]] = [("17change", _try_17change_async)]
+        if is_douyin(url):
+            backends.append(("douyin.wtf", _try_evil0ctal_async))
+            backends.append(("yujn", _try_yujn_async))
+        backends.append(("tenapi", _try_tenapi_async))
+
+        errors: list[str] = []
+        async with policy_async_client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
+            async def checked_backend(fn):
+                return await validate_result_async(await fn(client, url))
+
+            tasks: dict[asyncio.Task, str] = {
+                asyncio.create_task(checked_backend(fn), name=f"webparser-{name}"): name
+                for name, fn in backends
+            }
+            deadline = time.monotonic() + RACE_TIMEOUT
+            try:
+                pending: set[asyncio.Task] = set(tasks)
+                while pending:
+                    remain = deadline - time.monotonic()
+                    if remain <= 0:
+                        errors.append("webparser: 公共解析超时")
+                        break
+                    done, pending = await asyncio.wait(
+                        pending, timeout=remain, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if not done:
+                        errors.append("webparser: 公共解析超时")
+                        break
+                    for task in done:
+                        name = tasks[task]
+                        try:
+                            result = task.result()
+                        except asyncio.CancelledError:
+                            continue
+                        except Exception as exc:
+                            errors.append(f"{name}: {str(exc)[:120]}")
+                            continue
+                        if result and result.get("ok") and result.get("direct_url"):
+                            log.info("webparser win backend=%s", result.get("extractor_key") or name)
+                            return result
+                        errors.append((result or {}).get("error") or f"{name}: 失败")
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
         detail = "；".join(errors[:6]) if errors else "所有公共解析均失败"
         return {"ok": False, "error": detail[:400]}

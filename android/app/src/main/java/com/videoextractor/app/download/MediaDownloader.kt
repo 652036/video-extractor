@@ -40,7 +40,6 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
-import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.util.concurrent.ConcurrentHashMap
@@ -1076,82 +1075,55 @@ object MediaDownloader {
         }
     }
 
+    internal fun supportsPendingGalleryWrites(sdk: Int): Boolean = sdk >= Build.VERSION_CODES.Q
+
     internal fun openRandomAccessOutput(context: Context, displayName: String, mimeType: String): RandomAccessTarget? {
+        // Legacy public Movies files have no IS_PENDING isolation. Use the existing
+        // sequential fallback instead of exposing an unvalidated sparse target.
+        if (!supportsPendingGalleryWrites(Build.VERSION.SDK_INT)) return null
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
-                    put(MediaStore.Video.Media.MIME_TYPE, mimeType)
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/$GALLERY_SUBDIR")
-                    put(MediaStore.Video.Media.IS_PENDING, 1)
-                }
-                val resolver = context.contentResolver
-                val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                val uri = synchronized(pendingRowsLock) {
-                    val pendingUri = resolver.insert(collection, values) ?: return null
-                    registerActivePendingUri(pendingUri.toString())
-                    pendingUri
-                }
-                val uriStr = uri.toString()
-                var pfd: ParcelFileDescriptor? = null
-                val stream = try {
-                    pfd = resolver.openFileDescriptor(uri, "rw")
-                        ?: throw IOException("无法打开系统相册文件")
-                    ParcelFileDescriptor.AutoCloseOutputStream(pfd)
-                } catch (_: Exception) {
-                    runCatching { pfd?.close() }
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Video.Media.MIME_TYPE, mimeType)
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/$GALLERY_SUBDIR")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val uri = synchronized(pendingRowsLock) {
+                val pendingUri = resolver.insert(collection, values) ?: return null
+                registerActivePendingUri(pendingUri.toString())
+                pendingUri
+            }
+            val uriStr = uri.toString()
+            var pfd: ParcelFileDescriptor? = null
+            val stream = try {
+                pfd = resolver.openFileDescriptor(uri, "rw")
+                    ?: throw IOException("无法打开系统相册文件")
+                ParcelFileDescriptor.AutoCloseOutputStream(pfd)
+            } catch (_: Exception) {
+                runCatching { pfd?.close() }
+                runCatching { resolver.delete(uri, null, null) }
+                synchronized(pendingRowsLock) { unregisterActivePendingUri(uriStr) }
+                return null
+            }
+            val closeAction = {
+                runCatching { stream.close() }
+                runCatching { pfd?.close() }
+                Unit
+            }
+            RandomAccessTarget(
+                channel = stream.channel,
+                uri = uri,
+                uriString = uriStr,
+                legacyFile = null,
+                closeAction = closeAction,
+                cleanup = {
+                    closeAction()
                     runCatching { resolver.delete(uri, null, null) }
                     synchronized(pendingRowsLock) { unregisterActivePendingUri(uriStr) }
-                    return null
-                }
-                val closeAction = {
-                    runCatching { stream.close() }
-                    runCatching { pfd?.close() }
-                    Unit
-                }
-                RandomAccessTarget(
-                    channel = stream.channel,
-                    uri = uri,
-                    uriString = uriStr,
-                    legacyFile = null,
-                    closeAction = closeAction,
-                    cleanup = {
-                        closeAction()
-                        runCatching { resolver.delete(uri, null, null) }
-                        synchronized(pendingRowsLock) { unregisterActivePendingUri(uriStr) }
-                    },
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                val dir = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
-                    GALLERY_SUBDIR,
-                )
-                if (!dir.exists()) dir.mkdirs()
-                val file = File(dir, displayName)
-                val raf = try {
-                    RandomAccessFile(file, "rw")
-                } catch (_: Exception) {
-                    runCatching { file.delete() }
-                    return null
-                }
-                val uri = Uri.fromFile(file)
-                val closeAction = {
-                    runCatching { raf.close() }
-                    Unit
-                }
-                RandomAccessTarget(
-                    channel = raf.channel,
-                    uri = uri,
-                    uriString = uri.toString(),
-                    legacyFile = file,
-                    closeAction = closeAction,
-                    cleanup = {
-                        closeAction()
-                        runCatching { file.delete() }
-                    },
-                )
-            }
+                },
+            )
         } catch (_: Exception) {
             null
         }
