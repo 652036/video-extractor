@@ -51,6 +51,14 @@ object SniffHelper {
     )
 
     private val REDDIT_SILENT_TRACK_MP4_RE = Regex("/(?:dash|cmaf)_[^/]*\\.mp4$")
+    private val REDDIT_VARIANT_HLS_RE = Regex("/(?:hls|cmaf|dash)_[^/]*\\.m3u8$")
+
+    fun isRedditVariantHlsUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        if (!UrlUtils.hostMatches(UrlUtils.hostnameOf(url), "v.redd.it")) return false
+        val path = url.lowercase().substringBefore('?').substringBefore('#')
+        return REDDIT_VARIANT_HLS_RE.containsMatchIn(path)
+    }
 
     fun looksLikeMediaUrl(url: String?): Boolean {
         if (url == null || !UrlUtils.isHttpsUrl(url)) return false
@@ -58,7 +66,7 @@ object SniffHelper {
         if (REJECT_WORDS.any { low.contains(it) }) return false
         val path = low.substringBefore('?').substringBefore('#')
         if (UrlUtils.hostMatches(UrlUtils.hostnameOf(url), "v.redd.it") &&
-            REDDIT_SILENT_TRACK_MP4_RE.containsMatchIn(path)
+            (REDDIT_SILENT_TRACK_MP4_RE.containsMatchIn(path) || REDDIT_VARIANT_HLS_RE.containsMatchIn(path))
         ) return false
         return low.contains(".mp4") ||
             low.contains(".m3u8") ||
@@ -150,7 +158,9 @@ object SniffHelper {
         if (candidateIsStructured) return true
         val currentIsManifest = current.isHls || current.isDash
         val candidateIsManifest = candidate.isHls || candidate.isDash
-        if (isRedditCapture(current) && currentIsManifest && !candidateIsManifest) {
+        if (isRedditCapture(current) && currentIsManifest &&
+            (!candidateIsManifest || isRedditVariantHlsUrl(candidate.directUrl))
+        ) {
             return false
         }
         return true
