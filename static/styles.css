@@ -50,6 +50,7 @@ textarea {
   border: 1px solid var(--control-border); border-radius: 12px;
   padding: 12px 14px; font-size: 15px;
 }
+textarea::placeholder { color: var(--muted); opacity: 1; }
 textarea:focus { border-color: var(--accent); }
 textarea[aria-invalid="true"] { border-color: var(--danger); }
 button:focus-visible,

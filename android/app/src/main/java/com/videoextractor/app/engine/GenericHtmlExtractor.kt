@@ -9,6 +9,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 
 object GenericHtmlExtractor {
+    private const val MAX_HTML_BYTES = 256_000L
+
     private val OG_VIDEO_RE = Regex(
         """<meta[^>]+(?:property|name)=["'](?:og:video:secure_url|og:video:url|og:video|twitter:player:stream)["'][^>]+content=["']([^"']+)["']""",
         RegexOption.IGNORE_CASE,
@@ -87,7 +89,7 @@ object GenericHtmlExtractor {
                     )
                 }
                 if (!contentType.contains("html") && !contentType.contains("xml")) return null
-                parseHtml(resp.body?.string()?.take(256_000).orEmpty(), resp.request.url.toString())
+                parseHtml(HttpClients.readBoundedString(resp, MAX_HTML_BYTES), resp.request.url.toString())
             }
         } catch (blocked: BlockedUrlException) {
             ExtractResult.Blocked(blocked.message ?: UrlUtils.NON_PUBLIC_HOST_ERROR)

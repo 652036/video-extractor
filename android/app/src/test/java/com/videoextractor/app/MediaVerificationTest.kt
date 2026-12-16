@@ -81,6 +81,15 @@ class MediaVerificationTest {
         assertTrue(api.video.canDownload)
     }
 
+    @Test fun sniffedKuaishouTracksAreRestrictedWhileKuaishouShareRemainsDownloadable() {
+        val kuaishouPage = "https://www.kuaishou.com/short-video/3xabc123"
+        val sniffed = MediaVerifier.verify(ExtractResult.Success(video(kuaishouPage, "webview-sniff")), client(200, mp4)) as ExtractResult.Success
+        assertFalse(sniffed.video.canDownload)
+
+        val share = MediaVerifier.verify(ExtractResult.Success(video(kuaishouPage, "kuaishou-share")), client(200, mp4)) as ExtractResult.Success
+        assertTrue(share.video.canDownload)
+    }
+
     @Test fun redirectDoesNotCarryPrivateCookieToAnotherPathOrDowngradeHttps() {
         val original = Request.Builder().url("https://media.example.com/private/start")
             .header("Cookie", "sid=fake-private").build()
