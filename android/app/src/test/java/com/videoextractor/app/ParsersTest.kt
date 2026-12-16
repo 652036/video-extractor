@@ -120,6 +120,29 @@ class ParsersTest {
     }
 
     @Test
+    fun kuaishouPrefersLaterMuxedStateEvenWhenFirstManifestHasMetadata() {
+        val pageUrl = "https://www.kuaishou.com/short-video/3xmuxed01"
+        val manifest = """
+            <script>window.INIT_STATE = {"photo":{
+                "photoId":"3xmuxed01", "caption":"首段标题", "coverUrl":"https://example.com/cover.jpg",
+                "manifest":{"adaptationSet":[{"representation":[{"url":"https://v2.kwaicdn.com/video.mp4"}]}]}
+            }};</script>
+        """.trimIndent()
+        val muxed = """
+            <script>window.__INITIAL_STATE__ = {"photo":{
+                "photoId":"3xmuxed01", "photoUrl":"https://v2.kwaicdn.com/muxed.mp4"
+            }};</script>
+        """.trimIndent()
+
+        for (html in listOf(manifest + muxed, muxed + manifest)) {
+            val video = (KuaishouExtractor.parseShareHtml(html, pageUrl) as ExtractResult.Success).video
+            assertEquals("https://v2.kwaicdn.com/muxed.mp4", video.directUrl)
+            assertEquals("首段标题", video.title)
+            assertEquals("https://example.com/cover.jpg", video.thumbnailUrl)
+        }
+    }
+
+    @Test
     fun kuaishouSingleAdaptationSetSelectsHighestBitrateAndNormalizesUrl() {
         val pageUrl = "https://www.kuaishou.com/short-video/3xsingle1"
         val html = """

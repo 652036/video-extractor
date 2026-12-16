@@ -27,7 +27,8 @@ object KuaishouExtractor {
         val targetId = UrlUtils.kuaishouIdOf(pageUrl) ?: return null
         var title = "快手视频"
         var cover: String? = null
-        var best: String? = null
+        var muxed: String? = null
+        var fallback: String? = null
 
         for (m in STATE_RE.findAll(html)) {
             try {
@@ -43,16 +44,16 @@ object KuaishouExtractor {
                 if (cover == null) {
                     cover = extractCover(photo)
                 }
-                if (best == null) {
-                    best = extractBestUrl(photo)
-                }
-                if (best != null && title != "快手视频" && cover != null) break
+                // A later state block can contain a muxed stream even if a manifest appeared first.
+                if (muxed == null) muxed = extractMuxedUrl(photo)
+                if (muxed == null && fallback == null) fallback = extractManifestUrl(photo)
+                if (muxed != null && title != "快手视频" && cover != null) break
             } catch (_: Exception) {
                 // ignore malformed state block
             }
         }
 
-        val directUrl = best ?: return null
+        val directUrl = muxed ?: fallback ?: return null
         return ExtractResult.Success(
             ExtractedVideo(
                 title = title.lines().first().take(120),
@@ -136,7 +137,7 @@ object KuaishouExtractor {
         }
     }
 
-    private fun extractBestUrl(photo: JSONObject): String? {
+    private fun extractMuxedUrl(photo: JSONObject): String? {
         for (key in MUXED_URL_KEYS) {
             if (!photo.has(key)) continue
             val candidates = mutableListOf<String>()
@@ -145,6 +146,10 @@ object KuaishouExtractor {
             if (best != null) return best
         }
 
+        return null
+    }
+
+    private fun extractManifestUrl(photo: JSONObject): String? {
         urlFromAdaptationSets(photo.optJSONObject("manifest")?.optJSONArray("adaptationSet"))?.let { return it }
 
         val vrJson = photo.optJSONObject("videoResource")?.optJSONObject("json")
