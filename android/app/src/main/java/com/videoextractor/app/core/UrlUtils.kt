@@ -847,6 +847,8 @@ object UrlUtils {
         return null
     }
 
+    private const val TB_SHORT_MAX_BODY_BYTES = 32_768L
+
     private fun followTbShort(url: String, noRedirectClient: OkHttpClient): String? {
         return try {
             val req = Request.Builder()
@@ -863,7 +865,7 @@ object UrlUtils {
                         return resp.request.url.resolve(loc)?.takeIf { it.isHttps }?.toString()
                     }
                 }
-                val body = resp.body?.string()?.take(32_768).orEmpty()
+                val body = HttpClients.readBoundedString(resp, TB_SHORT_MAX_BODY_BYTES)
                 extractTbJsRedirect(body)
             }
         } catch (_: Exception) {

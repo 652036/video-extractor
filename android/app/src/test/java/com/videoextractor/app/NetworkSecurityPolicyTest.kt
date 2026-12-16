@@ -295,10 +295,13 @@ class NetworkSecurityPolicyTest {
         assertNull("Stale result should be cleared on new share intent", state.result)
         assertFalse("Share intent should not auto-start parsing", state.isParsing)
         assertFalse("engine.extract must not be invoked on ACTION_SEND", extractInvoked)
+        assertEquals("已接收分享链接", state.snackbarMessage)
 
-        // Blank shared text should be ignored
+        // Blank shared text should be ignored without emitting a snackbar
+        vm.clearSnackbar()
         vm.onSharedTextReceived("   ")
         assertEquals("https://www.bilibili.com/video/BV1xx411c7mD", vm.state.value.inputText)
+        assertNull(vm.state.value.snackbarMessage)
         assertFalse(extractInvoked)
     }
 

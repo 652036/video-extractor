@@ -1,5 +1,6 @@
 package com.videoextractor.app
 
+import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.engine.BilibiliExtractor
 import com.videoextractor.app.engine.DouyinExtractor
 import com.videoextractor.app.engine.FacebookExtractor
@@ -15,10 +16,19 @@ import com.videoextractor.app.engine.XianyuExtractor
 import com.videoextractor.app.engine.XiaohongshuExtractor
 import com.videoextractor.app.engine.YouTubeExtractor
 import com.videoextractor.app.model.ExtractResult
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
+import okhttp3.Request
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.asResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.GzipSink
+import okio.GzipSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -26,6 +36,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicLong
 
 class ParsersTest {
 
@@ -71,6 +82,195 @@ class ParsersTest {
         assertTrue(res is ExtractResult.Success)
         val vid = (res as ExtractResult.Success).video
         assertEquals("https://txmov2.a.kwaicdn.com/upic/2026/video_clean.mp4", vid.directUrl)
+    }
+
+    @Test
+    fun kuaishouPrefersMuxedFieldsOverSplitAdaptationSets() {
+        val pageUrl = "https://www.kuaishou.com/short-video/3xmuxed01"
+        val withMainMvUrls = """
+            <script>window.__APOLLO_STATE__ = {
+              "defaultClient": {
+                "VisionVideoDetailPhoto:3xmuxed01": {
+                  "id": "3xmuxed01",
+                  "caption": "优先主直链",
+                  "mainMvUrls": [{"url": "https://cdn.example.com/muxed_main.mp4"}],
+                  "photoUrl": "https://txmov2.a.kwaicdn.com/upic/2026/photo_fallback.mp4",
+                  "manifest": {
+                    "adaptationSet": [
+                      {"contentType": "video", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/2026/video_only.mp4", "maxBitrate": 5000000}]},
+                      {"contentType": "audio", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/2026/audio_only.mp4", "maxBitrate": 128000}]}
+                    ]
+                  }
+                }
+              }
+            };</script>
+        """.trimIndent()
+        val resMain = KuaishouExtractor.parseShareHtml(withMainMvUrls, pageUrl)
+        assertTrue(resMain is ExtractResult.Success)
+        assertEquals("https://cdn.example.com/muxed_main.mp4", (resMain as ExtractResult.Success).video.directUrl)
+
+        val withPhotoUrl = """
+            <script>window.__APOLLO_STATE__ = {
+              "defaultClient": {
+                "VisionVideoDetailPhoto:3xmuxed01": {
+                  "id": "3xmuxed01",
+                  "photoUrl": "https://cdn.example.com/muxed_photo.mp4",
+                  "manifest": {
+                    "adaptationSet": [
+                      {"contentType": "video", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/2026/video_only.mp4", "maxBitrate": 5000000}]},
+                      {"contentType": "audio", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/2026/audio_only.mp4", "maxBitrate": 128000}]}
+                    ]
+                  }
+                }
+              }
+            };</script>
+        """.trimIndent()
+        val resPhoto = KuaishouExtractor.parseShareHtml(withPhotoUrl, pageUrl)
+        assertTrue(resPhoto is ExtractResult.Success)
+        assertEquals("https://cdn.example.com/muxed_photo.mp4", (resPhoto as ExtractResult.Success).video.directUrl)
+    }
+
+    @Test
+    fun kuaishouPrefersLaterMuxedStateEvenWhenFirstManifestHasMetadata() {
+        val pageUrl = "https://www.kuaishou.com/short-video/3xmuxed01"
+        val manifest = """
+            <script>window.INIT_STATE = {"photo":{
+                "photoId":"3xmuxed01", "caption":"首段标题", "coverUrl":"https://example.com/cover.jpg",
+                "manifest":{"adaptationSet":[{"representation":[{"url":"https://v2.kwaicdn.com/video.mp4"}]}]}
+            }};</script>
+        """.trimIndent()
+        val muxed = """
+            <script>window.__INITIAL_STATE__ = {"photo":{
+                "photoId":"3xmuxed01", "photoUrl":"https://v2.kwaicdn.com/muxed.mp4"
+            }};</script>
+        """.trimIndent()
+
+        for (html in listOf(manifest + muxed, muxed + manifest)) {
+            val video = (KuaishouExtractor.parseShareHtml(html, pageUrl) as ExtractResult.Success).video
+            assertEquals("https://v2.kwaicdn.com/muxed.mp4", video.directUrl)
+            assertEquals("首段标题", video.title)
+            assertEquals("https://example.com/cover.jpg", video.thumbnailUrl)
+        }
+    }
+
+    @Test
+    fun kuaishouSingleAdaptationSetSelectsHighestBitrateAndNormalizesUrl() {
+        val pageUrl = "https://www.kuaishou.com/short-video/3xsingle1"
+        val html = """
+            <script>window.__APOLLO_STATE__ = {
+              "defaultClient": {
+                "VisionVideoDetailPhoto:3xsingle1": {
+                  "id": "3xsingle1",
+                  "caption": "单轨选最高码率",
+                  "manifest": {
+                    "adaptationSet": [
+                      {
+                        "representation": [
+                          {"url": "http:\/\/v2.kwaicdn.com\/upic\/low.mp4?a=1\u0026b=2", "avgBitrate": 800000},
+                          {"url": "http:\/\/v2.kwaicdn.com\/upic\/high.mp4?a=1\u0026b=2", "maxBitrate": 2400000},
+                          {"url": "https://v2.kwaicdn.com/upic/mid.mp4", "maxBitrate": 1200000}
+                        ]
+                      }
+                    ]
+                  }
+                }
+              }
+            };</script>
+        """.trimIndent()
+        val res = KuaishouExtractor.parseShareHtml(html, pageUrl)
+        assertTrue(res is ExtractResult.Success)
+        val vid = (res as ExtractResult.Success).video
+        assertEquals("https://v2.kwaicdn.com/upic/high.mp4?a=1&b=2", vid.directUrl)
+    }
+
+    @Test
+    fun kuaishouRejectsSplitAdaptationSetsInBothOrdersAndVideoResource() {
+        val pageUrl = "https://www.kuaishou.com/short-video/3xsplit01"
+
+        val videoThenAudio = """
+            <script>window.__APOLLO_STATE__ = {
+              "defaultClient": {
+                "VisionVideoDetailPhoto:3xsplit01": {
+                  "id": "3xsplit01",
+                  "manifest": {
+                    "adaptationSet": [
+                      {"contentType": "video", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/video_only.mp4", "maxBitrate": 3000000}]},
+                      {"contentType": "audio", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/audio_only.mp4", "maxBitrate": 128000}]}
+                    ]
+                  }
+                }
+              }
+            };</script>
+        """.trimIndent()
+        assertNull(KuaishouExtractor.parseShareHtml(videoThenAudio, pageUrl))
+
+        val audioThenVideo = """
+            <script>window.__APOLLO_STATE__ = {
+              "defaultClient": {
+                "VisionVideoDetailPhoto:3xsplit01": {
+                  "id": "3xsplit01",
+                  "manifest": {
+                    "adaptationSet": [
+                      {"mime_type": "audio/mp4", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/audio_only.mp4", "maxBitrate": 128000}]},
+                      {"mime_type": "video/mp4", "representation": [{"url": "https://txmov2.a.kwaicdn.com/upic/video_only.mp4", "maxBitrate": 3000000}]}
+                    ]
+                  }
+                }
+              }
+            };</script>
+        """.trimIndent()
+        assertNull(KuaishouExtractor.parseShareHtml(audioThenVideo, pageUrl))
+
+        val videoResourceSplit = """
+            <script>window.__APOLLO_STATE__ = {
+              "defaultClient": {
+                "VisionVideoDetailPhoto:3xsplit01": {
+                  "id": "3xsplit01",
+                  "videoResource": {
+                    "json": {
+                      "h264": {
+                        "adaptationSet": [
+                          {"representation": [{"mimeType": "video/mp4", "url": "https://txmov2.a.kwaicdn.com/upic/h264_video.mp4", "maxBitrate": 2500000}]},
+                          {"representation": [{"mimeType": "audio/mp4", "url": "https://txmov2.a.kwaicdn.com/upic/h264_audio.mp4", "maxBitrate": 96000}]}
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            };</script>
+        """.trimIndent()
+        assertNull(KuaishouExtractor.parseShareHtml(videoResourceSplit, pageUrl))
+
+        // When short-video page only has split DASH, extract falls back to v.m.chenzhongtech.com/fw/photo/{id}
+        val muxedShareHtml = """
+            <script>window.INIT_STATE = {
+              "photo": {
+                "photoId": "3xsplit01",
+                "caption": "分享页完整流",
+                "mainMvUrls": [{"url": "https://txmov2.a.kwaicdn.com/upic/muxed_share.mp4"}]
+              }
+            };</script>
+        """.trimIndent()
+        val seenUrls = mutableListOf<String>()
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            seenUrls.add(url)
+            val body = if (url.contains("v.m.chenzhongtech.com/fw/photo/3xsplit01")) muxedShareHtml else videoThenAudio
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                .body(body.toResponseBody()).build()
+        }.build()
+        val extracted = KuaishouExtractor.extract(pageUrl, client)
+        assertTrue(extracted is ExtractResult.Success)
+        assertEquals("https://txmov2.a.kwaicdn.com/upic/muxed_share.mp4", (extracted as ExtractResult.Success).video.directUrl)
+        assertEquals(
+            listOf(
+                "https://www.kuaishou.com/short-video/3xsplit01",
+                "https://v.m.chenzhongtech.com/fw/photo/3xsplit01",
+            ),
+            seenUrls,
+        )
     }
 
     @Test
@@ -457,5 +657,134 @@ class ParsersTest {
             "https://aweme.snssdk.com/aweme/v1/play/?video_id=v0d00fg10000dc9rnl7og65r5abav8tg&ratio=1080p&line=0",
             (res as ExtractResult.Success).video.directUrl,
         )
+    }
+
+    @Test
+    fun genericHtmlExtractorBoundsOversizedResponseStream() {
+        val totalBytes = 2L * 1024L * 1024L
+        val prefix = (
+            """<html><head><meta property="og:title" content="Bounded Video"/>""" +
+                """<meta property="og:video" content="https://cdn.example.com/bounded.mp4"/></head><body>"""
+            ).toByteArray(Charsets.UTF_8)
+        val bytesRead = AtomicLong(0L)
+
+        val countingSource = object : Source {
+            private var emitted = 0L
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                if (emitted >= totalBytes) return -1L
+                val toEmit = minOf(byteCount, totalBytes - emitted).toInt()
+                val chunk = ByteArray(toEmit) { idx ->
+                    val pos = emitted + idx
+                    if (pos < prefix.size) prefix[pos.toInt()] else 'a'.code.toByte()
+                }
+                sink.write(chunk)
+                emitted += toEmit
+                bytesRead.addAndGet(toEmit.toLong())
+                return toEmit.toLong()
+            }
+
+            override fun timeout(): Timeout = Timeout.NONE
+            override fun close() = Unit
+        }
+
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "text/html; charset=utf-8")
+                .body(countingSource.buffer().asResponseBody("text/html; charset=utf-8".toMediaType(), totalBytes))
+                .build()
+        }.build()
+
+        val res = GenericHtmlExtractor.extract("https://example.com/oversized.html", client)
+        assertTrue(res is ExtractResult.Success)
+        val video = (res as ExtractResult.Success).video
+        assertEquals("https://cdn.example.com/bounded.mp4", video.directUrl)
+        assertEquals("Bounded Video", video.title)
+        assertTrue(
+            "Expected bounded read <= ${256_000L + 65_536L}, got ${bytesRead.get()}",
+            bytesRead.get() in 256_000L..(256_000L + 65_536L),
+        )
+    }
+
+    @Test
+    fun readBoundedStringHonorsCharsetAndBomWithinByteLimit() {
+        fun decode(bytes: ByteArray, limit: Long): String = Response.Builder()
+            .request(Request.Builder().url("https://example.com/charset").build())
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(bytes.toResponseBody("text/html; charset=iso-8859-1".toMediaType()))
+            .build().use { HttpClients.readBoundedString(it, limit) }
+
+        assertEquals("café", decode("cafétail".toByteArray(Charsets.ISO_8859_1), 4L))
+        // A BOM overrides the declared charset and consumes three bytes of the budget.
+        assertEquals("中", decode("\uFEFF中tail".toByteArray(Charsets.UTF_8), 6L))
+    }
+
+    @Test
+    fun readBoundedStringHandlesSplitMultibyteUtf8AndGzipStreams() {
+        val dummyReq = Request.Builder().url("https://example.com/utf8").build()
+
+        // "AB" (2 bytes) + "中" (3 bytes) + "🎬" (4 bytes) + "tail"
+        val multiByteBytes = "AB中🎬tail".toByteArray(Charsets.UTF_8)
+        Response.Builder()
+            .request(dummyReq)
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(multiByteBytes.toResponseBody("text/html; charset=utf-8".toMediaType()))
+            .build().use { resp ->
+                // Cut in the middle of 3-byte '中' (bytes 2..4)
+                val decoded = HttpClients.readBoundedString(resp, 4L)
+                assertTrue(decoded.startsWith("AB"))
+                assertTrue(decoded.contains('\uFFFD'))
+            }
+
+        Response.Builder()
+            .request(dummyReq)
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(multiByteBytes.toResponseBody("text/html; charset=utf-8".toMediaType()))
+            .build().use { resp ->
+                assertEquals("", HttpClients.readBoundedString(resp, 0L))
+            }
+
+        // Gzip-compressed 128 KiB stream capped at 4,096 decompressed bytes
+        val uncompressedSize = 128 * 1024
+        val compressedBuffer = Buffer()
+        GzipSink(compressedBuffer).buffer().use { gzipOut ->
+            gzipOut.writeUtf8("x".repeat(uncompressedSize))
+        }
+        val decompressedBytesRead = AtomicLong(0L)
+        val gzipSource = GzipSource(compressedBuffer)
+        val countingDecompressed = object : Source {
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                val n = gzipSource.read(sink, byteCount)
+                if (n > 0L) decompressedBytesRead.addAndGet(n)
+                return n
+            }
+
+            override fun timeout(): Timeout = gzipSource.timeout()
+            override fun close() = gzipSource.close()
+        }
+        Response.Builder()
+            .request(dummyReq)
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .body(countingDecompressed.buffer().asResponseBody("text/html; charset=utf-8".toMediaType(), -1L))
+            .build().use { resp ->
+                val text = HttpClients.readBoundedString(resp, 4_096L)
+                assertEquals(4_096, text.length)
+                assertTrue(
+                    "Expected bounded decompressed read <= ${4_096L + 8_192L}, got ${decompressedBytesRead.get()}",
+                    decompressedBytesRead.get() <= 4_096L + 8_192L,
+                )
+            }
     }
 }

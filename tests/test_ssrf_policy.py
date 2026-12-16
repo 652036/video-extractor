@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
+import logging
 import socket
 import sys
 import time
@@ -25,7 +27,9 @@ from app.network import (
     _PinnedSyncBackend,
     async_blocked_result_url,
     blocked_result_url,
+    configure_playwright_context,
     enforce_playwright_route,
+    enforce_playwright_websocket,
     ensure_allowed_url,
     policy_async_client,
     policy_client,
@@ -168,23 +172,35 @@ def test_pinned_async_backend_blocks_dns_rebinding_and_pins_validated_ip(monkeyp
     async def scenario():
         calls = {"count": 0}
 
-        def rebinding_getaddrinfo(host, port, type=0):
+        def loopback_getaddrinfo(host, port, type=0):
             calls["count"] += 1
-            ip = "93.184.216.34" if calls["count"] == 1 else "127.0.0.1"
+            return _fake_addrinfo(["127.0.0.1"], port)
+
+        monkeypatch.setattr(network.socket, "getaddrinfo", loopback_getaddrinfo)
+        async with policy_async_client(follow_redirects=True) as client:
+            for static_blocked in (
+                "http://127.0.0.1/canary",
+                "http://localhost/canary",
+                "https://www.netflix.com/title/1",
+            ):
+                with pytest.raises(BlockedUrlError):
+                    await client.get(static_blocked)
+            assert calls["count"] == 0
+
+            with pytest.raises(BlockedUrlError):
+                await client.get("http://rebind.example/video.mp4")
+        # Pinned async transport resolves DNS once at connect time instead of duplicating in the request hook.
+        assert calls["count"] == 1
+
+        connected_hosts: list[str] = []
+        rebind_calls = {"count": 0}
+
+        def rebinding_getaddrinfo(host, port, type=0):
+            rebind_calls["count"] += 1
+            ip = "93.184.216.34" if rebind_calls["count"] == 1 else "127.0.0.1"
             return _fake_addrinfo([ip], port)
 
         monkeypatch.setattr(network.socket, "getaddrinfo", rebinding_getaddrinfo)
-        async with policy_async_client(follow_redirects=True) as client:
-            with pytest.raises(BlockedUrlError):
-                await client.get("http://rebind.example/video.mp4")
-        assert calls["count"] == 2
-
-        connected_hosts: list[str] = []
-        monkeypatch.setattr(
-            network.socket,
-            "getaddrinfo",
-            lambda host, port, type=0: _fake_addrinfo(["93.184.216.34"], port),
-        )
         backend = _PinnedAsyncBackend()
 
         async def fake_inner_connect(host, port, timeout=None, local_address=None, socket_options=None):
@@ -194,6 +210,12 @@ def test_pinned_async_backend_blocks_dns_rebinding_and_pins_validated_ip(monkeyp
         monkeypatch.setattr(backend._inner, "connect_tcp", fake_inner_connect)
         await backend.connect_tcp("cdn.example", 443)
         assert connected_hosts == ["93.184.216.34"]
+        assert rebind_calls["count"] == 1
+
+        with pytest.raises(BlockedUrlError):
+            await backend.connect_tcp("cdn.example", 443)
+        assert connected_hosts == ["93.184.216.34"]
+        assert rebind_calls["count"] == 2
 
         with pytest.raises(BlockedUrlError):
             await backend.connect_unix_socket("/tmp/test.sock")
@@ -490,8 +512,61 @@ def test_douyin_browser_cookie_probe_uses_pinned_policy_on_each_hop(monkeypatch,
     assert calls[-1] == ("https://media.test/hop2", "browser=synthetic")
 
 
-def test_enforce_playwright_route_aborts_blocked_and_continues_allowed():
-    events: list[tuple[str, str | None]] = []
+@pytest.mark.parametrize("tail, expected", [(b"34", b"1234"), (b"345", None)])
+def test_playwright_route_bounds_stream_and_closes_response(monkeypatch, tail, expected):
+    events = []
+    closed = []
+
+    class Chunks(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"12"
+            yield tail
+            if expected is None:
+                pytest.fail("should stop at the first over-budget chunk")
+
+        def close(self):
+            closed.append(True)
+
+    def handler(request):
+        return httpx.Response(200, stream=Chunks())
+
+    monkeypatch.setattr(network, "_PW_MAX_RESPONSE_BYTES", 4)
+    monkeypatch.setattr(
+        network,
+        "policy_client",
+        lambda **kwargs: policy_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    route = SimpleNamespace(
+        abort=lambda reason: events.append(("abort", reason)),
+        fulfill=lambda **kwargs: events.append(("fulfill", kwargs["body"])),
+    )
+    enforce_playwright_route(route, SimpleNamespace(url="https://93.184.216.34/sample"))
+    assert events == ([("abort", "failed")] if expected is None else [("fulfill", expected)])
+    assert closed == [True]
+
+
+def test_enforce_playwright_route_aborts_blocked_and_fulfills_allowed_via_pinned_client(monkeypatch):
+    events: list[tuple[str, object]] = []
+    seen_headers: list[dict[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(req.headers))
+        return httpx.Response(
+            200,
+            headers=[
+                ("Content-Type", "video/mp4"),
+                ("Set-Cookie", "sid=1; Path=/"),
+                ("Set-Cookie", "pref=hd; Path=/"),
+                ("Content-Encoding", "gzip"),
+            ],
+            content=gzip.compress(MP4),
+        )
+
+    monkeypatch.setattr(
+        network,
+        "policy_client",
+        lambda **kwargs: policy_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
 
     class FakeRoute:
         def abort(self, reason=None):
@@ -500,17 +575,200 @@ def test_enforce_playwright_route_aborts_blocked_and_continues_allowed():
         def continue_(self):
             events.append(("continue", None))
 
+        def fulfill(self, **kwargs):
+            events.append(("fulfill", kwargs))
+
     enforce_playwright_route(FakeRoute(), SimpleNamespace(url="http://127.0.0.1:8000/canary"))
     enforce_playwright_route(FakeRoute(), SimpleNamespace(url="http://169.254.169.254/latest/meta-data/"))
     enforce_playwright_route(FakeRoute(), SimpleNamespace(url="file:///canary"))
-    enforce_playwright_route(FakeRoute(), SimpleNamespace(url="https://93.184.216.34/video.mp4"))
+    enforce_playwright_route(
+        FakeRoute(),
+        SimpleNamespace(
+            url="https://93.184.216.34/video.mp4",
+            method="GET",
+            headers={"Referer": "https://www.douyin.com/", "Cookie": "token=abc", "Host": "evil.override"},
+        ),
+    )
 
-    assert events == [
-        ("abort", "blockedbyclient"),
-        ("abort", "blockedbyclient"),
-        ("abort", "blockedbyclient"),
-        ("continue", None),
+    assert [kind for kind, _ in events] == ["abort", "abort", "abort", "fulfill"]
+    assert events[0] == ("abort", "blockedbyclient")
+    assert events[1] == ("abort", "blockedbyclient")
+    assert events[2] == ("abort", "blockedbyclient")
+    fulfilled = events[3][1]
+    assert fulfilled["status"] == 200
+    assert fulfilled["body"] == MP4
+    assert fulfilled["headers"]["content-type"] == "video/mp4"
+    assert fulfilled["headers"]["set-cookie"] == "sid=1; Path=/\npref=hd; Path=/"
+    assert "content-encoding" not in fulfilled["headers"]
+    assert seen_headers[0]["referer"] == "https://www.douyin.com/"
+    assert seen_headers[0]["cookie"] == "token=abc"
+    assert seen_headers[0]["host"] == "93.184.216.34"
+
+
+@pytest.mark.usefixtures("mock_public_dns")
+def test_enforce_playwright_route_blocks_loopback_redirect_and_scopes_cookies(monkeypatch, canary_server):
+    events: list[tuple[str, object]] = []
+    seen_requests: list[tuple[str, str | None]] = []
+    cookie_lookups: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_requests.append((str(req.url), req.headers.get("cookie")))
+        if str(req.url) == canary_server.url:
+            canary_server.hits.append(req.url.path)
+            return httpx.Response(200, content=b"CANARY_OK")
+        if req.url.path == "/redirect-to-canary":
+            return httpx.Response(302, headers={"Location": canary_server.url})
+        if req.url.path == "/redirect-public":
+            return httpx.Response(302, headers={"Location": "https://other.example/final"})
+        return httpx.Response(200, headers={"Content-Type": "text/plain"}, content=b"ok")
+
+    monkeypatch.setattr(
+        network,
+        "policy_client",
+        lambda **kwargs: policy_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+
+    class FakeContext:
+        def cookies(self, urls):
+            cookie_lookups.extend(urls)
+            if any("start.example" in u for u in urls):
+                return [{"name": "session", "value": "start-only"}]
+            return []
+
+    class FakeRoute:
+        def abort(self, reason=None):
+            events.append(("abort", reason))
+
+        def continue_(self):
+            events.append(("continue", None))
+
+        def fulfill(self, **kwargs):
+            events.append(("fulfill", kwargs))
+
+    ctx = FakeContext()
+    enforce_playwright_route(
+        FakeRoute(),
+        SimpleNamespace(url="https://start.example/redirect-to-canary", method="GET", headers={}),
+        context=ctx,
+    )
+    assert events == [("abort", "blockedbyclient")]
+    assert canary_server.hits == []
+    assert canary_server.url not in cookie_lookups
+
+    events.clear()
+    seen_requests.clear()
+    enforce_playwright_route(
+        FakeRoute(),
+        SimpleNamespace(url="https://start.example/redirect-public", method="GET", headers={}),
+        context=ctx,
+    )
+    assert [kind for kind, _ in events] == ["fulfill"]
+    assert seen_requests == [
+        ("https://start.example/redirect-public", "session=start-only"),
+        ("https://other.example/final", None),
     ]
+
+
+def test_enforce_playwright_route_blocks_dns_rebinding_without_continue(monkeypatch):
+    calls = {"count": 0}
+    events: list[tuple[str, object]] = []
+
+    def rebinding_getaddrinfo(host, port, type=0):
+        calls["count"] += 1
+        # Pre-flight validation + request hook see a public IP; TCP connect rebinds to loopback.
+        ip = "93.184.216.34" if calls["count"] <= 2 else "127.0.0.1"
+        return _fake_addrinfo([ip], port)
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", rebinding_getaddrinfo)
+
+    class FakeRoute:
+        def abort(self, reason=None):
+            events.append(("abort", reason))
+
+        def continue_(self):
+            events.append(("continue", None))
+
+        def fulfill(self, **kwargs):
+            events.append(("fulfill", kwargs))
+
+    enforce_playwright_route(FakeRoute(), SimpleNamespace(url="http://rebind.example/video.mp4"))
+    assert events == [("abort", "blockedbyclient")]
+    assert calls["count"] >= 3
+
+
+def test_configure_playwright_context_registers_http_and_blocks_websockets():
+    registered: dict[str, object] = {}
+
+    class FakeContext:
+        def route(self, pattern, handler):
+            registered["route"] = (pattern, handler)
+
+        def route_web_socket(self, pattern, handler):
+            registered["ws"] = (pattern, handler)
+
+    ctx = FakeContext()
+    configure_playwright_context(ctx)
+    assert registered["route"][0] == "**/*"
+    assert registered["ws"] == ("**/*", enforce_playwright_websocket)
+
+    ws_events: list[tuple[str, object]] = []
+
+    class FakeWebSocketRoute:
+        def __init__(self, url: str):
+            self.url = url
+
+        def close(self, **kwargs):
+            ws_events.append(("close", self.url, kwargs))
+
+        def connect_to_server(self):
+            ws_events.append(("connect", self.url, {}))
+
+    enforce_playwright_websocket(FakeWebSocketRoute("ws://127.0.0.1:18080/ws-canary"))
+    enforce_playwright_websocket(FakeWebSocketRoute("wss://example.com/socket"))
+    assert [e[0] for e in ws_events] == ["close", "close"]
+    assert all(e[0] != "connect" for e in ws_events)
+
+
+def test_chromium_sandbox_enabled_by_default_and_no_sandbox_requires_opt_in(monkeypatch, caplog):
+    monkeypatch.delenv(douyin_browser.CHROME_NO_SANDBOX_ENV, raising=False)
+    assert "--no-sandbox" not in douyin_browser.CHROME_ARGS
+    assert "--no-sandbox" not in douyin_browser._chrome_launch_args()
+
+    launched_calls: list[dict[str, object]] = []
+
+    class FakeChromium:
+        def launch(self, **kwargs):
+            launched_calls.append(dict(kwargs))
+            return SimpleNamespace(close=lambda: None)
+
+    douyin_browser._launch_browser(SimpleNamespace(chromium=FakeChromium()))
+    assert len(launched_calls) == 1
+    assert "--no-sandbox" not in launched_calls[0]["args"]
+    assert launched_calls[0]["chromium_sandbox"] is True
+
+    # Explicit opt-in enables --no-sandbox without mutating CHROME_ARGS.
+    monkeypatch.setenv(douyin_browser.CHROME_NO_SANDBOX_ENV, "1")
+    opt_in_args = douyin_browser._chrome_launch_args()
+    assert "--no-sandbox" in opt_in_args
+    assert "--no-sandbox" not in douyin_browser.CHROME_ARGS
+
+    launched_calls.clear()
+    douyin_browser._launch_browser(SimpleNamespace(chromium=FakeChromium()))
+    assert "--no-sandbox" in launched_calls[0]["args"]
+    assert launched_calls[0]["chromium_sandbox"] is False
+
+    # When sandboxed launch fails, log a clear hint pointing to the opt-in env var.
+    monkeypatch.delenv(douyin_browser.CHROME_NO_SANDBOX_ENV, raising=False)
+    caplog.set_level(logging.WARNING, logger="video_extractor")
+
+    class FailingChromium:
+        def launch(self, **kwargs):
+            raise RuntimeError("No usable sandbox!")
+
+    with pytest.raises(RuntimeError, match="No usable sandbox"):
+        douyin_browser._launch_browser(SimpleNamespace(chromium=FailingChromium()))
+    assert douyin_browser.CHROME_NO_SANDBOX_ENV in caplog.text
+    assert "--no-sandbox" in caplog.text
 
 
 def test_blocked_result_url_deduplicates_repeated_urls_and_preserves_field_order(monkeypatch):

@@ -579,3 +579,88 @@ def assert_control_border_contrast(
         )
     return measurements
 
+
+def measure_reflow_bounds(
+    page: Page,
+    selectors: list[str] | None = None,
+) -> dict[str, Any]:
+    """Measure viewport scroll width and bounding boxes of visible containers for WCAG 1.4.10 Reflow."""
+    target_selectors = list(selectors or [])
+    return page.evaluate(
+        """(sels) => {
+            const innerWidth = window.innerWidth;
+            const docEl = document.documentElement;
+            const containers = sels.map((sel) => {
+                const el = document.querySelector(sel);
+                if (!el) {
+                    return { selector: sel, skipped: true, reason: "missing" };
+                }
+                const style = getComputedStyle(el);
+                const rect = el.getBoundingClientRect();
+                const hidden = Boolean(el.closest("[hidden], [aria-hidden='true']")) ||
+                    style.display === "none" ||
+                    style.visibility === "hidden" ||
+                    rect.width <= 0 ||
+                    rect.height <= 0;
+                if (hidden) {
+                    return { selector: sel, skipped: true, reason: "hidden" };
+                }
+                return {
+                    selector: sel,
+                    skipped: false,
+                    reason: null,
+                    left: rect.left,
+                    right: rect.right,
+                    width: rect.width,
+                    scrollWidth: el.scrollWidth,
+                    clientWidth: el.clientWidth,
+                    overflowX: style.overflowX,
+                    textOverflow: style.textOverflow,
+                };
+            });
+            return {
+                innerWidth,
+                docScrollWidth: docEl.scrollWidth,
+                docClientWidth: docEl.clientWidth,
+                bodyScrollWidth: document.body.scrollWidth,
+                containers,
+            };
+        }""",
+        target_selectors,
+    )
+
+
+def assert_no_horizontal_overflow(
+    page: Page,
+    selectors: list[str] | None = None,
+    *,
+    tolerance_px: float = 1.0,
+) -> dict[str, Any]:
+    """Assert WCAG 1.4.10 reflow: no document horizontal overflow and containers stay within viewport."""
+    metrics = measure_reflow_bounds(page, selectors)
+    failures: list[str] = []
+    inner_width = metrics["innerWidth"]
+    doc_scroll_width = metrics["docScrollWidth"]
+    if doc_scroll_width > inner_width:
+        failures.append(
+            f"  - documentElement.scrollWidth ({doc_scroll_width}px) > window.innerWidth ({inner_width}px)"
+        )
+    for item in metrics["containers"]:
+        if item["skipped"]:
+            continue
+        sel = item["selector"]
+        if item["left"] < -tolerance_px or item["right"] > inner_width + tolerance_px:
+            failures.append(
+                f"  - {sel} bounds [{item['left']:.1f}, {item['right']:.1f}] exceed viewport [0, {inner_width}]"
+            )
+        if item["scrollWidth"] > item["clientWidth"] + tolerance_px:
+            failures.append(
+                f"  - {sel} scrollWidth ({item['scrollWidth']}px) > clientWidth ({item['clientWidth']}px)"
+            )
+    if failures:
+        raise AssertionError(
+            "Horizontal overflow detected (WCAG 1.4.10 Reflow):\n" + "\n".join(failures)
+        )
+    return metrics
+
+
