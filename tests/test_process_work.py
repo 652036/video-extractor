@@ -513,3 +513,45 @@ def test_download_bypasses_worker_for_cached_file_and_falls_back_when_missing(tm
         assert fallback_resp.status_code == 200
         assert fallback_resp.content == payload
         assert len(calls) == 1
+
+
+@pytest.mark.parametrize("cancel", [True, False], ids=["cancelled", "timed-out"])
+def test_queued_worker_start_does_not_leak_capacity(cancel):
+    """With no free executor threads, even a queued spawn must release its lease."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    async def exercise():
+        pool = ProcessWork(1)
+        loop = asyncio.get_running_loop()
+        default = ThreadPoolExecutor(max_workers=1)
+        loop.set_default_executor(default)
+        gate = threading.Event()
+        # Saturate the loop's executor and the pool's I/O thread before submitting.
+        blockers = [executor.submit(gate.wait, 5) for executor in (default, pool._io_executor)]
+        job = asyncio.create_task(pool.run(_return_value, 1, timeout=1 if cancel else 0.05))
+        try:
+            await asyncio.sleep(0)
+            assert pool._limiter.active == 1
+            if cancel:
+                job.cancel()
+            with pytest.raises(asyncio.CancelledError if cancel else asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.shield(job), 0.8)
+            assert job.done(), "timeout must include time queued to start"
+            await asyncio.wait_for(pool.wait_reaped(), 0.8)
+            assert pool._limiter.active == 0
+            assert not pool._workers
+        finally:
+            gate.set()
+            if not job.done():
+                job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+            for task in blockers:
+                task.result(timeout=1)
+            # Unblock a stuck reaper on pre-fix code so a regression cannot hang pytest.
+            with pool._idle_lock:
+                for worker in pool._workers:
+                    if worker.start_done is not None:
+                        worker.start_done.set()
+            await pool.close()
+
+    asyncio.run(exercise())
