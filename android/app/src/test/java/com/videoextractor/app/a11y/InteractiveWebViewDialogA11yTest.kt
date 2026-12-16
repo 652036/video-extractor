@@ -108,6 +108,14 @@ class InteractiveWebViewDialogA11yTest {
             },
         )
 
+        // Page titles come from the website. Bound their layout so the WebView retains space.
+        val titleLayouts = mutableListOf<TextLayoutResult>()
+        val readTitleLayout = titleNode.fetchSemanticsNode().config
+            .getOrNull(SemanticsActions.GetTextLayoutResult)?.action
+        assertTrue(readTitleLayout?.invoke(titleLayouts) == true)
+        assertEquals(2, titleLayouts.first().layoutInput.maxLines)
+        assertEquals(TextOverflow.Ellipsis, titleLayouts.first().layoutInput.overflow)
+
         // Instruction text is displayed and wraps without visual overflow / ellipsis
         val instructionText = "本地登录 Cookie 仅存于本机；播放视频即可自动嗅探"
         val instructionNode = composeRule.onNodeWithText(instructionText)
