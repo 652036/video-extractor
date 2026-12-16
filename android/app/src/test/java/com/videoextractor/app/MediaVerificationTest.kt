@@ -75,6 +75,7 @@ class MediaVerificationTest {
         assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/HLS_720.m3u8?a=1"))
         assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/HLS_720.m3u8#t=1"))
         assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/HLS_AUDIO_160_K.m3u8"))
+        assertTrue(SniffHelper.looksLikeMediaUrl("https://cdn.example.com/master.m3u8?hls_audio=stereo"))
         assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/CMAF_720.m3u8"))
         assertFalse(SniffHelper.looksLikeMediaUrl("https://v.redd.it/example/DASH_720.m3u8"))
         assertTrue(SniffHelper.looksLikeMediaUrl("https://cdn.example.com/videos/HLS_720.m3u8"))

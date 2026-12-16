@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 import threading
 import time
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -17,7 +18,7 @@ from .config import (
     MOBILE_UA,
     UA,
 )
-from .cookies import httpx_cookie_jar
+from .cookies import current, httpx_cookie_jar
 from .engines.ytdlp import YtDlpEngine
 from .jobs import Job, STORE
 from .media_content import media_kind
@@ -73,13 +74,7 @@ def materialize(job: Job) -> Path:
         path: Path | None = None
         engine = (job.extractor or "yt-dlp").lower()
         opaque_ok = is_public_platform_url(ydl_target)
-        if (
-            engine != "yt-dlp"
-            and job.direct_url
-            and job.direct_url.startswith("http")
-            and not job.needs_merge
-            and not is_hls(job.direct_url)
-        ):
+        if job.direct_url and _can_direct_http_download(job, engine):
             path = _http_download(
                 job.direct_url,
                 DOWNLOAD_DIR / f"{stem}.{job.ext or 'mp4'}",
@@ -120,6 +115,22 @@ def materialize(job: Job) -> Path:
     finally:
         job.lock.release()
         _MATERIALIZE_LOCK.release()
+
+
+def _can_direct_http_download(job: Job, engine: str) -> bool:
+    if not job.direct_url or job.needs_merge or is_hls(job.direct_url):
+        return False
+    if engine == "yt-dlp" and (
+        current().cookies_from_browser
+        or (job.extra or {}).get("cookies_from_browser")
+    ):
+        return False
+    parsed = urlsplit(job.direct_url)
+    return (
+        parsed.scheme in {"http", "https"}
+        and bool(parsed.hostname)
+        and not parsed.path.lower().endswith(".mpd")
+    )
 
 
 def _http_download(
