@@ -507,3 +507,25 @@ def test_lifespan_close_and_index_offloaded(monkeypatch):
         assert lag_ms < 40.0
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("changed_at", [2, 3, 4])
+def test_lux_rejects_unstable_verification_metadata(monkeypatch, tmp_path, changed_at):
+    path = tmp_path / lux.lux_bin_name()
+    path.write_bytes(b"fixture")
+    path.chmod(0o700)
+    monkeypatch.setenv(lux.LUX_SHA256_ENV, hashlib.sha256(b"fixture").hexdigest())
+    lux.clear_lux_cache()
+    stat_key = lux._lux_stat_key
+    calls = 0
+
+    def unstable(st):
+        nonlocal calls
+        calls += 1
+        key = stat_key(st)
+        return (*key[:-1], key[-1] + 1) if calls == changed_at else key
+
+    monkeypatch.setattr(lux, "_lux_stat_key", unstable)
+    assert lux._lux_verified_fingerprint(path) is None
+    assert not lux._LUX_READY_CACHE
+    assert lux._lux_ready(path)

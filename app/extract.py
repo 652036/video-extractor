@@ -109,23 +109,42 @@ async def _expand_share(url: str) -> str:
 
 
 async def _run_engine(engine, url: str, timeout: float) -> dict:
+    extract_async = getattr(engine, "extract_async", None)
+    if callable(extract_async):
+        async def _run_async() -> dict:
+            result = await extract_async(url)
+            if isinstance(result, dict) and result.get("ok") and result.get("_media_checked") is not True:
+                from .media_validation import validate_result_async
+
+                result = await validate_result_async(result)
+            return result
+
+        try:
+            return await asyncio.wait_for(_run_async(), timeout=timeout)
+        except ResourceBusy:
+            return {"ok": False, "error": "服务繁忙，请稍后重试", "busy": True}
+
     browser_lease = None
+    lease_handed_off = False
     try:
         if getattr(engine, "name", "") in {"douyin-browser", "xianyu"}:
             browser_lease = BROWSER_ADMISSION.try_acquire()
             if browser_lease is None:
                 raise ResourceBusy("浏览器解析正忙，请稍后重试")
+        run_kwargs = {"timeout": timeout, "cookie_opts": current()}
+        if browser_lease is not None:
+            run_kwargs["on_release"] = browser_lease.release
+            lease_handed_off = True
         return await EXTRACT_PROCESS_WORK.run(
             _extract_in_worker,
             engine,
             url,
-            timeout=timeout,
-            cookie_opts=current(),
+            **run_kwargs,
         )
     except ResourceBusy:
         return {"ok": False, "error": "服务繁忙，请稍后重试", "busy": True}
     finally:
-        if browser_lease is not None:
+        if browser_lease is not None and not lease_handed_off:
             browser_lease.release()
 
 
