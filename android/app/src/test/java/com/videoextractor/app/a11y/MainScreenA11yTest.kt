@@ -210,6 +210,9 @@ class MainScreenA11yTest {
 
     @Test
     fun flow3_downloadProgressCompletionAndFailureStatesExposeAccessibleStatus() {
+        // This flow asserts the enabled notification copy after MainScreen's first resume.
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
         val video = sampleVideo()
         val vm = createViewModel(
             ExtractorUiState(
