@@ -1,8 +1,13 @@
 package com.videoextractor.app
 
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
@@ -10,6 +15,7 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
@@ -21,13 +27,16 @@ import androidx.compose.ui.test.performScrollTo
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
+import com.videoextractor.app.ui.AccessibleLinearProgress
 import com.videoextractor.app.ui.DownloadStatusSection
 import com.videoextractor.app.ui.ExtractorUiState
 import com.videoextractor.app.ui.InteractiveWebViewDialogContent
 import com.videoextractor.app.ui.MainScreenContent
 import com.videoextractor.app.ui.MergedChipGroup
+import com.videoextractor.app.ui.StatusCard
 import com.videoextractor.app.ui.VideoExtractorTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -55,6 +64,17 @@ class AccessibleComponentsSemanticsTest {
 
     private fun hasStateDescription(expected: String): SemanticsMatcher =
         SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, expected)
+
+    private fun assertNotInsideLiveRegion(node: SemanticsNode) {
+        var current: SemanticsNode? = node
+        while (current != null) {
+            assertNull(
+                "Interactive node should not be inside a liveRegion semantics ancestor",
+                current.config.getOrNull(SemanticsProperties.LiveRegion),
+            )
+            current = current.parent
+        }
+    }
 
     private fun sampleVideo() = ExtractedVideo(
         title = "示例公开视频",
@@ -87,15 +107,16 @@ class AccessibleComponentsSemanticsTest {
 
     @Test
     fun parsingStateExposesBusyButtonSemanticsAndPoliteStageLiveRegion() {
+        var uiState by mutableStateOf(
+            ExtractorUiState(
+                inputText = "https://example.invalid/watch/1",
+                isParsing = true,
+                stageMessage = "正在识别链接…",
+            )
+        )
         composeRule.setContent {
             VideoExtractorTheme {
-                MainScreenContent(
-                    state = ExtractorUiState(
-                        inputText = "https://example.invalid/watch/1",
-                        isParsing = true,
-                        stageMessage = "正在识别链接…",
-                    ),
-                )
+                MainScreenContent(state = uiState)
             }
         }
 
@@ -104,9 +125,28 @@ class AccessibleComponentsSemanticsTest {
             .assertIsNotEnabled()
             .assert(hasStateDescription("正在解析视频链接"))
 
+        composeRule.onNodeWithContentDescription("视频解析进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("正在识别链接…"))
+
         composeRule.onNodeWithText("正在识别链接…")
             .assertIsDisplayed()
-            .assert(hasLiveRegion(LiveRegionMode.Polite))
+
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+            .assertIsDisplayed()
+            .assert(hasContentDescription("正在识别链接…"))
+
+        composeRule.runOnIdle {
+            uiState = uiState.copy(stageMessage = "正在解析页面媒体…")
+        }
+
+        composeRule.onNodeWithContentDescription("视频解析进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("正在解析页面媒体…"))
+
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+            .assertIsDisplayed()
+            .assert(hasContentDescription("正在解析页面媒体…"))
     }
 
     @Test
@@ -125,12 +165,17 @@ class AccessibleComponentsSemanticsTest {
             }
         }
 
+        composeRule.onNodeWithText("提取成功")
+            .assertIsDisplayed()
+            .assert(hasHeading())
+
         composeRule.onNodeWithText(video.title)
             .assertIsDisplayed()
             .assert(hasHeading())
 
         composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
             .assertIsDisplayed()
+            .assert(hasContentDescription("提取成功，${video.platform}，${video.title}"))
 
         composeRule.onNodeWithText("在线播放").performClick()
         composeRule.runOnIdle { assertEquals(1, playbackRequests) }
@@ -158,6 +203,13 @@ class AccessibleComponentsSemanticsTest {
 
         composeRule.onNode(hasLiveRegion(LiveRegionMode.Assertive))
             .assertIsDisplayed()
+            .assert(hasContentDescription("解析未成功，解析遇到网络错误"))
+
+        val fallbackButton = composeRule.onNodeWithText("在内置浏览器打开嗅探")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .fetchSemanticsNode()
+        assertNotInsideLiveRegion(fallbackButton)
     }
 
     @Test
@@ -183,6 +235,64 @@ class AccessibleComponentsSemanticsTest {
 
         composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
             .assertIsDisplayed()
+            .assert(hasContentDescription("抖音 需要登录或风控验证，需要完成登录验证"))
+
+        val fallbackButton = composeRule.onNodeWithText("在内置浏览器打开")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .fetchSemanticsNode()
+        assertNotInsideLiveRegion(fallbackButton)
+    }
+
+    @Test
+    fun statusCardKeepsInteractiveFallbackButtonOutsideLiveRegion() {
+        composeRule.setContent {
+            VideoExtractorTheme {
+                StatusCard(
+                    title = "解析未成功",
+                    message = "需要手动嗅探",
+                    accentColor = MaterialTheme.colorScheme.error,
+                    liveRegionMode = LiveRegionMode.Assertive,
+                    actionLabel = "在内置浏览器打开嗅探",
+                    onAction = {},
+                )
+            }
+        }
+
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Assertive))
+            .assertIsDisplayed()
+
+        val buttonNode = composeRule.onNodeWithText("在内置浏览器打开嗅探")
+            .assertIsDisplayed()
+            .fetchSemanticsNode()
+        assertNotInsideLiveRegion(buttonNode)
+    }
+
+    @Test
+    fun accessibleLinearProgressExposesDeterminateAndIndeterminateSemantics() {
+        composeRule.setContent {
+            VideoExtractorTheme {
+                androidx.compose.foundation.layout.Column {
+                    AccessibleLinearProgress(
+                        progress = { 0.65f },
+                        contentDescription = "视频下载进度",
+                        stateDescription = "65%",
+                    )
+                    AccessibleLinearProgress(
+                        contentDescription = "视频解析进度",
+                        stateDescription = "正在提取元数据",
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithContentDescription("视频下载进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("65%"))
+
+        composeRule.onNodeWithContentDescription("视频解析进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("正在提取元数据"))
     }
 
     @Test

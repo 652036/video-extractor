@@ -338,6 +338,81 @@ def test_pick_preview_format_prefers_progressive_mp4():
             ],
             "https://cdn/silent720.mp4",
         ),
+        # Twitter/X: HLS m3u8_native audio-only track does NOT block progressive MP4 without vcodec/acodec
+        (
+            [
+                {
+                    "format_id": "hls-audio-128000",
+                    "url": "https://video.twimg.com/ext_tw_video/1/pu/pl/audio.m3u8",
+                    "ext": "mp4",
+                    "protocol": "m3u8_native",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                },
+                {
+                    "format_id": "http-2176",
+                    "url": "https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/prog.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "height": 720,
+                },
+            ],
+            "https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/prog.mp4",
+        ),
+        # Explicit acodec=none progressive video still fails preview when only HLS audio exists
+        (
+            [
+                {
+                    "url": "https://cdn/v1080.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1",
+                    "acodec": "none",
+                    "height": 1080,
+                },
+                {
+                    "url": "https://cdn/audio.m3u8",
+                    "ext": "mp4",
+                    "protocol": "m3u8_native",
+                    "vcodec": "none",
+                    "acodec": "mp4a",
+                },
+            ],
+            None,
+        ),
+        # Omitted-vcodec muxed MP4 with positive height/width/vbr/fps qualifies for tier 2 over separate audio
+        (
+            [
+                {"url": "https://cdn/v1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"url": "https://cdn/a128.m4a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a"},
+                {"url": "https://cdn/muxed_no_vcodec.mp4", "ext": "mp4", "acodec": "mp4a", "height": 720},
+            ],
+            "https://cdn/muxed_no_vcodec.mp4",
+        ),
+        # Omitted-vcodec muxed MP4 detected via video_ext/fps + abr qualifies for tier 2
+        (
+            [
+                {"url": "https://cdn/a128.m4a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a"},
+                {"url": "https://cdn/muxed_fps.mp4", "ext": "mp4", "fps": 30, "abr": 128},
+            ],
+            "https://cdn/muxed_fps.mp4",
+        ),
+        # Malformed video metadata (booleans, zero, negative, bad strings) never trigger tier 2
+        (
+            [
+                {"url": "https://cdn/a128.m4a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a"},
+                {
+                    "url": "https://cdn/bad_video_meta.mp4",
+                    "ext": "mp4",
+                    "acodec": "mp4a",
+                    "height": True,
+                    "width": 0,
+                    "vbr": -10,
+                    "fps": "not-a-number",
+                },
+            ],
+            None,
+        ),
     ],
 )
 def test_pick_preview_format_matrix(formats, expected_url):
@@ -548,6 +623,160 @@ def test_ytdlp_extract_offline_preview_and_merge_classification(monkeypatch):
     assert audio_only_req_dl["ok"] is True
     assert audio_only_req_dl["needs_merge"] is True
     assert audio_only_req_dl["preview_direct_url"] is None
+
+    # 9. info-only m4a (requested_downloads[0] omits vcodec/video_ext/ext/resolution) marks needs_merge=True
+    info_only_m4a = run_with_info(
+        {
+            "title": "Info Only M4A",
+            "ext": "m4a",
+            "requested_downloads": [
+                {
+                    "url": "https://media.test/audio_only.m4a",
+                    "protocol": "https",
+                }
+            ],
+            "formats": [
+                {"url": "https://media.test/audio_only.m4a", "ext": "m4a"},
+            ],
+        }
+    )
+    assert info_only_m4a["ok"] is True
+    assert info_only_m4a["needs_merge"] is True
+    assert info_only_m4a["preview_direct_url"] is None
+
+    # 10. Non-merge unknown-audio MP4 primary selects higher-tier muxed MP4 preview
+    unknown_audio_vs_muxed = run_with_info(
+        {
+            "title": "Unknown Audio vs Muxed",
+            "url": "https://media.test/unknown1080.mp4",
+            "ext": "mp4",
+            "protocol": "https",
+            "vcodec": "avc1",
+            "http_headers": {"Referer": "https://direct.test/"},
+            "formats": [
+                {"url": "https://media.test/unknown1080.mp4", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "height": 1080},
+                {
+                    "url": "https://media.test/muxed720.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                    "height": 720,
+                    "http_headers": {"Referer": "https://preview.test/"},
+                },
+            ],
+        }
+    )
+    assert unknown_audio_vs_muxed["ok"] is True
+    assert unknown_audio_vs_muxed["needs_merge"] is False
+    assert unknown_audio_vs_muxed["direct_url"] == "https://media.test/unknown1080.mp4"
+    assert unknown_audio_vs_muxed["http_headers"] == {"Referer": "https://direct.test/"}
+    assert unknown_audio_vs_muxed["preview_direct_url"] == "https://media.test/muxed720.mp4"
+    assert unknown_audio_vs_muxed["preview_http_headers"] == {"Referer": "https://preview.test/"}
+
+    # 11. Non-merge FLV primary selects progressive muxed MP4 preview
+    flv_vs_muxed = run_with_info(
+        {
+            "title": "FLV vs Muxed MP4",
+            "url": "https://media.test/video1080.flv",
+            "ext": "flv",
+            "protocol": "https",
+            "vcodec": "avc1",
+            "acodec": "mp4a",
+            "formats": [
+                {"url": "https://media.test/video1080.flv", "ext": "flv", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "height": 1080},
+                {"url": "https://media.test/muxed720.mp4", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "height": 720},
+            ],
+        }
+    )
+    assert flv_vs_muxed["ok"] is True
+    assert flv_vs_muxed["needs_merge"] is False
+    assert flv_vs_muxed["direct_url"] == "https://media.test/video1080.flv"
+    assert flv_vs_muxed["preview_direct_url"] == "https://media.test/muxed720.mp4"
+
+    # 12. Non-merge picked URL matching direct preserves http_headers when format omits them,
+    # and empty formats falls back to direct + http_headers
+    same_url_hdrs = run_with_info(
+        {
+            "title": "Preserve Headers",
+            "url": "https://media.test/prog720.mp4",
+            "ext": "mp4",
+            "protocol": "https",
+            "vcodec": "avc1",
+            "acodec": "mp4a",
+            "http_headers": {"Referer": "https://keep.test/"},
+            "formats": [
+                {"url": "https://media.test/prog720.mp4", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "height": 720},
+            ],
+        }
+    )
+    assert same_url_hdrs["needs_merge"] is False
+    assert same_url_hdrs["preview_direct_url"] == "https://media.test/prog720.mp4"
+    assert same_url_hdrs["preview_http_headers"] == {"Referer": "https://keep.test/"}
+
+    empty_formats = run_with_info(
+        {
+            "title": "Single URL",
+            "url": "https://media.test/single.mp4",
+            "ext": "mp4",
+            "protocol": "https",
+            "http_headers": {"Referer": "https://single.test/"},
+            "formats": [],
+        }
+    )
+    assert empty_formats["needs_merge"] is False
+    assert empty_formats["preview_direct_url"] == "https://media.test/single.mp4"
+    assert empty_formats["preview_http_headers"] == {"Referer": "https://single.test/"}
+
+    # 13. Twitter/X HLS-audio + progressive MP4 keeps needs_merge=False and selects progressive MP4 preview
+    twitter_hls_audio = run_with_info(
+        {
+            "title": "Twitter HLS Audio + Prog MP4",
+            "url": "https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/prog.mp4",
+            "ext": "mp4",
+            "protocol": "https",
+            "formats": [
+                {
+                    "format_id": "hls-audio-128000",
+                    "url": "https://video.twimg.com/ext_tw_video/1/pu/pl/audio.m3u8",
+                    "ext": "mp4",
+                    "protocol": "m3u8_native",
+                    "vcodec": "none",
+                    "acodec": "mp4a.40.2",
+                },
+                {
+                    "format_id": "http-2176",
+                    "url": "https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/prog.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "height": 720,
+                },
+            ],
+        }
+    )
+    assert twitter_hls_audio["ok"] is True
+    assert twitter_hls_audio["needs_merge"] is False
+    assert twitter_hls_audio["preview_direct_url"] == "https://video.twimg.com/ext_tw_video/1/pu/vid/720x1280/prog.mp4"
+
+    # 14. Omitted-vcodec muxed MP4 is selected as preview on split-audio source
+    omitted_vcodec_muxed = run_with_info(
+        {
+            "title": "Omitted Vcodec Muxed",
+            "ext": "mp4",
+            "requested_formats": [
+                {"url": "https://media.test/v1080.mp4", "vcodec": "avc1", "acodec": "none"},
+                {"url": "https://media.test/a128.m4a", "vcodec": "none", "acodec": "mp4a"},
+            ],
+            "formats": [
+                {"url": "https://media.test/v1080.mp4", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 1080},
+                {"url": "https://media.test/a128.m4a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a"},
+                {"url": "https://media.test/muxed720.mp4", "ext": "mp4", "acodec": "mp4a", "height": 720},
+            ],
+        }
+    )
+    assert omitted_vcodec_muxed["ok"] is True
+    assert omitted_vcodec_muxed["needs_merge"] is True
+    assert omitted_vcodec_muxed["preview_direct_url"] == "https://media.test/muxed720.mp4"
 
 
 @pytest.mark.usefixtures("mock_public_dns")

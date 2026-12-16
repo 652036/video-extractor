@@ -58,6 +58,8 @@ import com.videoextractor.app.engine.DouyinExtractor
 import com.videoextractor.app.engine.ExtractionUrlPolicy
 import com.videoextractor.app.engine.ScopedWebViewBridge
 import com.videoextractor.app.engine.SniffHelper
+import com.videoextractor.app.engine.WebViewInterceptResult
+import com.videoextractor.app.engine.WebViewRequestProxy
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
 import org.json.JSONObject
@@ -305,21 +307,27 @@ fun InteractiveWebViewDialog(
                                         request: WebResourceRequest?,
                                     ): WebResourceResponse? {
                                         val reqUrl = request?.url?.toString()
-                                        val scheme = request?.url?.scheme?.lowercase().orEmpty()
-                                        if (!reqUrl.isNullOrBlank() && SniffHelper.checkWebViewUrlBlocked(reqUrl) != null) {
-                                            view?.let { blockedView -> blockedView.post { blockedView.stopLoading() } }
-                                            return SniffHelper.blockedWebResponse()
+                                        val result = WebViewRequestProxy.interceptRequest(request = request)
+                                        return when (result) {
+                                            is WebViewInterceptResult.Blocked -> {
+                                                if (result.stopNavigation) {
+                                                    view?.let { blockedView -> blockedView.post { blockedView.stopLoading() } }
+                                                }
+                                                result.toWebResourceResponse()
+                                            }
+                                            is WebViewInterceptResult.Proxied -> {
+                                                if (!reqUrl.isNullOrBlank() &&
+                                                    !SniffHelper.requiresStructuredTarget(initialUrl) &&
+                                                    SniffHelper.looksLikeMediaUrl(reqUrl)
+                                                ) {
+                                                    val ref = request.requestHeaders?.get("Referer")
+                                                    recordVideo(reqUrl, "browser-sniff", refererOverride = ref)
+                                                }
+                                                result.toWebResourceResponse()
+                                            }
+                                            is WebViewInterceptResult.NetworkError -> result.toWebResourceResponse()
+                                            WebViewInterceptResult.AllowNative -> null
                                         }
-                                        if (scheme == "http") {
-                                            return SniffHelper.blockedWebResponse()
-                                        }
-                                        if (!SniffHelper.requiresStructuredTarget(initialUrl) &&
-                                            SniffHelper.looksLikeMediaUrl(reqUrl)
-                                        ) {
-                                            val ref = request?.requestHeaders?.get("Referer")
-                                            recordVideo(reqUrl!!, "browser-sniff", refererOverride = ref)
-                                        }
-                                        return super.shouldInterceptRequest(view, request)
                                     }
                                 }
 

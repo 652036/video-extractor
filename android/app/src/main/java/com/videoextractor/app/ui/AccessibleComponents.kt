@@ -270,32 +270,57 @@ fun AccessibleStatusText(
 }
 
 @Composable
+fun MountedLiveAnnouncer(
+    announcement: String,
+    modifier: Modifier = Modifier,
+    liveRegionMode: LiveRegionMode = LiveRegionMode.Polite,
+) {
+    Box(
+        modifier = modifier
+            .size(1.dp)
+            .semantics {
+                liveRegion = liveRegionMode
+                contentDescription = announcement
+            },
+    )
+}
+
+@Composable
+fun AccessibleLinearProgress(
+    progress: () -> Float,
+    contentDescription: String,
+    stateDescription: String,
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.primary,
+    trackColor: Color = MaterialTheme.colorScheme.surfaceVariant,
+) {
+    LinearProgressIndicator(
+        progress = progress,
+        modifier = modifier.semantics {
+            this.contentDescription = contentDescription
+            this.stateDescription = stateDescription
+        },
+        color = color,
+        trackColor = trackColor,
+    )
+}
+
+@Composable
 fun AccessibleLinearProgress(
     contentDescription: String,
     stateDescription: String,
     modifier: Modifier = Modifier,
-    progress: (() -> Float)? = null,
     color: Color = MaterialTheme.colorScheme.primary,
     trackColor: Color = MaterialTheme.colorScheme.surfaceVariant,
 ) {
-    val semanticsModifier = modifier.semantics {
-        this.contentDescription = contentDescription
-        this.stateDescription = stateDescription
-    }
-    if (progress != null) {
-        LinearProgressIndicator(
-            progress = progress,
-            modifier = semanticsModifier,
-            color = color,
-            trackColor = trackColor,
-        )
-    } else {
-        LinearProgressIndicator(
-            modifier = semanticsModifier,
-            color = color,
-            trackColor = trackColor,
-        )
-    }
+    LinearProgressIndicator(
+        modifier = modifier.semantics {
+            this.contentDescription = contentDescription
+            this.stateDescription = stateDescription
+        },
+        color = color,
+        trackColor = trackColor,
+    )
 }
 
 @Composable
@@ -354,7 +379,7 @@ fun StatusCard(
     message: String,
     accentColor: Color,
     modifier: Modifier = Modifier,
-    liveRegionMode: LiveRegionMode = LiveRegionMode.Polite,
+    liveRegionMode: LiveRegionMode? = LiveRegionMode.Polite,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
 ) {
@@ -362,21 +387,26 @@ fun StatusCard(
     Card(
         colors = CardDefaults.cardColors(containerColor = colors.surfaceContainer),
         shape = RoundedCornerShape(16.dp),
-        modifier = modifier
-            .fillMaxWidth()
-            .semantics {
-                liveRegion = liveRegionMode
-            },
+        modifier = modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
-            SectionHeading(
-                text = title,
-                color = accentColor,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(text = message, color = colors.onSurface, fontSize = 13.sp, lineHeight = 19.sp)
+            val statusModifier = if (liveRegionMode != null) {
+                Modifier.semantics {
+                    liveRegion = liveRegionMode
+                }
+            } else {
+                Modifier
+            }
+            Column(modifier = statusModifier) {
+                SectionHeading(
+                    text = title,
+                    color = accentColor,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(text = message, color = colors.onSurface, fontSize = 13.sp, lineHeight = 19.sp)
+            }
             if (actionLabel != null && onAction != null) {
                 Spacer(modifier = Modifier.height(12.dp))
                 Button(
@@ -413,9 +443,9 @@ fun DownloadStatusSection(
                 if (downloadState.progress >= 0f) {
                     val pct = (downloadState.progress * 100).toInt().coerceIn(0, 100)
                     AccessibleLinearProgress(
+                        progress = { downloadState.progress },
                         contentDescription = "视频下载进度",
                         stateDescription = "$pct%",
-                        progress = { downloadState.progress },
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(4.dp)),
