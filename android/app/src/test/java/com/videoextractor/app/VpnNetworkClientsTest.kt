@@ -13,6 +13,8 @@ import android.net.RouteInfo
 import androidx.test.core.app.ApplicationProvider
 import com.videoextractor.app.core.BlockedUrlException
 import com.videoextractor.app.core.HttpClients
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
@@ -165,6 +167,40 @@ class VpnNetworkClientsTest {
         assertFalse("systemClients must never be closed", direct.dispatcher.executorService.isShutdown)
         assertThrows(BlockedUrlException::class.java) { client2.dns.lookup("v.douyin.com") }
         assertThrows(BlockedUrlException::class.java) { client2.dns.lookup("video.twimg.com") }
+    }
+
+    @Test
+    fun previewFactoryRebindsAfterVpnChangesInsteadOfUsingRetiredDispatcher() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+        val shadow = Shadow.extract<CountingConnectivityManager>(manager)
+        shadow.failCallbackRegistration = false
+        HttpClients.initializeNetworkSelection(context)
+        val callbacks = shadow.networkCallbacks
+        val mediaUrl = "https://media.example.com/playlist.m3u8"
+        val request = Request.Builder().url(mediaUrl).build()
+        val clients = mutableListOf<OkHttpClient>()
+        val factory = HttpClients.playbackCallFactory(mediaUrl) { url ->
+            HttpClients.playback(url).also { clients.add(it) }
+        }
+
+        factory.newCall(request)
+        val direct = HttpClients.default
+        assertSame(direct.dispatcher, clients.single().dispatcher)
+        val vpn = ShadowNetwork.newInstance(202)
+        callbacks.forEach { it.onAvailable(vpn) }
+        callbacks.forEach { it.onCapabilitiesChanged(vpn, vpnCapabilities()) }
+        callbacks.forEach { it.onLinkPropertiesChanged(vpn, fakeIpLinkProperties()) }
+        factory.newCall(request)
+        factory.newCall(request)
+        assertEquals(2, clients.size)
+        assertSame(HttpClients.default.dispatcher, clients.last().dispatcher)
+
+        callbacks.forEach { it.onLost(vpn) }
+        assertTrue(clients.last().dispatcher.executorService.isShutdown)
+        factory.newCall(request)
+        assertEquals(3, clients.size)
+        assertSame(direct.dispatcher, clients.last().dispatcher)
     }
 
     @Test
