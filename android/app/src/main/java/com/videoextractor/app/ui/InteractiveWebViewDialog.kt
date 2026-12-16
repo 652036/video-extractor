@@ -157,6 +157,8 @@ fun InteractiveWebViewDialog(
                     ) {
                         SectionHeading(
                             text = currentTitle,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                             color = colors.onSurface,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
