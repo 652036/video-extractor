@@ -58,6 +58,7 @@ class SharedCoilImageLoaderTest {
     private lateinit var connectivityManager: ConnectivityManager
     private lateinit var shadowConnectivity: ShadowConnectivityManager
     private var originalNetworkInfo: NetworkInfo? = null
+    private var activeVpnNetwork: Network? = null
 
     @Before
     fun setUp() {
@@ -67,12 +68,15 @@ class SharedCoilImageLoaderTest {
         connectivityManager = app.getSystemService(ConnectivityManager::class.java)
         shadowConnectivity = Shadow.extract(connectivityManager)
         originalNetworkInfo = connectivityManager.activeNetworkInfo
+        activeVpnNetwork = null
+        HttpClients.initializeNetworkSelection(app)
     }
 
     @After
     fun tearDown() {
-        shadowConnectivity.setActiveNetworkInfo(originalNetworkInfo)
+        deactivateVpnNetwork(activeVpnNetwork)
         clearCachedVpnClients()
+        HttpClients.initializeNetworkSelection(app)
         Coil.reset()
     }
 
@@ -126,7 +130,7 @@ class SharedCoilImageLoaderTest {
         assertSame(vpnClient, clientForCall(callFactory.newCall(request)))
         assertSame(vpn.socketFactory, clientForCall(callFactory.newCall(request)).socketFactory)
 
-        shadowConnectivity.setActiveNetworkInfo(originalNetworkInfo)
+        deactivateVpnNetwork(vpn)
         assertSame(directClient, HttpClients.default)
         assertSame(directClient, clientForCall(callFactory.newCall(request)))
     }
@@ -198,7 +202,22 @@ class SharedCoilImageLoaderTest {
         Shadow.extract<ShadowNetworkCapabilities>(caps)
             .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
         shadowConnectivity.setNetworkCapabilities(vpn, caps)
+        shadowConnectivity.networkCallbacks.forEach { callback ->
+            callback.onAvailable(vpn)
+            callback.onCapabilitiesChanged(vpn, caps)
+        }
+        activeVpnNetwork = vpn
         return vpn
+    }
+
+    private fun deactivateVpnNetwork(vpn: Network?) {
+        shadowConnectivity.setActiveNetworkInfo(originalNetworkInfo)
+        if (vpn != null) {
+            shadowConnectivity.networkCallbacks.forEach { it.onLost(vpn) }
+        }
+        if (activeVpnNetwork == vpn) {
+            activeVpnNetwork = null
+        }
     }
 
     private fun clearCachedVpnClients() {
