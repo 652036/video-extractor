@@ -296,19 +296,10 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
     assert page.locator("#url").get_attribute("aria-describedby") is None
 
     # 3. Parse flow: keeps focus on #parse while in-flight, moves focus to #title on success
-    # Return a minimal MP4 header with 206 Partial Content so Chromium does not trigger onerror
-    minimal_mp4_chunk = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64
+    # Use decodable media so focus assertions never race a spontaneous decoder error.
     page.route(
         "**/api/preview*",
-        lambda route: route.fulfill(
-            status=206,
-            headers={
-                "Content-Type": "video/mp4",
-                "Content-Range": f"bytes 0-{len(minimal_mp4_chunk) - 1}/1048576",
-                "Accept-Ranges": "bytes",
-            },
-            body=minimal_mp4_chunk,
-        ),
+        lambda route: route.fulfill(path=ROOT / "tests" / "fixtures" / "sample.webm", content_type="video/webm"),
     )
     page.evaluate(
         """() => {
@@ -643,18 +634,9 @@ def test_unavailable_preview_reveals_result_before_live_hint_and_cancels_stale_r
         route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
 
     page.route("**/api/parse", next_parse_response)
-    minimal_mp4_chunk = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64
     page.route(
         "**/api/preview*",
-        lambda route: route.fulfill(
-            status=206,
-            headers={
-                "Content-Type": "video/mp4",
-                "Content-Range": f"bytes 0-{len(minimal_mp4_chunk) - 1}/1048576",
-                "Accept-Ranges": "bytes",
-            },
-            body=minimal_mp4_chunk,
-        ),
+        lambda route: route.fulfill(path=ROOT / "tests" / "fixtures" / "sample.webm", content_type="video/webm"),
     )
 
     # Queue rAF callbacks manually so we can trigger the second parse before the first rAF fires
@@ -697,18 +679,9 @@ def test_unavailable_preview_reveals_result_before_live_hint_and_cancels_stale_r
 def test_preview_error_relocates_focus_without_stealing_elsewhere(page, live_server_url: str):
     page.route("**/api/health", lambda route: route.fulfill(json={"engines": []}))
 
-    minimal_mp4_chunk = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64
     page.route(
         "**/api/preview*",
-        lambda route: route.fulfill(
-            status=206,
-            headers={
-                "Content-Type": "video/mp4",
-                "Content-Range": f"bytes 0-{len(minimal_mp4_chunk) - 1}/1048576",
-                "Accept-Ranges": "bytes",
-            },
-            body=minimal_mp4_chunk,
-        ),
+        lambda route: route.fulfill(path=ROOT / "tests" / "fixtures" / "sample.webm", content_type="video/webm"),
     )
 
     thumb_uri = (
