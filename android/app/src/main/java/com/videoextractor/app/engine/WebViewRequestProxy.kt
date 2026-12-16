@@ -87,6 +87,9 @@ internal object WebViewRequestProxy {
         "transfer-encoding",
         "upgrade",
         "accept-encoding",
+        // This bridge has no cached body to combine with a 304.
+        "if-none-match",
+        "if-modified-since",
         "cookie",
         "content-length",
     )
@@ -233,14 +236,22 @@ internal object WebViewRequestProxy {
             persistSetCookiesIfPublic(finalUrl, setCookies, cookieWriter)
         }
 
+        // WebResourceResponse rejects the entire 3xx range (including 304).
+        // Redirects should already have been resolved by the policy client.
+        val statusCode = response.code
+        if (statusCode !in 100..299 && statusCode !in 400..599) {
+            response.close()
+            return WebViewInterceptResult.NetworkError(502, "Bad Gateway")
+        }
         val contentLength = response.body?.contentLength() ?: -1L
-        if (contentLength > maxBodyBytes) {
+        if (normalizedMethod != "HEAD" && contentLength > maxBodyBytes) {
             response.close()
             return WebViewInterceptResult.NetworkError(413, "Payload Too Large")
         }
 
-        val statusCode = response.code.coerceIn(100, 599)
-        val reasonPhrase = response.message.trim().ifEmpty { defaultReasonPhrase(statusCode) }
+        val reasonPhrase = response.message.trim()
+            .takeIf { phrase -> phrase.isNotEmpty() && phrase.all { it.code in 32..126 } }
+            ?: defaultReasonPhrase(statusCode)
         val (mimeType, encoding) = parseContentType(response.header("Content-Type"))
         val responseHeaders = linkedMapOf<String, String>()
         for (i in 0 until response.headers.size) {
@@ -254,7 +265,6 @@ internal object WebViewRequestProxy {
         val bodyStream: InputStream = if (
             normalizedMethod == "HEAD" ||
             statusCode == 204 ||
-            statusCode == 304 ||
             response.body == null
         ) {
             response.close()
@@ -306,9 +316,6 @@ internal object WebViewRequestProxy {
         200 -> "OK"
         204 -> "No Content"
         206 -> "Partial Content"
-        301 -> "Moved Permanently"
-        302 -> "Found"
-        304 -> "Not Modified"
         400 -> "Bad Request"
         401 -> "Unauthorized"
         403 -> "Forbidden"
