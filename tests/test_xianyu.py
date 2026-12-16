@@ -361,7 +361,7 @@ def test_xianyu_mtop_enforces_cookie_scope_across_redirects_via_api_parse(tmp_pa
     monkeypatch.setattr("app.extract._expand_share", expand_inline)
     monkeypatch.setattr("app.extract._run_engine", run_inline)
 
-    with TestClient(app) as client:
+    with TestClient(app, client=("127.0.0.1", 50000)) as client:
         r = client.post(
             "/api/parse",
             json={
