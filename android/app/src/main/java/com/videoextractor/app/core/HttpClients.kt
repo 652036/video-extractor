@@ -78,6 +78,9 @@ object HttpClients {
         }
 
     @Volatile
+    internal var cookieWriterOverride: ((String, String) -> Unit)? = null
+
+    @Volatile
     internal var clockMs: () -> Long = { System.nanoTime() / 1_000_000L }
 
     const val DESKTOP_UA =
@@ -115,6 +118,13 @@ object HttpClients {
     val default: OkHttpClient get() = selectClients().default
     val download: OkHttpClient get() = selectClients().download
     val downloadH1: OkHttpClient get() = selectClients().downloadH1
+
+    /**
+     * Shared WebView HTTPS proxy client derived from [default] so it preserves
+     * [Proxy.NO_PROXY], [PublicOnlyDns], [PolicyRedirectInterceptor], and connection pooling
+     * while bounding per-request timeouts for WebView subresources.
+     */
+    internal val webViewProxy: OkHttpClient get() = selectClients().webViewProxy
 
     /**
      * Shared preview playback client derived from [default] so it reuses the warm
@@ -156,6 +166,15 @@ object HttpClients {
             builder().connectTimeout(12, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
                 .writeTimeout(15, TimeUnit.SECONDS)
+                .build()
+        }
+
+        val webViewProxy: OkHttpClient by lazy {
+            default.newBuilder()
+                .connectTimeout(10, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .writeTimeout(10, TimeUnit.SECONDS)
+                .callTimeout(25, TimeUnit.SECONDS)
                 .build()
         }
 
@@ -206,6 +225,40 @@ object HttpClients {
         return fresh
     }
 
+    /** Safely reads fresh cookies from WebView CookieManager for a verified public HTTPS URL. */
+    internal fun readWebViewCookiesFreshFor(url: String): String? {
+        val parsed = url.toHttpUrlOrNull() ?: return null
+        if (!UrlUtils.isHttpsUrl(url) || UrlUtils.isNonPublicHost(parsed.host) ||
+            UrlUtils.checkBlocked(url) != null
+        ) return null
+        return readCookieValue(url)
+    }
+
+    /** Safely writes Set-Cookie response headers to WebView CookieManager for a verified public HTTPS URL. */
+    internal fun writeWebViewSetCookies(url: String, setCookieHeaders: List<String>) {
+        if (setCookieHeaders.isEmpty()) return
+        val parsed = url.toHttpUrlOrNull() ?: return
+        if (!UrlUtils.isHttpsUrl(url) || UrlUtils.isNonPublicHost(parsed.host) ||
+            UrlUtils.checkBlocked(url) != null
+        ) return
+        val writer = cookieWriterOverride
+        var wroteAny = false
+        for (header in setCookieHeaders) {
+            if (header.isBlank()) continue
+            runCatching {
+                if (writer != null) {
+                    writer(url, header)
+                } else {
+                    CookieManager.getInstance().setCookie(url, header)
+                }
+                wroteAny = true
+            }
+        }
+        if (wroteAny) {
+            invalidateCookieCache()
+        }
+    }
+
     /** Clears all cached WebView cookie lookups immediately. */
     fun invalidateCookieCache() {
         // An in-flight lookup may finish after invalidation. It only updates the retired cache.
@@ -214,6 +267,7 @@ object HttpClients {
 
     internal fun resetCookieLookupForTest() {
         cookieProviderOverride = null
+        cookieWriterOverride = null
         clockMs = { System.nanoTime() / 1_000_000L }
     }
 
@@ -315,6 +369,10 @@ internal class PublicOnlyDns(
 
 private data class PlaybackOrigin(val url: String)
 
+internal fun interface RedirectSetCookieObserver {
+    fun onRedirectSetCookies(url: String, setCookieHeaders: List<String>)
+}
+
 internal class PlaybackCookieInterceptor(private val mediaUrl: String) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response =
         chain.proceed(HttpClients.scopedPlaybackRequest(chain.request(), mediaUrl))
@@ -340,6 +398,11 @@ internal class PolicyRedirectInterceptor : Interceptor {
                 response.close()
                 throw error
             } ?: return response
+            val redirectCookies = response.headers("Set-Cookie")
+            if (redirectCookies.isNotEmpty()) {
+                request.tag(RedirectSetCookieObserver::class.java)
+                    ?.onRedirectSetCookies(response.request.url.toString(), redirectCookies)
+            }
             response.close()
             if (hop == MAX_REDIRECTS) throw ProtocolException("Too many redirects")
             request = next
