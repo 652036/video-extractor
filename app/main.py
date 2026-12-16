@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from contextlib import suppress
 import ipaddress
 import logging
+import os
 from pathlib import Path
 import shutil
 from urllib.parse import quote
@@ -348,7 +349,12 @@ def _principal(request: Request) -> str:
 
 
 def _is_loopback_client(request: Request) -> bool:
-    """Return True only when the direct ASGI peer IP is a loopback address."""
+    """Require an unforwarded loopback peer and allow proxy operators to opt out."""
+    if os.environ.get("VIDEO_EXTRACTOR_DISABLE_LOCAL_COOKIE_OPTIONS", "").lower() in {"1", "true", "yes"}:
+        return False
+    # ASGI servers may rewrite client addresses from forwarding metadata.
+    if any(name in request.headers for name in ("forwarded", "x-forwarded-for", "x-real-ip", "x-forwarded-host", "x-forwarded-proto")):
+        return False
     client = request.client
     if client is None or not client.host:
         return False
