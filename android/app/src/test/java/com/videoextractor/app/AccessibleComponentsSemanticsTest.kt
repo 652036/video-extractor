@@ -9,6 +9,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
@@ -17,6 +18,7 @@ import com.videoextractor.app.ui.DownloadStatusSection
 import com.videoextractor.app.ui.ExtractorUiState
 import com.videoextractor.app.ui.MainScreenContent
 import com.videoextractor.app.ui.VideoExtractorTheme
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -60,7 +62,7 @@ class AccessibleComponentsSemanticsTest {
             }
         }
 
-        composeRule.onNodeWithText("公开视频提取")
+        composeRule.onNodeWithText("视频提取")
             .assertIsDisplayed()
             .assert(hasHeading())
 
@@ -95,6 +97,7 @@ class AccessibleComponentsSemanticsTest {
     @Test
     fun successStateExposesHeadingAndPoliteLiveRegionSummary() {
         val video = sampleVideo()
+        var playbackRequests = 0
         composeRule.setContent {
             VideoExtractorTheme {
                 MainScreenContent(
@@ -102,6 +105,7 @@ class AccessibleComponentsSemanticsTest {
                         result = ExtractResult.Success(video),
                         elapsedSeconds = 1.2,
                     ),
+                    onEnablePreview = { playbackRequests++ },
                 )
             }
         }
@@ -112,6 +116,9 @@ class AccessibleComponentsSemanticsTest {
 
         composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
             .assertIsDisplayed()
+
+        composeRule.onNodeWithText("在线播放").performClick()
+        composeRule.runOnIdle { assertEquals(1, playbackRequests) }
     }
 
     @Test
