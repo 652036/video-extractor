@@ -127,6 +127,8 @@ def test_static_css_hidden_focus_and_contrast_tokens():
     assert re.search(r"textarea::placeholder\s*\{[^}]*color:\s*var\(--muted\)[^}]*opacity:\s*1", css)
     assert re.search(r"\.engines\s+li\.off\s*\{[^}]*color:\s*var\(--muted\)[^}]*border-style:\s*dashed", css)
     assert "#64748b" not in css
+    assert "minmax(0, 1fr)" in css
+    assert "overflow-wrap: anywhere" in css
 
 
 def test_index_route_serves_updated_html():
@@ -932,4 +934,3 @@ def test_url_placeholder_computed_contrast_meets_wcag_aa(page, live_server_url: 
 
     ratio = _contrast_ratio(parse_rgb(styles["color"]), parse_rgb(styles["bg"]))
     assert ratio >= 7.0, f"Expected placeholder contrast >= 7.0:1, got {ratio:.2f}:1 ({styles})"
-
