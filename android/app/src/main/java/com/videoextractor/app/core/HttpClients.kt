@@ -301,9 +301,17 @@ object HttpClients {
         mediaUrl: String,
         clientFactory: (String) -> OkHttpClient,
     ): Call.Factory = object : Call.Factory {
-        private val client: OkHttpClient by lazy { clientFactory(mediaUrl) }
+        private var client: OkHttpClient? = null
 
-        override fun newCall(request: Request): Call = client.newCall(request)
+        @Synchronized
+        override fun newCall(request: Request): Call {
+            // A player can outlive the VPN that supplied its first segment. Reuse a
+            // derived client only while its dispatcher belongs to the active network.
+            val active = default
+            val selected = client?.takeIf { it.dispatcher === active.dispatcher }
+                ?: clientFactory(mediaUrl).also { client = it }
+            return selected.newCall(request)
+        }
     }
 
     private class NetworkClients(
