@@ -4,6 +4,7 @@ import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.analytics.PlayerId
@@ -21,6 +22,7 @@ import com.videoextractor.app.ui.PreviewStartupTrace
 import com.videoextractor.app.ui.buildPreviewLoadControl
 import com.videoextractor.app.ui.toPreviewPlaybackKey
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
@@ -104,6 +106,40 @@ class PreviewColdStartOptimizationTest {
 
         // downloadH1 must remain isolated for parallel Range downloads
         assertNotSame(HttpClients.default.connectionPool, HttpClients.downloadH1.connectionPool)
+    }
+
+    @Test
+    fun playbackCallFactoryDefersConstructionUntilNewCallAndSharesWarmPool() {
+        val mediaUrl = "https://media.example.com/private/start"
+        val creations = AtomicInteger(0)
+        var resolvedClient: OkHttpClient? = null
+
+        val callFactory = HttpClients.playbackCallFactory(mediaUrl) { url ->
+            creations.incrementAndGet()
+            HttpClients.playback(url).also { resolvedClient = it }
+        }
+        // Constructing OkHttpDataSource.Factory must not eagerly construct OkHttpClient.
+        OkHttpDataSource.Factory(callFactory)
+        assertEquals(0, creations.get())
+        assertNull(resolvedClient)
+
+        val req = Request.Builder().url(mediaUrl).build()
+        val firstCall = callFactory.newCall(req)
+        assertEquals(1, creations.get())
+        val client = requireNotNull(resolvedClient)
+        assertSame(HttpClients.default.connectionPool, client.connectionPool)
+        assertSame(HttpClients.default.dispatcher, client.dispatcher)
+        assertEquals(30_000, client.readTimeoutMillis)
+        assertEquals(mediaUrl, firstCall.request().url.toString())
+
+        // Subsequent newCall() invocations reuse the lazily resolved client.
+        callFactory.newCall(req)
+        assertEquals(1, creations.get())
+
+        // Default 1-arg playbackCallFactory also produces valid calls without throwing.
+        val defaultFactory = HttpClients.playbackCallFactory(mediaUrl)
+        OkHttpDataSource.Factory(defaultFactory)
+        assertEquals(mediaUrl, defaultFactory.newCall(req).request().url.toString())
     }
 
     @Test

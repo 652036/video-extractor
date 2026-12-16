@@ -550,6 +550,64 @@ class _PicklableSlowEngine:
         }
 
 
+class _PicklableSigtermIgnoringEngine:
+    def __init__(self, name: str, stage: int = extract.CORE_STAGE, ready_file: str = "") -> None:
+        self.name = name
+        self.stage = stage
+        self.ready_file = ready_file
+
+    def available(self) -> bool:
+        return True
+
+    def matches(self, _url: str) -> bool:
+        return True
+
+    def extract(self, _url: str) -> dict:
+        import signal as _signal
+        from pathlib import Path as _Path
+
+        if os.name != "nt":
+            _signal.signal(_signal.SIGTERM, _signal.SIG_IGN)
+        if self.ready_file:
+            _Path(self.ready_file).write_text(str(os.getpid()), encoding="utf-8")
+        time.sleep(30.0)
+        return {
+            "ok": True,
+            "extractor": self.name,
+            "direct_url": "https://cdn.invalid/sigterm.mp4",
+            "_media_checked": True,
+        }
+
+
+class _PicklableDelayedFastEngine:
+    def __init__(self, name: str, stage: int = extract.CORE_STAGE, wait_file: str = "") -> None:
+        self.name = name
+        self.stage = stage
+        self.wait_file = wait_file
+
+    def available(self) -> bool:
+        return True
+
+    def matches(self, _url: str) -> bool:
+        return True
+
+    def extract(self, _url: str) -> dict:
+        from pathlib import Path as _Path
+
+        if self.wait_file:
+            deadline = time.monotonic() + 5.0
+            while not _Path(self.wait_file).exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+        return {
+            "ok": True,
+            "extractor": self.name,
+            "direct_url": "https://cdn.invalid/fast-win.mp4",
+            "_media_checked": True,
+            "worker_pid": os.getpid(),
+            "finished_at": time.monotonic(),
+        }
+
+
 @pytest.mark.usefixtures("mock_public_dns")
 def test_process_work_concurrent_win_terminates_loser_and_releases_slots(monkeypatch):
     baseline = {c.pid for c in multiprocessing.active_children()}
@@ -574,16 +632,18 @@ def test_process_work_concurrent_win_terminates_loser_and_releases_slots(monkeyp
     async def scenario():
         try:
             result = await extract.extract_media(NON_CN_URL)
+            _assert_no_pending_tasks()
+            await worker.wait_reaped()
             idle_pids = {w.process.pid for w in worker._idle}
             assert idle_pids == {result["worker_pid"]}
             active_pids = {child.pid for child in multiprocessing.active_children()}
             assert active_pids - baseline == idle_pids
             assert worker._limiter.active == 0
             assert browser_admission.active == 0
-            _assert_no_pending_tasks()
             return result
         finally:
             await worker.close()
+            assert not worker._reap_futures
 
     result = asyncio.run(scenario())
     assert result["ok"] is True
@@ -620,16 +680,18 @@ def test_process_work_timeout_failover_to_healthy_engine(monkeypatch):
     async def scenario():
         try:
             result = await extract.extract_media(NON_CN_URL)
+            _assert_no_pending_tasks()
+            await worker.wait_reaped()
             idle_pids = {w.process.pid for w in worker._idle}
             assert idle_pids == {result["worker_pid"]}
             active_pids = {child.pid for child in multiprocessing.active_children()}
             assert active_pids - baseline == idle_pids
             assert worker._limiter.active == 0
             assert browser_admission.active == 0
-            _assert_no_pending_tasks()
             return result
         finally:
             await worker.close()
+            assert not worker._reap_futures
 
     result = asyncio.run(scenario())
     assert result["ok"] is True
@@ -657,15 +719,20 @@ def test_process_work_user_cancellation_releases_browser_and_worker_leases(monke
     )
 
     async def scenario():
-        task = asyncio.create_task(extract.extract_media(CN_DETAIL_URL))
-        deadline = time.monotonic() + 3.0
-        while browser_admission.active == 0 or worker._limiter.active == 0:
-            assert time.monotonic() < deadline, "Browser worker did not acquire leases in time"
-            await asyncio.sleep(0.02)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        _assert_no_pending_tasks()
+        try:
+            task = asyncio.create_task(extract.extract_media(CN_DETAIL_URL))
+            deadline = time.monotonic() + 3.0
+            while browser_admission.active == 0 or worker._limiter.active == 0:
+                assert time.monotonic() < deadline, "Browser worker did not acquire leases in time"
+                await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            _assert_no_pending_tasks()
+            await worker.wait_reaped()
+        finally:
+            await worker.close()
+            assert not worker._reap_futures
 
     asyncio.run(scenario())
     assert browser_admission.active == 0
@@ -717,4 +784,229 @@ def test_process_work_resource_busy_exhaustion_releases_all_leases(monkeypatch):
     assert res_browser_busy.get("busy") is True
     assert browser_admission.active == 0
     assert worker._limiter.active == 0
+    _assert_no_leaked_children(baseline)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGTERM-ignoring process-group reaping")
+@pytest.mark.usefixtures("mock_public_dns")
+def test_race_returns_immediately_with_sigterm_ignoring_loser(monkeypatch, tmp_path):
+    baseline = {c.pid for c in multiprocessing.active_children()}
+    worker = ProcessWork(2)
+    browser_admission = CapacityLimiter(1)
+    ready_file = tmp_path / "sigterm_ready.pid"
+
+    monkeypatch.setattr(extract, "EXTRACT_PROCESS_WORK", worker)
+    monkeypatch.setattr(extract, "BROWSER_ADMISSION", browser_admission)
+
+    async def scenario():
+        try:
+            # Warm two workers so spawn time is excluded from race return latency.
+            await asyncio.gather(
+                worker.run(os.getpid, timeout=10.0),
+                worker.run(os.getpid, timeout=10.0),
+            )
+            engines = [
+                _PicklableSigtermIgnoringEngine("stubborn-loser", ready_file=str(ready_file)),
+                _PicklableDelayedFastEngine("fast-winner", wait_file=str(ready_file)),
+            ]
+            winner, errors, _needs_cookie = await extract._race(
+                engines,
+                NON_CN_URL,
+                deadline=time.monotonic() + 10.0,
+                per_timeout=10.0,
+            )
+            returned_at = time.monotonic()
+            _assert_no_pending_tasks()
+            assert winner is not None and winner["ok"] is True
+            assert winner["extractor"] == "fast-winner"
+            stall_ms = (returned_at - winner["finished_at"]) * 1000.0
+            assert stall_ms < 50.0, f"_race stalled {stall_ms:.1f}ms waiting for SIGTERM-ignoring loser"
+            await worker.wait_reaped()
+            assert worker._limiter.active == 0
+            assert not worker._reap_futures
+            idle_pids = {w.process.pid for w in worker._idle}
+            assert idle_pids == {winner["worker_pid"]}
+            active_pids = {child.pid for child in multiprocessing.active_children()}
+            assert active_pids - baseline == idle_pids
+        finally:
+            await worker.close()
+            assert not worker._reap_futures
+
+    asyncio.run(scenario())
+    _assert_no_leaked_children(baseline)
+
+
+@pytest.mark.usefixtures("mock_public_dns")
+def test_webparser_async_cancels_losers_without_process_work_churn(monkeypatch):
+    import httpx
+    from app import media_validation
+    from app.engines import webparser
+
+    baseline = {c.pid for c in multiprocessing.active_children()}
+    worker = ProcessWork(2)
+    browser_admission = CapacityLimiter(1)
+    cancelled_backends: list[str] = []
+    created_clients: list[httpx.AsyncClient] = []
+
+    mp4_header = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"
+
+    def fake_policy_async_client(**kwargs):
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host == "media.test":
+                return httpx.Response(200, content=mp4_header, headers={"Content-Type": "video/mp4"})
+            return httpx.Response(404)
+
+        kwargs["transport"] = httpx.MockTransport(handler)
+        client = httpx.AsyncClient(**kwargs)
+        created_clients.append(client)
+        return client
+
+    async def fast_17change(_client, url: str) -> dict:
+        await asyncio.sleep(0.01)
+        return {
+            "ok": True,
+            "title": "async-win",
+            "ext": "mp4",
+            "filesize": None,
+            "thumbnail": None,
+            "extractor": "webparser",
+            "extractor_key": "17change",
+            "platform": "douyin",
+            "direct_url": "https://media.test/win.mp4",
+            "needs_merge": False,
+            "page_url": url,
+        }
+
+    def make_slow_backend(name: str):
+        async def _slow(_client, _url: str) -> dict:
+            try:
+                await asyncio.sleep(30.0)
+                return {"ok": False, "error": f"{name}: unexpected"}
+            except asyncio.CancelledError:
+                cancelled_backends.append(name)
+                raise
+
+        return _slow
+
+    async def fake_expand(url: str) -> str:
+        return url
+
+    monkeypatch.setattr(extract, "EXTRACT_PROCESS_WORK", worker)
+    monkeypatch.setattr(extract, "BROWSER_ADMISSION", browser_admission)
+    monkeypatch.setattr(extract, "_expand_share", fake_expand)
+    monkeypatch.setattr(webparser, "policy_async_client", fake_policy_async_client)
+    monkeypatch.setattr(media_validation, "policy_async_client", fake_policy_async_client)
+    monkeypatch.setattr(webparser, "_try_17change_async", fast_17change)
+    monkeypatch.setattr(webparser, "_try_evil0ctal_async", make_slow_backend("douyin.wtf"))
+    monkeypatch.setattr(webparser, "_try_yujn_async", make_slow_backend("yujn"))
+    monkeypatch.setattr(webparser, "_try_tenapi_async", make_slow_backend("tenapi"))
+    monkeypatch.setattr(extract, "get_engines", lambda: [webparser.WebParserEngine()])
+
+    async def scenario():
+        try:
+            # Pre-warm two workers and ensure webparser does not touch or churn them.
+            warm_pids = set(
+                await asyncio.gather(
+                    worker.run(os.getpid, timeout=10.0),
+                    worker.run(os.getpid, timeout=10.0),
+                )
+            )
+            assert len(worker._idle) == 2
+
+            result = await extract.extract_media(CN_DETAIL_URL)
+            _assert_no_pending_tasks()
+            assert result["ok"] is True
+            assert result["extractor"] == "webparser"
+            assert result["extractor_key"] == "17change"
+            assert result["media_verification"] == "header"
+            assert set(cancelled_backends) == {"douyin.wtf", "yujn", "tenapi"}
+            assert created_clients and all(c.is_closed for c in created_clients)
+            assert len(worker._idle) == 2
+            assert {w.process.pid for w in worker._idle} == warm_pids
+            assert worker._limiter.active == 0
+        finally:
+            await worker.close()
+            assert not worker._reap_futures
+
+    asyncio.run(scenario())
+    _assert_no_leaked_children(baseline)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGTERM-ignoring lease handoff verification")
+@pytest.mark.usefixtures("mock_public_dns")
+def test_leases_stay_held_while_reaping_in_background_and_admit_after_reap(monkeypatch, tmp_path):
+    baseline = {c.pid for c in multiprocessing.active_children()}
+    worker = ProcessWork(1)
+    browser_admission = CapacityLimiter(1)
+    ready_file = tmp_path / "browser_ready.pid"
+
+    async def fake_expand(url: str) -> str:
+        return url
+
+    monkeypatch.setattr(extract, "EXTRACT_PROCESS_WORK", worker)
+    monkeypatch.setattr(extract, "BROWSER_ADMISSION", browser_admission)
+    monkeypatch.setattr(extract, "_expand_share", fake_expand)
+
+    async def scenario():
+        try:
+            # Warm the single worker so SIGTERM handler installs immediately.
+            await worker.run(os.getpid, timeout=10.0)
+            monkeypatch.setattr(
+                extract,
+                "get_engines",
+                lambda: [
+                    _PicklableSigtermIgnoringEngine(
+                        "douyin-browser",
+                        stage=extract.BROWSER_STAGE,
+                        ready_file=str(ready_file),
+                    )
+                ],
+            )
+            task = asyncio.create_task(extract.extract_media(CN_DETAIL_URL))
+            deadline = time.monotonic() + 5.0
+            while not ready_file.exists():
+                assert time.monotonic() < deadline, "SIGTERM-ignoring browser worker did not start"
+                await asyncio.sleep(0.01)
+
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            _assert_no_pending_tasks()
+
+            # While background reaping waits out the 250ms SIGTERM grace period, both leases stay held.
+            assert worker._limiter.active == 1
+            assert browser_admission.active == 1
+
+            # Both ProcessWork and BROWSER_ADMISSION must reject new work with ResourceBusy.
+            monkeypatch.setattr(
+                extract,
+                "get_engines",
+                lambda: [_PicklableFastEngine("yt-dlp", stage=extract.CORE_STAGE)],
+            )
+            busy_worker = await extract.extract_media(NON_CN_URL)
+            assert busy_worker["ok"] is False and busy_worker.get("busy") is True
+
+            monkeypatch.setattr(
+                extract,
+                "get_engines",
+                lambda: [_PicklableFastEngine("douyin-browser", stage=extract.BROWSER_STAGE)],
+            )
+            busy_browser = await extract.extract_media(CN_DETAIL_URL)
+            assert busy_browser["ok"] is False and busy_browser.get("busy") is True
+
+            # Once reaping finishes, both leases are released and new work is admitted.
+            await worker.wait_reaped()
+            assert worker._limiter.active == 0
+            assert browser_admission.active == 0
+
+            admitted = await extract.extract_media(CN_DETAIL_URL)
+            assert admitted["ok"] is True
+            assert admitted["extractor"] == "douyin-browser"
+        finally:
+            await worker.close()
+            assert not worker._reap_futures
+
+    asyncio.run(scenario())
+    assert worker._limiter.active == 0
+    assert browser_admission.active == 0
     _assert_no_leaked_children(baseline)
