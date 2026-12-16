@@ -80,6 +80,14 @@ def test_is_loopback_client_checks_direct_ip_and_fails_closed():
     assert _is_loopback_client(spoofed) is False
 
 
+def test_forwarded_requests_and_proxy_opt_out_disallow_local_options(monkeypatch):
+    local = SimpleNamespace(host="127.0.0.1")
+    for name in ("forwarded", "x-forwarded-for", "x-real-ip", "x-forwarded-host", "x-forwarded-proto"):
+        assert not _is_loopback_client(SimpleNamespace(client=local, headers={name: "test"}))
+    monkeypatch.setenv("VIDEO_EXTRACTOR_DISABLE_LOCAL_COOKIE_OPTIONS", "1")
+    assert not _is_loopback_client(SimpleNamespace(client=local, headers={}))
+
+
 def test_remote_parse_rejects_local_cookie_options_uniformly_before_lookup(monkeypatch, tmp_path):
     monkeypatch.setenv("VIDEO_EXTRACTOR_HOST", "192.0.2.10")
     _stub_parse_dependencies(monkeypatch, tmp_path)
