@@ -1,14 +1,22 @@
 package com.videoextractor.app
 
 import com.videoextractor.app.core.UrlUtils
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
+import okhttp3.ResponseBody.Companion.asResponseBody
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okio.Buffer
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.atomic.AtomicLong
 
 class ShareLinkExpansionTest {
     @Test
@@ -72,5 +80,51 @@ class ShareLinkExpansionTest {
                 .body("".toResponseBody()).build()
         }.build()
         assertEquals(input, UrlUtils.expandShareUrl(input, client))
+    }
+
+    @Test
+    fun tbShortExpansionBoundsOversizedResponseStream() {
+        val totalBytes = 2L * 1024L * 1024L
+        val prefix = (
+            """<html><head><script>var url = 'https://h5.m.goofish.com/item?id=1101224115545';</script></head><body>"""
+            ).toByteArray(Charsets.UTF_8)
+        val bytesRead = AtomicLong(0L)
+
+        val countingSource = object : Source {
+            private var emitted = 0L
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                if (emitted >= totalBytes) return -1L
+                val toEmit = minOf(byteCount, totalBytes - emitted).toInt()
+                val chunk = ByteArray(toEmit) { idx ->
+                    val pos = emitted + idx
+                    if (pos < prefix.size) prefix[pos.toInt()] else 'a'.code.toByte()
+                }
+                sink.write(chunk)
+                emitted += toEmit
+                bytesRead.addAndGet(toEmit.toLong())
+                return toEmit.toLong()
+            }
+
+            override fun timeout(): Timeout = Timeout.NONE
+            override fun close() = Unit
+        }
+
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "text/html; charset=utf-8")
+                .body(countingSource.buffer().asResponseBody("text/html; charset=utf-8".toMediaType(), totalBytes))
+                .build()
+        }.build()
+
+        val resolved = UrlUtils.expandShareUrl("https://m.tb.cn/h.test123", client)
+        assertEquals("https://h5.m.goofish.com/item?id=1101224115545", resolved)
+        assertTrue(
+            "Expected bounded read <= ${32_768L + 65_536L}, got ${bytesRead.get()}",
+            bytesRead.get() in 32_768L..(32_768L + 65_536L),
+        )
     }
 }
