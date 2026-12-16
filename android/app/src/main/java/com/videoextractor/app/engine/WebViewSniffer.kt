@@ -41,7 +41,7 @@ object SniffHelper {
         "punish", "captcha", "passport.", "mini_login", "bixi.alicdn",
         "favicon", ".js", ".css", ".png", ".jpg", ".jpeg", ".webp", ".svg", ".woff",
         ".vtt", ".srt", ".json", ".xml", ".m4s", ".m4a", ".mp3", ".aac", ".ogg", ".opus",
-        "mime=audio", "cmaf_audio", "dash_audio", "hls_audio", "/audio/",
+        "mime=audio", "cmaf_audio", "dash_audio", "/audio/",
         "bytestart=", "byteend=", "range=", "init.mp4",
         "avatar", "logo", "splash", "/ad_", "_ad_", "/ads/", "doubleclick", "googlesyndication",
     )
