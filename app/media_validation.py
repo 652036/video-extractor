@@ -129,10 +129,20 @@ def _prepare_validation(result: dict) -> tuple[dict | None, dict | None]:
     }
 
 
+def _optional_preview(ctx: dict, probe: dict) -> str | None:
+    if probe.get("error") or ctx["merge_metadata"]:
+        return None
+    preview = ctx["out"].get("preview_direct_url")
+    if isinstance(preview, str) and preview and preview != ctx["direct"]:
+        return preview
+    return None
+
+
 def _finalize_validation(
     out: dict,
     probe: dict,
     *,
+    preview_probe: dict | None,
     merge_metadata: bool,
     browser_cookie_download: bool,
     direct: str | None,
@@ -165,12 +175,35 @@ def _finalize_validation(
         _media_checked=True,
     )
     if not merge_metadata:
-        # The verified direct resource is also the progressive preview resource.
-        out["preview_direct_url"] = None if manifest else direct
         if manifest:
             out.update(needs_merge=True, ext="m3u8" if kind == "hls" else "mpd")
         elif out.get("ext") not in {"mp4", "m4v", "mov", "webm", "flv", "ogg"}:
             out["ext"] = kind
+        preview = out.get("preview_direct_url")
+        if isinstance(preview, str) and preview and preview != direct:
+            assert preview_probe is not None
+            if preview_probe.get("error"):
+                out.update(
+                    preview_available=False,
+                    preview_direct_url=None,
+                    preview_http_headers={},
+                    media_warning=out.get("media_warning") or preview_probe["error"],
+                )
+            elif preview_probe["kind"] in {"hls", "dash"}:
+                out.update(
+                    preview_available=False,
+                    preview_direct_url=None,
+                    preview_http_headers={},
+                    media_warning=out.get("media_warning") or "候选预览地址返回了流媒体清单，暂不支持直接预览",
+                )
+            else:
+                out.update(
+                    preview_available=True,
+                    preview_direct_url=preview,
+                )
+        else:
+            # The verified direct resource is also the progressive preview resource.
+            out["preview_direct_url"] = None if manifest else direct
     return out
 
 
@@ -196,9 +229,20 @@ def validate_result(result: dict) -> dict:
         return {"ok": False, "blocked": True, "error": str(error)}
     except Exception:
         probe = {"error": "候选媒体读取失败或超时，尚未确认可用"}
+    preview_probe = None
+    preview = _optional_preview(ctx, probe)
+    if preview:
+        try:
+            preview_probe = _probe(preview, out.get("page_url"), out.get("preview_http_headers"))
+        except BlockedUrlError as error:
+            # Keep URL policy failures distinct from ordinary playback errors.
+            return {"ok": False, "blocked": True, "error": str(error)}
+        except Exception:
+            preview_probe = {"error": "候选媒体读取失败或超时，尚未确认可用"}
     return _finalize_validation(
         out,
         probe,
+        preview_probe=preview_probe,
         merge_metadata=ctx["merge_metadata"],
         browser_cookie_download=ctx["browser_cookie_download"],
         direct=ctx["direct"],
@@ -225,9 +269,20 @@ async def validate_result_async(result: dict) -> dict:
         return {"ok": False, "blocked": True, "error": str(error)}
     except Exception:
         probe = {"error": "候选媒体读取失败或超时，尚未确认可用"}
+    preview_probe = None
+    preview = _optional_preview(ctx, probe)
+    if preview:
+        try:
+            preview_probe = await _probe_async(preview, out.get("page_url"), out.get("preview_http_headers"))
+        except BlockedUrlError as error:
+            # Keep URL policy failures distinct from ordinary playback errors.
+            return {"ok": False, "blocked": True, "error": str(error)}
+        except Exception:
+            preview_probe = {"error": "候选媒体读取失败或超时，尚未确认可用"}
     return _finalize_validation(
         out,
         probe,
+        preview_probe=preview_probe,
         merge_metadata=ctx["merge_metadata"],
         browser_cookie_download=ctx["browser_cookie_download"],
         direct=ctx["direct"],
