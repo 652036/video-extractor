@@ -909,10 +909,84 @@ def _slow_process_helper():
 
 
 def test_process_timeout_terminates_worker_and_releases_slot():
+    import multiprocessing
+
+    baseline = {child.pid for child in multiprocessing.active_children()}
     worker = ProcessWork(1)
-    with pytest.raises(asyncio.TimeoutError):
-        asyncio.run(worker.run(_slow_process_helper, timeout=0.05))
+
+    async def scenario():
+        try:
+            with pytest.raises(asyncio.TimeoutError):
+                await worker.run(_slow_process_helper, timeout=0.05)
+            await worker.wait_reaped()
+            assert worker._limiter.active == 0
+        finally:
+            await worker.close()
+            assert not worker._reap_futures
+
+    asyncio.run(scenario())
     assert worker._limiter.active == 0
+    assert {child.pid for child in multiprocessing.active_children()} <= baseline
+
+
+@pytest.mark.usefixtures("mock_public_dns")
+def test_validate_result_async_enforces_media_and_url_policy(monkeypatch):
+    import httpx
+    from app import media_validation
+
+    mp4_header = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2"
+
+    # Patch via network helper so policy hooks (_check_async_request) still run on every request.
+    real_policy_async_client = media_validation.policy_async_client
+
+    def patched_policy_async_client(**kwargs):
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/video.mp4":
+                return httpx.Response(200, content=mp4_header, headers={"Content-Type": "video/mp4"})
+            if request.url.path == "/page.html":
+                return httpx.Response(200, content=b"<html>not video</html>", headers={"Content-Type": "text/html"})
+            return httpx.Response(404)
+
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return real_policy_async_client(**kwargs)
+
+    monkeypatch.setattr(media_validation, "policy_async_client", patched_policy_async_client)
+
+    async def scenario():
+        ok_res = await media_validation.validate_result_async(
+            {
+                "ok": True,
+                "extractor": "webparser",
+                "direct_url": "https://media.test/video.mp4",
+                "page_url": "https://www.douyin.com/video/123",
+            }
+        )
+        assert ok_res["ok"] is True
+        assert ok_res["media_verification"] == "header"
+        assert ok_res["_media_checked"] is True
+
+        html_res = await media_validation.validate_result_async(
+            {
+                "ok": True,
+                "extractor": "webparser",
+                "direct_url": "https://media.test/page.html",
+                "page_url": "https://www.douyin.com/video/123",
+            }
+        )
+        assert html_res["ok"] is False
+
+        blocked_res = await media_validation.validate_result_async(
+            {
+                "ok": True,
+                "extractor": "webparser",
+                "direct_url": "http://127.0.0.1/internal.mp4",
+                "page_url": "https://www.douyin.com/video/123",
+            }
+        )
+        assert blocked_res["ok"] is False
+        assert blocked_res.get("blocked") is True
+
+    asyncio.run(scenario())
 
 
 def test_download_budget_counts_all_selected_formats():
