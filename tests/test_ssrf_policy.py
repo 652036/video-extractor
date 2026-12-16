@@ -172,23 +172,35 @@ def test_pinned_async_backend_blocks_dns_rebinding_and_pins_validated_ip(monkeyp
     async def scenario():
         calls = {"count": 0}
 
-        def rebinding_getaddrinfo(host, port, type=0):
+        def loopback_getaddrinfo(host, port, type=0):
             calls["count"] += 1
-            ip = "93.184.216.34" if calls["count"] == 1 else "127.0.0.1"
+            return _fake_addrinfo(["127.0.0.1"], port)
+
+        monkeypatch.setattr(network.socket, "getaddrinfo", loopback_getaddrinfo)
+        async with policy_async_client(follow_redirects=True) as client:
+            for static_blocked in (
+                "http://127.0.0.1/canary",
+                "http://localhost/canary",
+                "https://www.netflix.com/title/1",
+            ):
+                with pytest.raises(BlockedUrlError):
+                    await client.get(static_blocked)
+            assert calls["count"] == 0
+
+            with pytest.raises(BlockedUrlError):
+                await client.get("http://rebind.example/video.mp4")
+        # Pinned async transport resolves DNS once at connect time instead of duplicating in the request hook.
+        assert calls["count"] == 1
+
+        connected_hosts: list[str] = []
+        rebind_calls = {"count": 0}
+
+        def rebinding_getaddrinfo(host, port, type=0):
+            rebind_calls["count"] += 1
+            ip = "93.184.216.34" if rebind_calls["count"] == 1 else "127.0.0.1"
             return _fake_addrinfo([ip], port)
 
         monkeypatch.setattr(network.socket, "getaddrinfo", rebinding_getaddrinfo)
-        async with policy_async_client(follow_redirects=True) as client:
-            with pytest.raises(BlockedUrlError):
-                await client.get("http://rebind.example/video.mp4")
-        assert calls["count"] == 2
-
-        connected_hosts: list[str] = []
-        monkeypatch.setattr(
-            network.socket,
-            "getaddrinfo",
-            lambda host, port, type=0: _fake_addrinfo(["93.184.216.34"], port),
-        )
         backend = _PinnedAsyncBackend()
 
         async def fake_inner_connect(host, port, timeout=None, local_address=None, socket_options=None):
@@ -198,6 +210,12 @@ def test_pinned_async_backend_blocks_dns_rebinding_and_pins_validated_ip(monkeyp
         monkeypatch.setattr(backend._inner, "connect_tcp", fake_inner_connect)
         await backend.connect_tcp("cdn.example", 443)
         assert connected_hosts == ["93.184.216.34"]
+        assert rebind_calls["count"] == 1
+
+        with pytest.raises(BlockedUrlError):
+            await backend.connect_tcp("cdn.example", 443)
+        assert connected_hosts == ["93.184.216.34"]
+        assert rebind_calls["count"] == 2
 
         with pytest.raises(BlockedUrlError):
             await backend.connect_unix_socket("/tmp/test.sock")
