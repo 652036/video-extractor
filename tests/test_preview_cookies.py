@@ -1025,3 +1025,139 @@ def test_midstream_text_error_payloads_rejected_for_trickled_and_truncated_utf8(
 
     asyncio.run(scenario())
 
+
+def test_preview_head_then_get_reuses_one_connection_and_single_dns_lookup(harness, monkeypatch):
+    import socket
+    from httpcore._backends.mock import AsyncMockBackend, AsyncMockStream
+    from app import network
+
+    dns_calls = 0
+    connections = 0
+    connected_hosts: list[str] = []
+    head_wire_response = (
+        b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\n"
+        b"Content-Range: bytes 0-0/24\r\nContent-Length: 1\r\n\r\n" + MP4[:1]
+    )
+    get_wire_response = (
+        b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\n"
+        b"Content-Range: bytes 0-23/24\r\nContent-Length: 24\r\n\r\n" + MP4
+    )
+
+    class WireBackend(AsyncMockBackend):
+        async def connect_tcp(self, host, port, *args, **kwargs):
+            nonlocal connections
+            connections += 1
+            connected_hosts.append(host)
+            return AsyncMockStream([head_wire_response, get_wire_response, get_wire_response])
+
+    def counted_getaddrinfo(host, port, type=0):
+        nonlocal dns_calls
+        dns_calls += 1
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("93.184.216.34", port))]
+
+    def new_client(**kwargs):
+        client = policy_async_client(**kwargs)
+        client._transport._pool._network_backend._inner = WireBackend([])
+        return client
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", counted_getaddrinfo)
+    monkeypatch.setattr(preview, "policy_async_client", new_client)
+    item = harness.job("http://media.test/video.mp4")
+
+    async def scenario():
+        try:
+            head_resp = await preview.preview(request("HEAD"), item.id)
+            assert head_resp.status_code == 200
+            assert head_resp.headers["content-length"] == "24"
+            assert "content-range" not in head_resp.headers
+
+            get_resp1 = await preview.preview(request("GET", range_header="bytes=0-23"), item.id)
+            assert await consume(get_resp1) == MP4
+
+            get_resp2 = await preview.preview(request("GET", range_header="bytes=0-23"), item.id)
+            assert await consume(get_resp2) == MP4
+
+            assert connections == 1
+            assert connected_hosts == ["93.184.216.34"]
+            assert dns_calls == 1
+            assert harness.limiter.active == 0
+        finally:
+            await preview.close_client()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Content-Length": str(preview._HEAD_DRAIN_MAX_BYTES + 1)},
+        {},
+    ],
+)
+def test_head_oversized_or_unknown_length_200_skips_draining(harness, headers):
+    class GuardedStream(httpx.AsyncByteStream):
+        def __init__(self):
+            self.iterated = False
+            self.closed = False
+
+        async def __aiter__(self):
+            self.iterated = True
+            yield b"should-not-be-read"
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = GuardedStream()
+    harness.install(lambda req: httpx.Response(200, headers=headers, stream=stream))
+    item = harness.job()
+
+    async def scenario():
+        response = await preview.preview(request("HEAD"), item.id)
+        assert response.status_code == 200
+        if "Content-Length" in headers:
+            assert response.headers["content-length"] == headers["Content-Length"]
+        else:
+            assert "content-length" not in response.headers
+        assert not stream.iterated
+        assert stream.closed
+        assert harness.limiter.active == 0
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure", ["timeout", "http_error"])
+def test_head_drain_timeout_or_error_still_returns_head_response(harness, monkeypatch, failure):
+    class FailingStream(httpx.AsyncByteStream):
+        def __init__(self):
+            self.closed = False
+
+        async def __aiter__(self):
+            if failure == "timeout":
+                await asyncio.sleep(10)
+            raise httpx.ReadError("synthetic head drain failure")
+            yield b""  # pragma: no cover
+
+        async def aclose(self):
+            self.closed = True
+
+    if failure == "timeout":
+        monkeypatch.setattr(preview, "PREVIEW_TIMEOUT", 0.02)
+
+    stream = FailingStream()
+    harness.install(
+        lambda req: httpx.Response(
+            206,
+            headers={"Content-Range": "bytes 0-0/1234", "Content-Length": "1"},
+            stream=stream,
+        )
+    )
+    item = harness.job()
+
+    async def scenario():
+        response = await preview.preview(request("HEAD"), item.id)
+        assert response.status_code == 200
+        assert response.headers["content-length"] == "1234"
+        assert stream.closed
+        assert harness.limiter.active == 0
+
+    asyncio.run(scenario())

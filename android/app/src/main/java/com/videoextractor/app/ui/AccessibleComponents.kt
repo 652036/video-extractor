@@ -266,12 +266,66 @@ fun AccessibleStatusText(
 }
 
 @Composable
+fun MountedLiveAnnouncer(
+    announcement: String,
+    modifier: Modifier = Modifier,
+    liveRegionMode: LiveRegionMode = LiveRegionMode.Polite,
+) {
+    Box(
+        modifier = modifier
+            .size(1.dp)
+            .semantics {
+                liveRegion = liveRegionMode
+                contentDescription = announcement
+            },
+    )
+}
+
+@Composable
+fun AccessibleLinearProgress(
+    progress: () -> Float,
+    contentDescription: String,
+    stateDescription: String,
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.primary,
+    trackColor: Color = MaterialTheme.colorScheme.surfaceVariant,
+) {
+    LinearProgressIndicator(
+        progress = progress,
+        modifier = modifier.semantics {
+            this.contentDescription = contentDescription
+            this.stateDescription = stateDescription
+        },
+        color = color,
+        trackColor = trackColor,
+    )
+}
+
+@Composable
+fun AccessibleLinearProgress(
+    contentDescription: String,
+    stateDescription: String,
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.primary,
+    trackColor: Color = MaterialTheme.colorScheme.surfaceVariant,
+) {
+    LinearProgressIndicator(
+        modifier = modifier.semantics {
+            this.contentDescription = contentDescription
+            this.stateDescription = stateDescription
+        },
+        color = color,
+        trackColor = trackColor,
+    )
+}
+
+@Composable
 fun StatusCard(
     title: String,
     message: String,
     accentColor: Color,
     modifier: Modifier = Modifier,
-    liveRegionMode: LiveRegionMode = LiveRegionMode.Polite,
+    liveRegionMode: LiveRegionMode? = LiveRegionMode.Polite,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
 ) {
@@ -279,21 +333,26 @@ fun StatusCard(
     Card(
         colors = CardDefaults.cardColors(containerColor = colors.surfaceContainer),
         shape = RoundedCornerShape(16.dp),
-        modifier = modifier
-            .fillMaxWidth()
-            .semantics {
-                liveRegion = liveRegionMode
-            },
+        modifier = modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
-            SectionHeading(
-                text = title,
-                color = accentColor,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(text = message, color = colors.onSurface, fontSize = 13.sp, lineHeight = 19.sp)
+            val statusModifier = if (liveRegionMode != null) {
+                Modifier.semantics {
+                    liveRegion = liveRegionMode
+                }
+            } else {
+                Modifier
+            }
+            Column(modifier = statusModifier) {
+                SectionHeading(
+                    text = title,
+                    color = accentColor,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(text = message, color = colors.onSurface, fontSize = 13.sp, lineHeight = 19.sp)
+            }
             if (actionLabel != null && onAction != null) {
                 Spacer(modifier = Modifier.height(12.dp))
                 Button(
@@ -329,39 +388,31 @@ fun DownloadStatusSection(
                 val milestoneAnnouncement = milestoneTracker.update(downloadState)
                 if (downloadState.progress >= 0f) {
                     val pct = (downloadState.progress * 100).toInt().coerceIn(0, 100)
-                    LinearProgressIndicator(
+                    AccessibleLinearProgress(
                         progress = { downloadState.progress },
+                        contentDescription = "视频下载进度",
+                        stateDescription = "$pct%",
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(4.dp))
-                            .semantics {
-                                contentDescription = "视频下载进度"
-                                stateDescription = "$pct%"
-                            },
+                            .clip(RoundedCornerShape(4.dp)),
                         color = colors.primary,
                         trackColor = colors.surfaceVariant,
                     )
                 } else {
-                    LinearProgressIndicator(
+                    AccessibleLinearProgress(
+                        contentDescription = "视频下载进度",
+                        stateDescription = downloadState.stage.ifBlank { "正在下载" },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(4.dp))
-                            .semantics {
-                                contentDescription = "视频下载进度"
-                                stateDescription = downloadState.stage.ifBlank { "正在下载" }
-                            },
+                            .clip(RoundedCornerShape(4.dp)),
                         color = colors.primary,
                         trackColor = colors.surfaceVariant,
                     )
                 }
                 // Dedicated milestone-throttled live region; raw speed/bytes text below stays out of liveRegion.
-                Box(
-                    modifier = Modifier
-                        .size(1.dp)
-                        .semantics {
-                            liveRegion = LiveRegionMode.Polite
-                            contentDescription = milestoneAnnouncement
-                        },
+                MountedLiveAnnouncer(
+                    announcement = milestoneAnnouncement,
+                    liveRegionMode = LiveRegionMode.Polite,
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 val pctText = if (downloadState.progress >= 0f) "${(downloadState.progress * 100).toInt()}%" else ""

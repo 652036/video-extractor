@@ -1,6 +1,9 @@
 package com.videoextractor.app.a11y
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.view.View
 import android.widget.Button
@@ -10,12 +13,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -61,13 +68,27 @@ class MainScreenA11yTest {
     @get:Rule
     val composeRule = createAndroidComposeRule<ComponentActivity>()
 
-    private fun hasLiveRegion(mode: LiveRegionMode): SemanticsMatcher =
-        SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, mode)
-
     private fun createViewModel(state: ExtractorUiState): ExtractorViewModel {
         val app = ApplicationProvider.getApplicationContext<Application>()
         return ExtractorViewModel(app).apply {
             setStateForTesting(state)
+        }
+    }
+
+    private fun hasLiveRegion(mode: LiveRegionMode): SemanticsMatcher =
+        SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, mode)
+
+    private fun hasStateDescription(expected: String): SemanticsMatcher =
+        SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, expected)
+
+    private fun assertNotInsideLiveRegion(node: SemanticsNode) {
+        var current: SemanticsNode? = node
+        while (current != null) {
+            assertNull(
+                "Fallback button should not be a descendant of a liveRegion semantics node",
+                current.config.getOrNull(SemanticsProperties.LiveRegion),
+            )
+            current = current.parent
         }
     }
 
@@ -125,8 +146,29 @@ class MainScreenA11yTest {
                 )
             )
         }
+        composeRule.onNodeWithContentDescription("视频解析进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("正在识别链接…"))
         composeRule.onNodeWithText("正在识别链接…").assertIsDisplayed()
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+            .assert(hasContentDescription("正在识别链接…"))
         ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow1", stateName = "parsing")
+
+        // Stage transition updates both progress stateDescription and mounted polite announcer
+        composeRule.runOnIdle {
+            vm.setStateForTesting(
+                ExtractorUiState(
+                    inputText = "https://example.invalid/video/123",
+                    isParsing = true,
+                    stageMessage = "正在获取视频流…",
+                )
+            )
+        }
+        composeRule.onNodeWithContentDescription("视频解析进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("正在获取视频流…"))
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+            .assert(hasContentDescription("正在获取视频流…"))
 
         // Failure state with browser fallback action
         composeRule.runOnIdle {
@@ -143,7 +185,8 @@ class MainScreenA11yTest {
         }
         composeRule.onNodeWithText("解析未成功").assertIsDisplayed()
         composeRule.onNodeWithText("离线示例解析失败").assertIsDisplayed()
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在内置浏览器打开嗅探", flowId = "android-flow1")
+        val failureFallback = ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在内置浏览器打开嗅探", flowId = "android-flow1")
+        assertNotInsideLiveRegion(failureFallback.fetchSemanticsNode())
         ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow1", stateName = "failure")
 
         // NeedsAuth state
@@ -159,7 +202,8 @@ class MainScreenA11yTest {
             )
         }
         composeRule.onNodeWithText("抖音 需要登录或风控验证").assertIsDisplayed()
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在内置浏览器打开", flowId = "android-flow1")
+        val authFallback = ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在内置浏览器打开", flowId = "android-flow1")
+        assertNotInsideLiveRegion(authFallback.fetchSemanticsNode())
 
         // Blocked state
         composeRule.runOnIdle {
@@ -171,6 +215,40 @@ class MainScreenA11yTest {
         }
         composeRule.onNodeWithText("不支持该平台").assertIsDisplayed()
         composeRule.onNodeWithText("不支持会员/DRM 平台").assertIsDisplayed()
+    }
+
+    @Test
+    fun flow1_shareAndPasteConfirmViaSnackbarWithoutStealingFocus() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = ExtractorViewModel(
+            application = app,
+            extractAction = { _, _ -> error("Should not auto-start extraction") },
+            observeDownloads = false,
+        )
+
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreen(viewModel = vm)
+            }
+        }
+
+        // Share intent confirmation without moving focus
+        composeRule.runOnIdle {
+            vm.onSharedTextReceived("  https://example.invalid/shared/1  ")
+        }
+        composeRule.waitForIdle()
+        assertEquals("https://example.invalid/shared/1", vm.state.value.inputText)
+        composeRule.onNodeWithText("已接收分享链接").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("视频链接或分享口令").assertIsNotFocused()
+
+        // Clipboard paste confirmation
+        val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("url", "https://example.invalid/pasted/2"))
+        composeRule.onNodeWithText("粘贴").performClick()
+        composeRule.waitForIdle()
+        assertEquals("https://example.invalid/pasted/2", vm.state.value.inputText)
+        composeRule.onNodeWithText("已粘贴剪贴板内容").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("视频链接或分享口令").assertIsNotFocused()
     }
 
     @Test
@@ -216,6 +294,9 @@ class MainScreenA11yTest {
         }
 
         // Metadata and on-demand preview trigger
+        composeRule.onNodeWithText("提取成功").assertIsDisplayed()
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+            .assert(hasContentDescription("提取成功，${video.platform}，${video.title}"))
         composeRule.onNodeWithText(video.title).assertIsDisplayed()
         composeRule.onNodeWithText("演示平台 · MP4", substring = true).assertIsDisplayed()
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在线播放", flowId = "android-flow2")
@@ -298,14 +379,12 @@ class MainScreenA11yTest {
                 flowId = "android-flow2-preview",
             )
 
-            // exo_progress uses 36dp height in video_playback_controls.xml (tracked separately),
-            // and Media3 internal timebar/seek controls populate labels dynamically or via AccessibilityNodeInfo.
+            // Media3 internal timebar/seek controls populate labels dynamically or via AccessibilityNodeInfo.
             ComposeA11yTestHelper.auditViewHierarchyWithAtf(
                 rootView = playerView,
                 flowId = "android-flow2-preview",
                 stateName = "video-playback-controls",
                 allowlist = setOf(
-                    "TouchTargetSizeCheck" to "exo_progress",
                     "SpeakableTextPresentCheck" to "exo_progress",
                     "SpeakableTextPresentCheck" to "exo_rew_with_amount",
                     "SpeakableTextPresentCheck" to "exo_ffwd_with_amount",
