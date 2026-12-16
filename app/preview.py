@@ -26,7 +26,7 @@ from .cookies import CookieOpts, httpx_cookie_jar
 from .download import _dl_headers
 from .jobs import STORE
 from .media_content import media_kind
-from .network import BlockedUrlError, ensure_allowed_url, policy_async_client
+from .network import BlockedUrlError, ensure_allowed_url_static, policy_async_client
 from .resources import PREVIEW_ADMISSION, PREVIEW_RATE
 from .util import is_hls
 
@@ -190,6 +190,7 @@ class _PreviewTransfer:
 _PREVIEW_MEDIA_KINDS = {"mp4", "webm", "flv", "ogg"}
 _PREVIEW_MAGIC_BYTES = 16
 _PREVIEW_SNIFF_BYTES = 4096
+_HEAD_DRAIN_MAX_BYTES = 4096
 _BINARY_CONTROL_RE = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _HTML_XML_PREFIX_RE = re.compile(
     r"^(?:<!doctype\b|<\?xml\b|<!--|<!\[cdata\[|</?[a-z][a-z0-9:._-]*(?:[\s/>]))",
@@ -207,6 +208,28 @@ _JSON_ARRAY_PREFIX_RE = re.compile(
     r')'
 )
 _JSON_TRUNCATED_ARRAY_STRING_RE = re.compile(r'^\[\s*"(?:[^"\\]|\\.)+$')
+
+
+async def _drain_small_response(resp: httpx.Response, started: float) -> None:
+    """Best-effort drain of a small known-length body so HTTPX can return the socket to its pool."""
+    chunks = resp.aiter_bytes()
+    drained = 0
+    try:
+        while True:
+            timeout = PREVIEW_TIMEOUT - (time.monotonic() - started)
+            if timeout <= 0:
+                break
+            chunk = await asyncio.wait_for(anext(chunks, b""), timeout=timeout)
+            if not chunk:
+                break
+            drained += len(chunk)
+            if drained > _HEAD_DRAIN_MAX_BYTES:
+                break
+    except (TimeoutError, httpx.HTTPError):
+        pass
+    finally:
+        with suppress(TimeoutError, httpx.HTTPError):
+            await chunks.aclose()
 
 
 def _is_rejected_content_type(content_type: str) -> bool:
@@ -363,7 +386,7 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
             parsed = urlsplit(target_url)
             if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.path.lower().endswith(".mpd"):
                 return JSONResponse(_UNSUPPORTED, status_code=415)
-            await anyio.to_thread.run_sync(ensure_allowed_url, target_url)
+            ensure_allowed_url_static(target_url)
         except ValueError as exc:
             raise HTTPException(403, str(exc)) from exc
 
@@ -465,6 +488,8 @@ async def preview(request: Request, job: str = Query(..., min_length=8, max_leng
             out["Content-Length"] = str(range_size)
 
         if request.method == "HEAD":
+            if declared_size is not None and declared_size <= _HEAD_DRAIN_MAX_BYTES:
+                await _drain_small_response(resp, started)
             # If we probed with Range: bytes=0-0, derive full Content-Length from Content-Range.
             if not rng and resp.status_code == 206:
                 if content_range is not None and content_range[2] is not None:
