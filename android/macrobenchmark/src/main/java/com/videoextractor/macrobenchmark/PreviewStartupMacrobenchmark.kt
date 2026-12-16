@@ -31,9 +31,10 @@ internal class PreviewStartupTraceMetric(
         captureInfo: CaptureInfo,
         traceSession: PerfettoTraceProcessor.Session,
     ): List<Measurement> {
+        // A retry can also close a cancelled trace; do not report an ambiguous sample.
         val slice = traceSession
             .querySlices(sectionName, packageName = captureInfo.targetPackageName)
-            .firstOrNull { it.dur >= 0L }
+            .singleOrNull()?.takeIf { it.dur >= 0L }
             ?: return emptyList()
         val durationMs = slice.dur / 1_000_000.0
         onSampleCaptured(durationMs)

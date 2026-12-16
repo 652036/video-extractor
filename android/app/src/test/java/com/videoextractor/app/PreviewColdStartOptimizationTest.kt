@@ -275,7 +275,7 @@ class PreviewColdStartOptimizationTest {
     }
 
     @Test
-    fun previewStartupTraceFinishClosesOnceAndAbortNeverClosesSection() {
+    fun previewStartupTraceBalancesFinishAndAbortExactlyOnce() {
         val began = mutableListOf<Pair<String, Int>>()
         val ended = mutableListOf<Pair<String, Int>>()
 
@@ -300,8 +300,10 @@ class PreviewColdStartOptimizationTest {
         assertEquals(1, began.size)
         assertEquals(PREVIEW_TRACE_SECTION, began[0].first)
         abortedTrace.abort()
+        assertEquals(listOf(began[0]), ended)
+        abortedTrace.abort()
         abortedTrace.finish()
-        assertTrue("abort() must not call Trace.endAsyncSection for preview_tap_to_first_frame", ended.isEmpty())
+        assertEquals(listOf(began[0]), ended)
     }
 
     @Suppress("UNCHECKED_CAST")
