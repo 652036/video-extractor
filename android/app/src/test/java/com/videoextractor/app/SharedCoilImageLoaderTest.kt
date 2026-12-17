@@ -63,10 +63,10 @@ class SharedCoilImageLoaderTest {
     fun setUp() {
         Coil.reset()
         app = ApplicationProvider.getApplicationContext()
+        HttpClients.initializeNetworkSelection(app)
         connectivityManager = app.getSystemService(ConnectivityManager::class.java)
         shadowConnectivity = Shadow.extract(connectivityManager)
         originalNetworkInfo = connectivityManager.activeNetworkInfo
-        HttpClients.initializeNetworkSelection(app)
     }
 
     @After
@@ -126,7 +126,8 @@ class SharedCoilImageLoaderTest {
         assertSame(vpnClient, clientForCall(callFactory.newCall(request)))
         assertSame(vpn.socketFactory, clientForCall(callFactory.newCall(request)).socketFactory)
 
-        deactivateVpnNetwork(vpn)
+        shadowConnectivity.networkCallbacks.forEach { it.onLost(vpn) }
+        shadowConnectivity.setActiveNetworkInfo(originalNetworkInfo)
         assertSame(directClient, HttpClients.default)
         assertSame(directClient, clientForCall(callFactory.newCall(request)))
     }
@@ -198,18 +199,13 @@ class SharedCoilImageLoaderTest {
         Shadow.extract<ShadowNetworkCapabilities>(caps)
             .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
         shadowConnectivity.setNetworkCapabilities(vpn, caps)
-        shadowConnectivity.networkCallbacks.forEach { callback ->
-            callback.onAvailable(vpn)
-            callback.onCapabilitiesChanged(vpn, caps)
-        }
+        // The production selector consumes default-network callbacks. Updating the
+        // shadow's active network alone doesn't deliver these events in Robolectric.
+        val callbacks = shadowConnectivity.networkCallbacks
+        assertTrue("Expected a registered network callback", callbacks.isNotEmpty())
+        callbacks.forEach { it.onAvailable(vpn) }
+        callbacks.forEach { it.onCapabilitiesChanged(vpn, caps) }
         return vpn
-    }
-
-    private fun deactivateVpnNetwork(vpn: Network) {
-        shadowConnectivity.setActiveNetworkInfo(originalNetworkInfo)
-        shadowConnectivity.networkCallbacks.forEach { callback ->
-            callback.onLost(vpn)
-        }
     }
 
     private fun currentBoundVpnNetwork(): Network? {
