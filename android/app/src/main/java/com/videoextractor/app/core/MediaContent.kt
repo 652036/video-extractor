@@ -30,5 +30,13 @@ object MediaContent {
         return MediaKind.UNKNOWN
     }
 
+    fun isHlsMediaPlaylist(prefix: ByteArray): Boolean {
+        val text = prefix.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\r', '\n', '\t')
+        if (!text.startsWith("#EXTM3U")) return false
+        val hasStreamInf = text.contains("#EXT-X-STREAM-INF:")
+        val hasMediaTag = text.contains("#EXTINF:") || text.contains("#EXT-X-TARGETDURATION:")
+        return hasMediaTag && !hasStreamInf
+    }
+
     fun isSingleFile(kind: MediaKind): Boolean = kind in setOf(MediaKind.MP4, MediaKind.WEBM, MediaKind.FLV, MediaKind.OGG)
 }
