@@ -1,6 +1,6 @@
 # video-extractor Android
 
-纯手机本地运行的 Android 视频提取应用（Kotlin + Jetpack Compose + OkHttp + 内置 WebView 嗅探 + Media3 ExoPlayer），**不依赖外部服务器**。
+纯手机本地运行的 Android 视频与图片提取应用（Kotlin + Jetpack Compose + OkHttp + 内置 WebView 嗅探 + Media3 ExoPlayer），**不依赖外部服务器**。
 
 解析、下载和媒体预览的 HTTP 客户端直接连接公开地址，并校验实际使用的 DNS 结果和每次重定向。依赖 Android 系统 HTTP 代理的网络可能无法使用这些功能。内置浏览器可拦截回调中可见的非公开地址和不安全链接，Chromium 自行解析 DNS 并管理网络连接。
 
@@ -24,6 +24,15 @@
 - **多线程加速 & 后台保活下载**：支持 HTTP Range 3～6 线程并发分片下载、实时速度显示、Android 前台服务后台/锁屏继续下载、通知栏进度与一键取消（自动中断连接并清理残余临时文件/未完成相册条目）
 - **按需预览 & 直存相册**：封面按需点击启动 ExoPlayer 预览（不与下载抢带宽和连接数），一键保存到系统相册 `Movies/VideoExtractor`
 - **仅公开 UGC**：同样内置 VIP / DRM 与微信视频号拒绝列表，不破解会员、不绕过验证码
+
+## 提取图片（1.4.0）
+
+粘贴公开 HTTPS 图片直链或图文页链接，点 **提取图片**。在预览框中按「上一张 / 下一张」逐张浏览，可复制当前图片直链，或点「保存图片」将当前文件保存至相册 `Pictures/VideoExtractor`。系统分享传入的是文字链接，不会把视频自动转为图片。
+
+- 支持 JPEG、PNG、WebP、GIF，按响应内容校验而非依赖扩展名。预览会缩小，动图仅预览静态帧。保存的是本次取得的文件字节，不重新编码，也不保证是平台原始分辨率。
+- 通用静态网页优先取 `article img`（`data-original`、`data-src`、`src`），无结果再查 `og:image` / `og:image:url`，最后查 `twitter:image`。社交卡片可能只有封面。按出现顺序去重，最多 30 张。
+- 抖音、小红书作品页只读取公开 HTML 已包含且作品 ID 匹配的 `_ROUTER_DATA` / `__INITIAL_STATE__` 图片列表；不会用推荐流或页面封面代替目标图集。仅有动态加载、登录或验证提示时可能无结果。
+- 仅解析前 1 MiB HTML，单图上限 12 MiB、最长边 16384 像素、总像素 6400 万。图片功能不读取内置浏览器 Cookie，不绕过访问限制，不支持视频抽帧。仅下载有权使用的内容。
 
 ## 本地构建
 

@@ -1,6 +1,7 @@
 package com.videoextractor.app.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -9,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -107,6 +109,7 @@ import coil.compose.AsyncImage
 import com.videoextractor.app.BuildConfig
 import com.videoextractor.app.R
 import com.videoextractor.app.core.HttpClients
+import com.videoextractor.app.download.DownloadService
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
@@ -145,11 +148,29 @@ fun MainScreen(viewModel: ExtractorViewModel) {
     val state by viewModel.state.collectAsState()
     val appUpdateState by viewModel.appUpdateState.collectAsState()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
+
+    DisposableEffect(lifecycleOwner, context, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.setDownloadNotificationsEnabled(
+                    DownloadService.areDownloadNotificationsEnabled(context),
+                )
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
-    ) { _ ->
+    ) { granted ->
+        viewModel.setDownloadNotificationsEnabled(
+            granted && DownloadService.areDownloadNotificationsEnabled(context),
+        )
         // Start download regardless; Foreground Service still runs even if notification is denied.
         viewModel.downloadCurrent()
     }
@@ -158,6 +179,9 @@ fun MainScreen(viewModel: ExtractorViewModel) {
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
+            viewModel.setDownloadNotificationsEnabled(
+                DownloadService.areDownloadNotificationsEnabled(context),
+            )
             viewModel.downloadCurrent()
         } else {
             viewModel.showToast("需要存储权限才能保存视频到相册")
@@ -185,6 +209,9 @@ fun MainScreen(viewModel: ExtractorViewModel) {
                 return
             }
         }
+        viewModel.setDownloadNotificationsEnabled(
+            DownloadService.areDownloadNotificationsEnabled(context),
+        )
         viewModel.downloadCurrent()
     }
 
@@ -217,8 +244,17 @@ fun MainScreen(viewModel: ExtractorViewModel) {
         },
     )
 
+    var imageInput by remember(state.inputText) { mutableStateOf<String?>(null) }
+    imageInput?.let { input ->
+        ImageDialog(input, onDismiss = { imageInput = null }, onCopy = { copyToClipboard(context, it) })
+    }
+
     MainScreenContent(
         state = state,
+        onExtractImages = {
+            viewModel.disablePreview()
+            imageInput = state.inputText
+        },
         snackbarHostState = snackbarHostState,
         onClearLocalCookies = { viewModel.clearLocalCookies() },
         onCheckForUpdates = viewModel::checkForUpdates,
@@ -246,6 +282,11 @@ fun MainScreen(viewModel: ExtractorViewModel) {
         onDisablePreview = { viewModel.disablePreview() },
         onDownload = { requestDownloadWithPermissions() },
         onCancelDownload = { viewModel.cancelDownload() },
+        onOpenNotificationSettings = {
+            if (!openAppNotificationSettings(context)) {
+                viewModel.showToast("无法打开通知设置，请在系统设置中开启通知权限")
+            }
+        },
         onCopyDirect = { directUrl ->
             copyToClipboard(context, directUrl)
             viewModel.showToast("已复制视频直链")
@@ -281,10 +322,12 @@ internal fun MainScreenContent(
     onPasteFromClipboard: () -> Unit = {},
     onClearInput: () -> Unit = {},
     onStartExtract: () -> Unit = {},
+    onExtractImages: () -> Unit = {},
     onEnablePreview: () -> Unit = {},
     onDisablePreview: () -> Unit = {},
     onDownload: () -> Unit = {},
     onCancelDownload: () -> Unit = {},
+    onOpenNotificationSettings: () -> Unit = {},
     onCopyDirect: (String) -> Unit = {},
     onOpenSaved: (String) -> Unit = {},
     onOpenInteractiveBrowser: (String) -> Unit = {},
@@ -359,8 +402,8 @@ internal fun MainScreenContent(
             LabeledOutlinedTextField(
                 value = state.inputText,
                 onValueChange = onInputChanged,
-                label = "视频链接或分享口令",
-                placeholder = "粘贴分享口令或视频链接",
+                label = "视频、图片链接或分享口令",
+                placeholder = "粘贴分享口令或链接",
                 modifier = Modifier.fillMaxWidth(),
                 maxLines = 4,
                 leadingIcon = {
@@ -391,6 +434,12 @@ internal fun MainScreenContent(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("粘贴")
                 }
+                LoadingActionButton(
+                    text = "提取图片",
+                    isLoading = false,
+                    enabled = !state.isParsing,
+                    onClick = onExtractImages,
+                )
                 LoadingActionButton(
                     text = "提取视频",
                     isLoading = state.isParsing,
@@ -466,10 +515,12 @@ internal fun MainScreenContent(
                             video = res.video,
                             previewEnabled = state.previewEnabled,
                             downloadState = state.downloadState,
+                            downloadNotificationsEnabled = state.downloadNotificationsEnabled,
                             onEnablePreview = onEnablePreview,
                             onDisablePreview = onDisablePreview,
                             onDownload = onDownload,
                             onCancelDownload = onCancelDownload,
+                            onOpenNotificationSettings = onOpenNotificationSettings,
                             onCopyDirect = { onCopyDirect(res.video.directUrl) },
                             onOpenSaved = onOpenSaved,
                         )
@@ -529,10 +580,12 @@ internal fun ResultSuccessCard(
     video: ExtractedVideo,
     previewEnabled: Boolean,
     downloadState: DownloadState,
+    downloadNotificationsEnabled: Boolean = true,
     onEnablePreview: () -> Unit,
     onDisablePreview: () -> Unit,
     onDownload: () -> Unit,
     onCancelDownload: () -> Unit,
+    onOpenNotificationSettings: () -> Unit = {},
     onCopyDirect: () -> Unit,
     onOpenSaved: (String) -> Unit,
 ) {
@@ -671,7 +724,12 @@ internal fun ResultSuccessCard(
             }
         }
 
-        DownloadStatusSection(downloadState = downloadState, onOpenSaved = onOpenSaved)
+        DownloadStatusSection(
+            downloadState = downloadState,
+            onOpenSaved = onOpenSaved,
+            notificationsEnabled = downloadNotificationsEnabled,
+            onOpenNotificationSettings = onOpenNotificationSettings,
+        )
         TextButton(
             onClick = onCopyDirect,
             modifier = Modifier.fillMaxWidth(),
@@ -831,4 +889,24 @@ private fun VideoPreviewPlayer(
 private fun copyToClipboard(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     cm.setPrimaryClip(ClipData.newPlainText("video_url", text))
+}
+
+internal fun openAppNotificationSettings(context: Context): Boolean {
+    val extraFlags = if (context !is Activity) Intent.FLAG_ACTIVITY_NEW_TASK else 0
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val notifIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            addFlags(extraFlags)
+        }
+        if (runCatching { context.startActivity(notifIntent) }.isSuccess) {
+            return true
+        }
+    }
+    val detailsIntent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.fromParts("package", context.packageName, null),
+    ).apply {
+        addFlags(extraFlags)
+    }
+    return runCatching { context.startActivity(detailsIntent) }.isSuccess
 }

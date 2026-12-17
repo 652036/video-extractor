@@ -15,6 +15,7 @@ import android.os.Build
 import android.os.IBinder
 import android.view.accessibility.AccessibilityManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.videoextractor.app.MainActivity
 import com.videoextractor.app.VideoExtractorApp
@@ -449,6 +450,27 @@ class DownloadService : Service() {
             }
         }
 
+        fun areDownloadNotificationsEnabled(context: Context): Boolean {
+            if (!appNotificationsEnabled(context)) return false
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return true
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            // A channel is absent until the service creates it on the first download.
+            return listOf(CHANNEL_PROGRESS, CHANNEL_DONE).none { id ->
+                manager.getNotificationChannel(id)?.importance == NotificationManager.IMPORTANCE_NONE
+            }
+        }
+
+        private fun appNotificationsEnabled(context: Context): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) return false
+            }
+            return NotificationManagerCompat.from(context).areNotificationsEnabled()
+        }
+
         fun cancel(context: Context, emitCancelledState: Boolean = true) {
             val result = cancelSynchronously(emitCancelledState)
             val intent = Intent(context, DownloadService::class.java).apply {
@@ -593,13 +615,9 @@ class DownloadService : Service() {
     }
 
     private fun safeNotify(id: Int, notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val granted = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) return
-        }
+        // Android filters each channel separately. A blocked progress channel must not
+        // suppress a completion notification (and vice versa).
+        if (!appNotificationsEnabled(this)) return
         runCatching { notifyManager().notify(id, notification) }
     }
 
