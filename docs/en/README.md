@@ -1,6 +1,6 @@
 # video-extractor
 
-Paste a public video share text or URL to extract a direct link (preferably without platform watermark) and download the original file. Available as a **standalone Android APK** and a **desktop Web / API server**.
+Paste a public share link to extract a video or browse and save individual images. Available as a **standalone Android APK** and a **desktop Web / API server**.
 
 <p align="center">
   <a href="../../README.md">简体中文</a> ·
@@ -25,14 +25,21 @@ Paste a public video share text or URL to extract a direct link (preferably with
 
 A standalone Kotlin / Jetpack Compose Android app lives in [android/](../../android/) — runs directly on your phone without a backend server. Download the APK from [Releases](https://github.com/652036/video-extractor/releases) or see [android/README.md](../../android/README.md) to build from source.
 
-- Supports Douyin, Kuaishou, Xianyu, Xiaohongshu, Bilibili, YouTube, TikTok, X (Twitter), Instagram, Facebook, Reddit, Vimeo, and generic web videos
+- Image mode: public HTTPS image links, article images and social previews. Save individual files under `Pictures/VideoExtractor`.
+- Video support: Douyin, Kuaishou, Xianyu, Xiaohongshu, Bilibili, YouTube, TikTok, X (Twitter), Instagram, Facebook, Reddit, Vimeo, and generic web videos
 - Accepts Android Share intents (`ACTION_SEND`) directly from other apps
 - Multi-threaded Range downloads, Foreground Service for background/screen-off downloads, on-demand ExoPlayer preview, and direct save to Gallery (`Movies/VideoExtractor`)
 - Built-in interactive WebView when login or verification is needed (cookies stay strictly local and can be cleared in one tap)
 
 ## Desktop Web UI & API
 
-The FastAPI server races multiple extractors in parallel (`share-page`, `douyin-browser`, `xianyu`, `yt-dlp`, `videofetch`, `you-get`, `webparser`, `lux`) — the first valid result wins and the rest are cancelled.
+For videos, the FastAPI server races multiple extractors in parallel (`share-page`, `douyin-browser`, `xianyu`, `yt-dlp`, `videofetch`, `you-get`, `webparser`, `lux`) — the first valid result wins and the rest are cancelled.
+
+### Images
+
+Paste a public image or post URL and select **提取图片**. Browse with 上一张 / 下一张, then select 下载图片 to save the current preview unchanged. Ctrl / ⌘ + Enter still extracts videos.
+
+The web app supports JPEG, PNG, WebP and GIF up to 16 MiB each. It lists up to 30 distinct candidates in source order. It prefers a matching public gallery embedded as JSON on some Douyin or Xiaohongshu posts, then article images, then Open Graph or Twitter metadata. The latter may be just a cover. Original resolution is not guaranteed. This mode does not capture video frames, execute website scripts or use local cookies.
 
 ### Quick Start
 
@@ -85,6 +92,8 @@ winget install --id Gyan.FFmpeg -e
 
 | Method | Path | Description |
 |---|---|---|
+| `POST` | `/api/images` | JSON `{"url":"..."}` for public images, no cookies |
+| `GET` | `/api/images?job=...&index=1` | Get one image via its returned `download_url` |
 | `POST` | `/api/parse` | Body `{"url":"..."}` or multipart (`url`, optional `cookies_file`, `cookies_from_browser`) |
 | `GET` | `/api/download?job=...` | Attachment download for a parse job |
 | `GET` | `/api/preview?job=...` | Stream preview for a job |
@@ -92,7 +101,9 @@ winget install --id Gyan.FFmpeg -e
 | `GET` | `/api/engines` | Engine list |
 | `GET` | `/api/docs` | OpenAPI UI |
 
-Success payload includes `ok`, `title`, `ext`, `filesize`, `thumbnail`, `extractor`, `platform`, `download_url`, `direct_url`, `preview_url`, `job`. Guest blocks may return `{ok:false, needs_cookie:true, hint:"..."}`.
+Image results have `media_type: "image"`, `source` (`direct`, `gallery`, `article` or `metadata`) and an ordered `images` array with one-based `index` and same-origin `download_url`. Jobs last up to 15 minutes. Each file is checked when requested.
+
+Video success payload includes `ok`, `title`, `ext`, `filesize`, `thumbnail`, `extractor`, `platform`, `download_url`, `direct_url`, `preview_url`, `job`. Guest blocks may return `{ok:false, needs_cookie:true, hint:"..."}`.
 
 Timeouts: ~25s per engine, ~30s overall; Douyin/Kuaishou first race `share-page` + `webparser` + `lux` + `douyin-browser` (~25s), overall up to ~95s.
 

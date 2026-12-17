@@ -87,8 +87,28 @@ class AccessibleComponentsSemanticsTest {
             .assertIsDisplayed()
             .assert(hasHeading())
 
-        composeRule.onNodeWithContentDescription("视频链接或分享口令")
+        composeRule.onNodeWithContentDescription("视频、图片链接或分享口令")
             .assertIsDisplayed()
+    }
+
+    @Test
+    fun imageActionDoesNotStartVideoExtraction() {
+        var images = 0
+        var videos = 0
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreenContent(
+                    state = ExtractorUiState(inputText = "https://example.org/image.png"),
+                    onExtractImages = { images++ },
+                    onStartExtract = { videos++ },
+                )
+            }
+        }
+        composeRule.onNodeWithContentDescription("提取图片").performClick()
+        composeRule.runOnIdle {
+            assertEquals(1, images)
+            assertEquals(0, videos)
+        }
     }
 
     @Test
@@ -377,5 +397,122 @@ class AccessibleComponentsSemanticsTest {
         composeRule.onNodeWithText("已取消下载并清理临时文件")
             .assertIsDisplayed()
             .assert(hasLiveRegion(LiveRegionMode.Polite))
+    }
+
+    @Test
+    fun downloadStatusSectionShowsForegroundCopyWhenNotificationsEnabled() {
+        composeRule.setContent {
+            VideoExtractorTheme {
+                DownloadStatusSection(
+                    downloadState = DownloadState.Downloading(
+                        progress = 0.4f,
+                        bytesRead = 400L * 1024L,
+                        totalBytes = 1000L * 1024L,
+                        speedBytesPerSec = 200L * 1024L,
+                        stage = "多线程下载中",
+                    ),
+                    onOpenSaved = {},
+                    notificationsEnabled = true,
+                    onOpenNotificationSettings = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("已开启前台保活服务：切到后台或锁屏仍会继续下载，通知栏可随时查看或取消")
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("部分或全部下载通知已关闭，请在本页面查看进度、结果或取消下载")
+            .assertDoesNotExist()
+        composeRule.onNodeWithText("去开启通知")
+            .assertDoesNotExist()
+    }
+
+    @Test
+    fun downloadStatusSectionShowsPoliteWarningAndSettingsActionWhenNotificationsDisabled() {
+        var openSettingsClicks = 0
+        composeRule.setContent {
+            VideoExtractorTheme {
+                DownloadStatusSection(
+                    downloadState = DownloadState.Downloading(
+                        progress = 0.48f,
+                        bytesRead = 480L * 1024L,
+                        totalBytes = 1000L * 1024L,
+                        speedBytesPerSec = 256L * 1024L,
+                        stage = "多线程下载中",
+                    ),
+                    onOpenSaved = {},
+                    notificationsEnabled = false,
+                    onOpenNotificationSettings = { openSettingsClicks++ },
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("已开启前台保活服务：切到后台或锁屏仍会继续下载，通知栏可随时查看或取消")
+            .assertDoesNotExist()
+        composeRule.onNodeWithText("部分或全部下载通知已关闭，请在本页面查看进度、结果或取消下载")
+            .assertIsDisplayed()
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
+        composeRule.onNodeWithText("去开启通知")
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.runOnIdle { assertEquals(1, openSettingsClicks) }
+    }
+
+    @Test
+    fun downloadStatusSectionOmitsSettingsButtonWhenCallbackIsNull() {
+        composeRule.setContent {
+            VideoExtractorTheme {
+                DownloadStatusSection(
+                    downloadState = DownloadState.Downloading(
+                        progress = 0.25f,
+                        bytesRead = 250L * 1024L,
+                        totalBytes = 1000L * 1024L,
+                        stage = "多线程下载中",
+                    ),
+                    onOpenSaved = {},
+                    notificationsEnabled = false,
+                    onOpenNotificationSettings = null,
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("部分或全部下载通知已关闭，请在本页面查看进度、结果或取消下载")
+            .assertIsDisplayed()
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
+        composeRule.onNodeWithText("去开启通知")
+            .assertDoesNotExist()
+    }
+
+    @Test
+    fun mainScreenContentWiresDisabledNotificationWarningAndSettingsCallback() {
+        val video = sampleVideo()
+        var openSettingsClicks = 0
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreenContent(
+                    state = ExtractorUiState(
+                        result = ExtractResult.Success(video),
+                        downloadState = DownloadState.Downloading(
+                            progress = 0.5f,
+                            bytesRead = 1024L * 1024L,
+                            totalBytes = 2L * 1024L * 1024L,
+                            speedBytesPerSec = 512L * 1024L,
+                            stage = "多线程下载中",
+                        ),
+                        downloadNotificationsEnabled = false,
+                    ),
+                    onOpenNotificationSettings = { openSettingsClicks++ },
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("部分或全部下载通知已关闭，请在本页面查看进度、结果或取消下载")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
+        composeRule.onNodeWithText("去开启通知")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.runOnIdle { assertEquals(1, openSettingsClicks) }
     }
 }
