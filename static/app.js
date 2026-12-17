@@ -351,11 +351,74 @@ $("dlReparse").onclick = () => {
   $("parse").click();
 };
 
-$("parse").onclick = async () => {
+let imageController = null;
+let imageObjectUrl = "";
+let gallery = [];
+let currentImage = 0;
+
+function clearImage() {
+  imageController?.abort();
+  imageController = null;
+  $("imageView").hidden = true;
+  $("imageView").removeAttribute("src");
+  $("imageSave").hidden = true;
+  $("imageSave").removeAttribute("href");
+  if (imageObjectUrl) URL.revokeObjectURL(imageObjectUrl);
+  imageObjectUrl = "";
+}
+
+async function showImage(index) {
+  if (!gallery[index]) return;
+  clearImage();
+  currentImage = index;
+  const controller = new AbortController();
+  imageController = controller;
+  const label = `第 ${index + 1} / ${gallery.length} 张`;
+  $("imagePrev").setAttribute("aria-disabled", String(index === 0));
+  $("imageNext").setAttribute("aria-disabled", String(index + 1 === gallery.length));
+  const status = $("imageStatus");
+  status.textContent = `${label} · 加载中…`;
+  try {
+    const response = await fetch(gallery[index].download_url, { signal: controller.signal });
+    if (!response.ok) {
+      const error = await response.json();
+      if (!controller.signal.aborted) status.textContent = `${label} · ${error.detail || "加载失败"}`;
+      return;
+    }
+    const blob = await response.blob();
+    const ext = { "image/jpeg": "jpg", "image/png": "png", "image/gif": "gif", "image/webp": "webp" }[blob.type];
+    if (controller.signal.aborted) return;
+    if (!ext) throw new Error("不支持的图片格式");
+    const view = $("imageView");
+    view.alt = `图片预览：${label}`;
+    imageObjectUrl = URL.createObjectURL(blob);
+    view.src = imageObjectUrl;
+    await view.decode();
+    if (controller.signal.aborted) return;
+    view.hidden = false;
+    const save = $("imageSave");
+    save.href = imageObjectUrl;
+    save.download = `image-${String(index + 1).padStart(2, "0")}.${ext}`;
+    save.hidden = false;
+    status.textContent = `${label} · ${ext.toUpperCase()} · ${fmtSize(blob.size)}`;
+  } catch {
+    if (!controller.signal.aborted) status.textContent = `${label} · 图片无法显示，请尝试其他图片或重新提取`;
+  }
+}
+
+$("imagePrev").onclick = () => showImage(currentImage - 1);
+$("imageNext").onclick = () => showImage(currentImage + 1);
+$("parseImages").onclick = () => parseMedia(true);
+$("parse").onclick = () => parseMedia(false);
+
+async function parseMedia(images) {
   if (isParsing) return;
   const url = $("url").value.trim();
   const result = $("result");
-  const parseBtn = $("parse");
+  const parseBtn = $(images ? "parseImages" : "parse");
+  clearImage();
+  gallery = [];
+  $("gallery").hidden = true;
   result.hidden = true;
   lastDirectUrl = "";
   currentJob = "";
@@ -372,21 +435,22 @@ $("parse").onclick = async () => {
   clearUrlError();
   const t0 = performance.now();
   isParsing = true;
-  parseBtn.setAttribute("aria-disabled", "true");
+  $("parse").setAttribute("aria-disabled", "true");
+  $("parseImages").setAttribute("aria-disabled", "true");
   parseBtn.setAttribute("aria-busy", "true");
-  announceStatus("progress", "正在并行解析…");
+  announceStatus("progress", images ? "正在查找公开图片…" : "正在并行解析…");
   try {
     const file = $("cookiesFile").files && $("cookiesFile").files[0];
     const browser = $("cookiesBrowser").value;
     let r;
-    if (file || browser) {
+    if (!images && (file || browser)) {
       const fd = new FormData();
       fd.append("url", url);
       if (browser) fd.append("cookies_from_browser", browser);
       if (file) fd.append("cookies_file", file, file.name);
       r = await fetch("/api/parse", { method: "POST", body: fd });
     } else {
-      r = await fetch("/api/parse", {
+      r = await fetch(images ? "/api/images" : "/api/parse", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ url }),
@@ -405,6 +469,17 @@ $("parse").onclick = async () => {
       if (data.needs_cookie && data.hint) msg += " — " + data.hint;
       else if (data.needs_cookie) msg += " — 可展开上方「本机 Cookies」上传 Netscape 文件";
       announceStatus("error", `${msg}（${elapsed}s）`);
+      return;
+    }
+    if (images) {
+      gallery = data.images;
+      const source = { direct: "图片直链", gallery: "图集", article: "正文图片", metadata: "页面分享图，可能仅为封面" };
+      $("galleryTitle").textContent = source[data.source] || "图片";
+      $("gallery").hidden = false;
+      $("imagePrev").hidden = $("imageNext").hidden = gallery.length < 2;
+      $("galleryTitle").focus();
+      announceStatus("ok", `找到 ${gallery.length} 张候选图片（${elapsed}s）`);
+      showImage(0);
       return;
     }
     const verificationText = data.media_verification === "header"
@@ -490,9 +565,10 @@ $("parse").onclick = async () => {
     announceStatus("error", "网络错误：" + err);
   } finally {
     isParsing = false;
-    parseBtn.removeAttribute("aria-disabled");
+    $("parse").removeAttribute("aria-disabled");
+    $("parseImages").removeAttribute("aria-disabled");
     parseBtn.removeAttribute("aria-busy");
   }
-};
+}
 
 loadHealth();
