@@ -1,6 +1,6 @@
 # video-extractor
 
-粘贴公开视频的分享口令或链接，自动提取原片或无水印直链并下载。提供**独立安卓 App** 和**电脑端 Web / API 服务**两种用法。
+粘贴公开分享口令或链接，提取视频，或预览并逐张保存图片。提供**独立安卓 App** 和**电脑端 Web / API 服务**两种用法。
 
 <p align="center">
   <a href="README.md">简体中文</a> ·
@@ -19,20 +19,29 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688.svg)](https://fastapi.tiangolo.com/)
 
-**仅支持公开 UGC 视频。** 腾讯视频、爱奇艺、优酷、芒果TV、Netflix、Disney+、HBO、Prime Video、Spotify、Hulu 等会员 / DRM 平台以及微信视频号会在解析前直接拦截，不做会员破解、Cookie 窃取或抓包绕过。
+**仅支持公开、你有权保存的视频和图片。** 腾讯视频、爱奇艺、优酷、芒果TV、Netflix、Disney+、HBO、Prime Video、Spotify、Hulu 等会员 / DRM 平台以及微信视频号会在解析前直接拦截，不做会员破解、Cookie 窃取或抓包绕过。
 
 ## 安卓端（手机本地直接跑）
 
 独立的 Kotlin / Jetpack Compose 客户端位于 [android/](android/)，直接在手机本地解析和下载，不需要自己搭服务端。APK 直接在 [Releases](https://github.com/652036/video-extractor/releases) 下载，构建方法见 [android/README.md](android/README.md)。
 
-- 支持抖音、快手、闲鱼、小红书、B 站、YouTube、TikTok、X (Twitter)、Instagram、Facebook、Reddit、Vimeo 及常见网页视频
+- 图片模式支持公开 HTTPS 图片直链、静态正文图片与页面分享图，逐张预览并保存到相册 `Pictures/VideoExtractor`
+- 视频支持抖音、快手、闲鱼、小红书、B 站、YouTube、TikTok、X (Twitter)、Instagram、Facebook、Reddit、Vimeo 及常见网页视频
 - 支持从其他 App 直接「分享」到本应用，自动识别口令里的链接
 - 支持多线程分段下载、前台服务后台 / 锁屏下载、按需在线预览、直接保存到相册 `Movies/VideoExtractor`
 - 碰到登录或风控限制时，可切到内置浏览器打开，Cookie 仅存在本机，随时一键清除
 
 ## 电脑端 Web / API
 
-服务端并行调用多个解析引擎（`share-page`、`douyin-browser`、`xianyu`、`yt-dlp`、`videofetch`、`you-get`、`webparser`、`lux`），谁先拿到结果就用谁，其余自动取消。
+视频模式并行调用多个解析引擎（`share-page`、`douyin-browser`、`xianyu`、`yt-dlp`、`videofetch`、`you-get`、`webparser`、`lux`），谁先拿到结果就用谁，其余自动取消。
+
+### 提取图片
+
+粘贴图片直链或公开图文链接，点 **提取图片**。用「上一张 / 下一张」浏览，点「下载图片」保存当前预览的文件，不转码，也不从视频截帧。原有「解析视频」和 Ctrl / ⌘ + Enter 仍走视频流程。
+
+- 支持 JPEG、PNG、WebP、GIF，单张最多 16 MiB。按首次出现顺序去重，最多 30 张。翻到某张时才读取并检查该文件。
+- 优先读取页面中与作品 ID 对应的公开图集（部分抖音、小红书页面内嵌的标准 JSON），其次查找 `<article>` 正文图片。两者都没有时才展示 Open Graph 或 Twitter 分享图，**可能只有封面，不保证原始分辨率**。
+- 图片模式不读取本机 Cookie，也不执行网页脚本。动态加载、要求登录或限制外链的页面可能无法提取。可以改用你有权访问的公开图片直链。
 
 ### 快速启动
 
@@ -87,6 +96,8 @@ winget install --id Gyan.FFmpeg -e
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| `POST` | `/api/images` | JSON `{"url":"..."}`，查找公开图片，不使用 Cookie |
+| `GET` | `/api/images?job=...&index=1` | 按返回的 `download_url` 获取对应图片，序号从 1 开始 |
 | `POST` | `/api/parse` | JSON `{"url":"..."}` 或 multipart 表单（`url`，可选 `cookies_file`、`cookies_from_browser`） |
 | `GET` | `/api/download?job=...` | 下载解析结果文件 |
 | `GET` | `/api/preview?job=...` | 在线预览视频流 |
@@ -94,7 +105,13 @@ winget install --id Gyan.FFmpeg -e
 | `GET` | `/api/engines` | 查看已启用引擎列表 |
 | `GET` | `/api/docs` | OpenAPI 接口文档 |
 
-解析返回 `ok`、`title`、`ext`、`filesize`、`thumbnail`、`extractor`、`platform`、`download_url`、`direct_url`、`preview_url`、`job`，以及 `needs_merge`、`preview_available`、`media_verification` 和可选的 `media_warning`。`ok=true` 表示获得可处理的媒体或格式信息，不保证完整下载成功。
+**图片示例**：将示例地址换成公开链接。成功时返回 `media_type: "image"`、`source`（`direct` / `gallery` / `article` / `metadata`）和有序的 `images`。每项包含 `index` 和本站相对路径 `download_url`，任务最多保留 15 分钟。候选不代表下载成功；过期后请重新提取。
+
+```bash
+curl -H 'Content-Type: application/json' -d '{"url":"https://example.org/post"}' http://127.0.0.1:8787/api/images
+```
+
+**视频**解析返回 `ok`、`title`、`ext`、`filesize`、`thumbnail`、`extractor`、`platform`、`download_url`、`direct_url`、`preview_url`、`job`，以及 `needs_merge`、`preview_available`、`media_verification` 和可选的 `media_warning`。`ok=true` 表示获得可处理的媒体或格式信息，不保证完整下载成功。
 
 `media_verification` 区分 `header`（读到媒体头）、`manifest`（仅播放清单）、`requires_merge`（需下载合并）和 `preview_unavailable`（元数据可用但预览地址不可用）。`preview_available=false` 时不启动无效预览。明确的登录限制可能返回 `{ok:false, needs_cookie:true, hint:"..."}`；原始原因会保留，客户端 OAuth、TLS 或一般网络错误不会统一建议提供 Cookie。
 

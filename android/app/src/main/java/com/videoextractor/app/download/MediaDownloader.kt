@@ -287,27 +287,33 @@ object MediaDownloader {
 
     /**
      * Sweeps orphaned `ve_dl_*.tmp` cache files and `IS_PENDING = 1` MediaStore rows under
-     * `Movies/VideoExtractor` (API 29+) off the main thread without touching active downloads
-     * or completed (`IS_PENDING = 0`) videos.
+     * `Movies/VideoExtractor` and `Pictures/VideoExtractor` (API 29+) off the main thread without touching active downloads
+     * or completed (`IS_PENDING = 0`) files.
      */
     suspend fun recoverOrphanedArtifacts(context: Context) = withContext(Dispatchers.IO) {
         cleanupStaleTempFiles(context, minAgeMs = 0L)
-        cleanupOrphanedPendingMediaStoreRows(context)
+        cleanupOrphanedPendingMediaStoreRows(context, images = false)
+        cleanupOrphanedPendingMediaStoreRows(context, images = true)
     }
 
     private val pendingRowsLock = Any()
 
-    private fun cleanupOrphanedPendingMediaStoreRows(context: Context) = synchronized(pendingRowsLock) {
+    private fun cleanupOrphanedPendingMediaStoreRows(context: Context, images: Boolean) = synchronized(pendingRowsLock) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@synchronized
         runCatching {
             val resolver = context.contentResolver
-            val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val collection = if (images) {
+                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            } else {
+                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            }
+            val directory = if (images) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES
             val projection = arrayOf(
                 MediaStore.Video.Media._ID,
                 MediaStore.Video.Media.IS_PENDING,
             )
-            val relativePathWithSlash = "${Environment.DIRECTORY_MOVIES}/$GALLERY_SUBDIR/"
-            val relativePathNoSlash = "${Environment.DIRECTORY_MOVIES}/$GALLERY_SUBDIR"
+            val relativePathWithSlash = "$directory/$GALLERY_SUBDIR/"
+            val relativePathNoSlash = "$directory/$GALLERY_SUBDIR"
             val selection =
                 "${MediaStore.Video.Media.IS_PENDING} = 1 AND " +
                     "${MediaStore.Video.Media.OWNER_PACKAGE_NAME} = ? AND " +
@@ -1198,16 +1204,22 @@ object MediaDownloader {
     )
 
     internal fun openOutputStream(context: Context, displayName: String, mimeType: String): OutputTarget? {
+        val images = mimeType.startsWith("image/")
+        val directory = if (images) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
                     put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
                     put(MediaStore.Video.Media.MIME_TYPE, mimeType)
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/$GALLERY_SUBDIR")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "$directory/$GALLERY_SUBDIR")
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
                 val resolver = context.contentResolver
-                val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val collection = if (images) {
+                    MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                } else {
+                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                }
                 val uri = synchronized(pendingRowsLock) {
                     val pendingUri = resolver.insert(collection, values) ?: return null
                     registerActivePendingUri(pendingUri.toString())
@@ -1229,7 +1241,7 @@ object MediaDownloader {
             } else {
                 @Suppress("DEPRECATION")
                 val dir = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                    Environment.getExternalStoragePublicDirectory(directory),
                     GALLERY_SUBDIR,
                 )
                 if (!dir.exists()) dir.mkdirs()

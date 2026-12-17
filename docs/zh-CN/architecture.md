@@ -2,6 +2,10 @@
 
 `video-extractor` 是一个小型 FastAPI 服务：把公开分享口令或链接解析成可下载的媒体文件。
 
+## 图片请求
+
+`POST /api/images` 单独使用 `app/images.py`，不加载本机 Cookie，探测图片直链或解析最多 2 MiB 的静态 HTML。图集放在独立内存任务中，每组最多 30 个地址，最长保留 15 分钟；视频接口不能读取图片任务。`GET /api/images` 通过固定解析 IP 的网络策略逐跳检查地址，校验 MIME、大小及图片格式标记后返回附件。网页用同一份本地 Blob 预览与下载，切换图片时撤销旧地址。
+
 ## 请求流程
 
 1. **界面 / API** — `static/` 挂在 `/`。`POST /api/parse` 支持 JSON 或 multipart（可选 Netscape Cookie）。
