@@ -63,7 +63,6 @@ class SharedCoilImageLoaderTest {
     @Before
     fun setUp() {
         Coil.reset()
-        clearCachedVpnClients()
         app = ApplicationProvider.getApplicationContext()
         connectivityManager = app.getSystemService(ConnectivityManager::class.java)
         shadowConnectivity = Shadow.extract(connectivityManager)
@@ -202,19 +201,21 @@ class SharedCoilImageLoaderTest {
         Shadow.extract<ShadowNetworkCapabilities>(caps)
             .addTransportType(NetworkCapabilities.TRANSPORT_VPN)
         shadowConnectivity.setNetworkCapabilities(vpn, caps)
-        shadowConnectivity.networkCallbacks.forEach { callback ->
-            callback.onAvailable(vpn)
-            callback.onCapabilitiesChanged(vpn, caps)
-        }
+        // The production selector consumes default-network callbacks. Updating the
+        // shadow's active network alone doesn't deliver these events in Robolectric.
+        val callbacks = shadowConnectivity.networkCallbacks
+        assertTrue("Expected a registered network callback", callbacks.isNotEmpty())
+        callbacks.forEach { it.onAvailable(vpn) }
+        callbacks.forEach { it.onCapabilitiesChanged(vpn, caps) }
         activeVpnNetwork = vpn
         return vpn
     }
 
     private fun deactivateVpnNetwork(vpn: Network?) {
-        shadowConnectivity.setActiveNetworkInfo(originalNetworkInfo)
         if (vpn != null) {
             shadowConnectivity.networkCallbacks.forEach { it.onLost(vpn) }
         }
+        shadowConnectivity.setActiveNetworkInfo(originalNetworkInfo)
         if (activeVpnNetwork == vpn) {
             activeVpnNetwork = null
         }
@@ -225,7 +226,6 @@ class SharedCoilImageLoaderTest {
         field.isAccessible = true
         field.set(HttpClients, null)
     }
-
     private fun currentBoundVpnNetwork(): Network? {
         val field = HttpClients::class.java.getDeclaredField("vpnClients")
         field.isAccessible = true
