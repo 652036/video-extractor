@@ -244,8 +244,17 @@ fun MainScreen(viewModel: ExtractorViewModel) {
         },
     )
 
+    var imageInput by remember(state.inputText) { mutableStateOf<String?>(null) }
+    imageInput?.let { input ->
+        ImageDialog(input, onDismiss = { imageInput = null }, onCopy = { copyToClipboard(context, it) })
+    }
+
     MainScreenContent(
         state = state,
+        onExtractImages = {
+            viewModel.disablePreview()
+            imageInput = state.inputText
+        },
         snackbarHostState = snackbarHostState,
         onClearLocalCookies = { viewModel.clearLocalCookies() },
         onCheckForUpdates = viewModel::checkForUpdates,
@@ -313,6 +322,7 @@ internal fun MainScreenContent(
     onPasteFromClipboard: () -> Unit = {},
     onClearInput: () -> Unit = {},
     onStartExtract: () -> Unit = {},
+    onExtractImages: () -> Unit = {},
     onEnablePreview: () -> Unit = {},
     onDisablePreview: () -> Unit = {},
     onDownload: () -> Unit = {},
@@ -392,8 +402,8 @@ internal fun MainScreenContent(
             LabeledOutlinedTextField(
                 value = state.inputText,
                 onValueChange = onInputChanged,
-                label = "视频链接或分享口令",
-                placeholder = "粘贴分享口令或视频链接",
+                label = "视频、图片链接或分享口令",
+                placeholder = "粘贴分享口令或链接",
                 modifier = Modifier.fillMaxWidth(),
                 maxLines = 4,
                 leadingIcon = {
@@ -424,6 +434,12 @@ internal fun MainScreenContent(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("粘贴")
                 }
+                LoadingActionButton(
+                    text = "提取图片",
+                    isLoading = false,
+                    enabled = !state.isParsing,
+                    onClick = onExtractImages,
+                )
                 LoadingActionButton(
                     text = "提取视频",
                     isLoading = state.isParsing,

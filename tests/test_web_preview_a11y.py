@@ -256,7 +256,7 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
     assert initial["offStyle"]["color"] == "rgb(147, 160, 184)"  # #93a0b8
     assert initial["offStyle"]["borderStyle"] == "dashed"
 
-    # Verify Tab traversal on initial load visits only #url, summary, #clear, #paste, #parse
+    # Verify Tab traversal on initial load visits only #url, summary, #clear, #paste, #parse, #parseImages
     visited = []
     for _ in range(10):
         page.keyboard.press("Tab")
@@ -270,7 +270,7 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
         if active == "BODY" or (visited and active == visited[0]):
             break
         visited.append(active)
-    assert visited == ["#url", "summary", "#clear", "#paste", "#parse"]
+    assert visited == ["#url", "summary", "#clear", "#paste", "#parse", "#parseImages"]
 
     # 2. Empty submit sets aria-invalid & aria-describedby, moves focus to #url, announces in role="alert"
     page.locator("#parse").focus()
@@ -907,3 +907,38 @@ def test_url_placeholder_computed_contrast_meets_wcag_aa(page, live_server_url: 
 
     ratio = _contrast_ratio(parse_rgb(styles["color"]), parse_rgb(styles["bg"]))
     assert ratio >= 7.0, f"Expected placeholder contrast >= 7.0:1, got {ratio:.2f}:1 ({styles})"
+
+
+@pytest.mark.web_a11y
+def test_image_gallery_download(page, live_server_url, monkeypatch):
+    """Use the real FastAPI image endpoints; mock only the upstream post and files."""
+    import httpx
+    from playwright.sync_api import expect
+    from app import network
+    from tests.test_images import PNG, POST, use_transport
+
+    def upstream(request):
+        if str(request.url) == POST:
+            return httpx.Response(200, html='<article><img src="/one"><img src="/two"></article>')
+        return httpx.Response(200, content=PNG, headers={"Content-Type": "image/png"})
+
+    monkeypatch.setattr(network, "resolve_allowed_ips", lambda *args, **kwargs: ["93.184.216.34"])
+    use_transport(monkeypatch, upstream)
+    page.route("**/api/health", lambda route: route.fulfill(json={"engines": []}))
+    page.set_viewport_size({"width": 320, "height": 640})
+    page.goto(live_server_url)
+    page.locator("#url").fill(POST)
+    page.locator("#parseImages").press("Enter")
+    expect(page.locator("#galleryTitle")).to_be_focused()
+    expect(page.locator("#imageView")).to_be_visible()
+    expect(page.locator("#imageStatus")).to_contain_text("第 1 / 2 张")
+    page.locator("#imageNext").press("Enter")
+    expect(page.locator("#imageStatus")).to_contain_text("第 2 / 2 张 · PNG")
+    assert not page.evaluate("document.documentElement.scrollWidth > innerWidth")
+    with page.expect_download() as saved:
+        page.locator("#imageSave").click()
+    assert saved.value.suggested_filename == "image-02.png"
+    assert saved.value.path().read_bytes() == PNG
+    page.locator("#url").fill("")
+    page.locator("#parse").click()
+    expect(page.locator("#gallery")).to_be_hidden()

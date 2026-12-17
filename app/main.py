@@ -14,9 +14,10 @@ import shutil
 from urllib.parse import quote
 
 import anyio
+import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
@@ -45,7 +46,7 @@ from .cookies import (
 )
 from .download import DownloadLimitExceeded, DownloadTimedOut, cleanup_job_artifacts, materialize
 from .extract import engines_status, extract_media, normalize_input
-from .jobs import STORE
+from .jobs import STORE, JobStore
 from .network import async_blocked_result_url
 from .preview import ManagedStreamingResponse, stream_local_file
 from .preview import close_client as close_preview_client, router as preview_router
@@ -59,14 +60,18 @@ from .resources import (
     EXTRACT_PROCESS_WORK,
     PARSE_ADMISSION,
     PARSE_RATE,
+    PREVIEW_RATE,
+    Lease,
     ResourceBusy,
 )
 from .util import hostname_of, sanitize_filename
 
-from . import __version__
+from . import __version__, images
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("video_extractor")
+# HTTPX INFO includes full signed media URLs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 MAX_PARSE_BODY_BYTES = MAX_COOKIE_FILE_BYTES + 64 * 1024
 MAX_DOWNLOAD_PREPARE_BODY_BYTES = 4096
@@ -89,12 +94,14 @@ class _ParseBodyLimitMiddleware:
         if (
             scope.get("type") != "http"
             or scope.get("method") != "POST"
-            or path not in {"/api/parse", "/api/download/prepare"}
+            or path not in {"/api/parse", "/api/images", "/api/download/prepare"}
         ):
             await self.app(scope, receive, send)
             return
 
         max_body_size = self.max_body_size if path == "/api/parse" else MAX_DOWNLOAD_PREPARE_BODY_BYTES
+        if path == "/api/images":
+            max_body_size = 64 * 1024
         for name, value in scope.get("headers", ()):
             if name != b"content-length":
                 continue
@@ -114,7 +121,7 @@ class _ParseBodyLimitMiddleware:
             if message.get("type") == "http.request":
                 received += len(message.get("body", b""))
                 if received > max_body_size:
-                    if path == "/api/download/prepare":
+                    if path in {"/api/download/prepare", "/api/images"}:
                         raise HTTPException(413, "请求体过大")
                     raise _ParseBodyTooLarge("请求体过大")
             return message
@@ -133,6 +140,7 @@ async def _lifespan(_app: FastAPI):
     async def cleanup_loop() -> None:
         while True:
             await asyncio.sleep(CLEANUP_INTERVAL)
+            _IMAGE_JOBS.cleanup()
             await asyncio.to_thread(STORE.cleanup)
             await asyncio.to_thread(STORE.cleanup_orphans)
 
@@ -146,11 +154,12 @@ async def _lifespan(_app: FastAPI):
         await EXTRACT_PROCESS_WORK.close()
         await DOWNLOAD_PROCESS_WORK.close()
         await close_preview_client()
+        _IMAGE_JOBS.close()
         await anyio.to_thread.run_sync(STORE.close)
         await asyncio.to_thread(STORE.cleanup_orphans)
 
 
-app = FastAPI(title="公开视频提取 · video-extractor", version=__version__, docs_url="/api/docs", lifespan=_lifespan)
+app = FastAPI(title="公开视频与图片提取 · video-extractor", version=__version__, docs_url="/api/docs", lifespan=_lifespan)
 _TRUSTED_UI_ORIGINS = {
     "http://127.0.0.1:8787",
     "http://localhost:8787",
@@ -197,7 +206,7 @@ class _TrustedHostMiddleware:
 
 
 _CROSS_ORIGIN_GUARDED_PATHS = frozenset(
-    {"/api/parse", "/api/download", "/api/download/prepare", "/api/preview"}
+    {"/api/parse", "/api/images", "/api/download", "/api/download/prepare", "/api/preview"}
 )
 
 
@@ -248,7 +257,7 @@ _STRICT_CSP = (
     b"default-src 'self'; "
     b"script-src 'self'; "
     b"style-src 'self'; "
-    b"img-src 'self' https: data:; "
+    b"img-src 'self' https: data: blob:; "
     b"media-src 'self' blob:; "
     b"connect-src 'self'; "
     b"object-src 'none'; "
@@ -576,6 +585,97 @@ async def parse(request: Request):
         return await _parse_request(request)
     finally:
         lease.release()
+
+
+# A gallery is one short-lived job. Keep it out of the video store so an
+# image ID can never be passed to a cookie-aware video engine or downloader.
+_IMAGE_JOBS = JobStore(max_jobs=48, ttl=900)
+
+
+class ImageBody(BaseModel):
+    url: str = Field(..., min_length=1, max_length=8000)
+
+
+@app.post("/api/images")
+async def parse_images(request: Request, body: ImageBody):
+    if not PARSE_RATE.allow(_principal(request)):
+        return _empty_fail("请求过于频繁，请稍后重试", status_code=429)
+    lease = PARSE_ADMISSION.try_acquire()
+    if lease is None:
+        return _empty_fail("服务繁忙，请稍后重试", status_code=429)
+    try:
+        url, err = normalize_input(body.url)
+        if err:
+            return _empty_fail(err)
+        # A terminal slash on a directory URL affects relative image paths.
+        if body.url.strip() == url + "/":
+            url += "/"
+        source, urls = await images.discover_images(url)
+        if not urls:
+            return _empty_fail("页面未提供可用的公开图片，请尝试图片直链")
+        job = _IMAGE_JOBS.create(
+            page_url=url, title="image", ext="", thumbnail=None, direct_url=None,
+            extractor=source, platform=hostname_of(url), filesize=None, extra={"urls": urls},
+        )
+        return {
+            "ok": True,
+            "media_type": "image",
+            "source": source,
+            "images": [
+                {"index": i, "download_url": f"/api/images?job={job.id}&index={i}"}
+                for i in range(1, len(urls) + 1)
+            ],
+        }
+    except (ValueError, OSError, httpx.HTTPError, httpx.InvalidURL, TimeoutError):
+        return _empty_fail("无法读取公开图片或图文页面，请检查链接、格式及访问权限")
+    finally:
+        lease.release()
+
+
+class _ImageResponse(Response):
+    """Keep the transfer slot until the bounded image is handed to the client."""
+
+    def __init__(self, data: bytes, mime: str, filename: str, lease: Lease):
+        super().__init__(data, media_type=mime, headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+        })
+        self.lease = lease
+
+    async def __call__(self, scope, receive, send):
+        try:
+            with anyio.fail_after(DOWNLOAD_RESPONSE_TIMEOUT):
+                await super().__call__(scope, receive, send)
+        finally:
+            self.lease.release()
+
+
+@app.get("/api/images", response_class=Response, responses={
+    200: {"content": {mime: {"schema": {"type": "string", "format": "binary"}} for mime in images.EXTENSIONS}}
+})
+async def get_image(
+    request: Request,
+    job: str = Query(..., min_length=32, max_length=32),
+    index: int = Query(..., ge=1, le=images.MAX_IMAGES),
+):
+    if not PREVIEW_RATE.allow(_principal(request)):
+        raise HTTPException(429, "请求过于频繁，请稍后重试")
+    item = _IMAGE_JOBS.get(job)
+    if not item or index > len(item.extra["urls"]):
+        raise HTTPException(404, "图片不存在或已过期，请重新提取")
+    lease = DOWNLOAD_TRANSFER_ADMISSION.try_acquire()
+    if lease is None:
+        raise HTTPException(429, "下载连接过多，请稍后重试")
+    try:
+        _, mime, data = await images.fetch(item.extra["urls"][index - 1])
+        filename = f"image-{index:02d}.{images.EXTENSIONS[mime]}"
+        return _ImageResponse(data, mime, filename, lease)
+    except (ValueError, OSError, httpx.HTTPError, httpx.InvalidURL, TimeoutError) as exc:
+        lease.release()
+        raise HTTPException(502, "图片无法读取、格式不符或超过 16 MiB") from exc
+    except BaseException:
+        lease.release()
+        raise
 
 
 def _cached_download_path(item) -> Path | None:
