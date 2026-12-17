@@ -211,7 +211,7 @@ class MainScreenA11yTest {
         composeRule.waitForIdle()
         assertEquals("https://example.invalid/shared/1", vm.state.value.inputText)
         composeRule.onNodeWithText("已接收分享链接").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription("视频链接或分享口令").assertIsNotFocused()
+        composeRule.onNodeWithContentDescription("视频、图片链接或分享口令").assertIsNotFocused()
 
         // Clipboard paste confirmation
         val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -220,7 +220,7 @@ class MainScreenA11yTest {
         composeRule.waitForIdle()
         assertEquals("https://example.invalid/pasted/2", vm.state.value.inputText)
         composeRule.onNodeWithText("已粘贴剪贴板内容").assertIsDisplayed()
-        composeRule.onNodeWithContentDescription("视频链接或分享口令").assertIsNotFocused()
+        composeRule.onNodeWithContentDescription("视频、图片链接或分享口令").assertIsNotFocused()
     }
 
     @Test
