@@ -70,6 +70,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -114,6 +115,8 @@ import com.videoextractor.app.download.DownloadService
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -609,11 +612,21 @@ internal fun ResultSuccessCard(
     val closePreviewFocusRequester = remember { FocusRequester() }
     var previewFocusRequestId by remember(video.directUrl) { mutableIntStateOf(0) }
     var expectedPreviewEnabled by remember(video.directUrl) { mutableStateOf<Boolean?>(null) }
+    val currentPreviewEnabled by rememberUpdatedState(previewEnabled)
 
-    LaunchedEffect(previewFocusRequestId) {
+    LaunchedEffect(video.directUrl, previewFocusRequestId) {
+        val requestId = previewFocusRequestId
         val targetPreviewEnabled = expectedPreviewEnabled ?: return@LaunchedEffect
-        expectedPreviewEnabled = null
-        if (previewEnabled == targetPreviewEnabled) {
+        val matched = try {
+            withTimeoutOrNull(PREVIEW_FOCUS_REQUEST_TIMEOUT_MS) {
+                snapshotFlow { currentPreviewEnabled }.first { it == targetPreviewEnabled }
+            } != null
+        } finally {
+            if (previewFocusRequestId == requestId) {
+                expectedPreviewEnabled = null
+            }
+        }
+        if (matched) {
             if (targetPreviewEnabled) {
                 runCatching { closePreviewFocusRequester.requestFocus() }
             } else {
@@ -757,6 +770,7 @@ internal fun ResultSuccessCard(
     }
 }
 
+internal const val PREVIEW_FOCUS_REQUEST_TIMEOUT_MS = 500L
 internal const val PREVIEW_MIN_BUFFER_MS = 10_000
 internal const val PREVIEW_MAX_BUFFER_MS = 20_000
 internal const val PREVIEW_BUFFER_FOR_PLAYBACK_MS = 500
