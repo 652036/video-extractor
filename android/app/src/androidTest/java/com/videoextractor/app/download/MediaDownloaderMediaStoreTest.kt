@@ -287,31 +287,27 @@ class MediaDownloaderMediaStoreTest {
     @Test
     fun midDownloadCancelLeavesZeroTempFilesAndZeroPendingMediaStoreRows() = runBlocking {
         val payload = fixtureMp4(256 * 1024)
-        val pendingRowOpened = CountDownLatch(1)
+        val firstWriteStarted = CountDownLatch(1)
+        val cancelDispatched = CountDownLatch(1)
+        val firstWriteIntercepted = AtomicBoolean(false)
         val openedTargetRef = AtomicReference<MediaDownloader.OutputTarget?>(null)
         val store = ObservingGalleryStore(
             context = context,
-            onOpen = { target ->
-                openedTargetRef.set(target)
-                pendingRowOpened.countDown()
+            onOpen = { target -> openedTargetRef.set(target) },
+            onWrite = {
+                if (firstWriteIntercepted.compareAndSet(false, true)) {
+                    firstWriteStarted.countDown()
+                    cancelDispatched.await(5, TimeUnit.SECONDS)
+                }
             },
         )
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                return if (request.getHeader("Range") != null) {
-                    MockResponse()
-                        .setResponseCode(200)
-                        .addHeader("Content-Type", "video/mp4")
-                        .setBody(Buffer().write(payload, 0, MediaDownloader.MEDIA_PREFIX_BYTES))
-                        .setHeader("Content-Length", payload.size.toString())
-                } else {
-                    MockResponse()
-                        .setResponseCode(200)
-                        .addHeader("Content-Type", "video/mp4")
-                        .addHeader("Content-Length", payload.size.toString())
-                        .setBody(Buffer().write(payload))
-                        .throttleBody(4096, 150, TimeUnit.MILLISECONDS)
-                }
+                return MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Content-Type", "video/mp4")
+                    .addHeader("Content-Length", payload.size.toString())
+                    .setBody(Buffer().write(payload))
             }
         }
 
@@ -321,16 +317,21 @@ class MediaDownloaderMediaStoreTest {
         val job = async(Dispatchers.IO) {
             newEngine(galleryStore = store).downloadToGallery(video) {}
         }
-        assertTrue("Timed out waiting for pending MediaStore row to open", pendingRowOpened.await(5, TimeUnit.SECONDS))
-        val openedTarget = openedTargetRef.get()
-        assertNotNull("Expected ObservingGalleryStore.open() to create a pending target", openedTarget)
-        assertEquals(
-            "Expected pending MediaStore row to exist before cancelling",
-            1,
-            countPendingRowsForPrefix(uniquePrefix),
-        )
+        val openedTarget: MediaDownloader.OutputTarget?
+        try {
+            assertTrue("Timed out waiting for first MediaStore write", firstWriteStarted.await(5, TimeUnit.SECONDS))
+            openedTarget = openedTargetRef.get()
+            assertNotNull("Expected ObservingGalleryStore.open() to create a pending target", openedTarget)
+            assertEquals(
+                "Expected pending MediaStore row to exist before cancelling",
+                1,
+                countPendingRowsForPrefix(uniquePrefix),
+            )
+            job.cancel()
+        } finally {
+            cancelDispatched.countDown()
+        }
 
-        job.cancel()
         try {
             job.await()
             fail("Expected CancellationException")
@@ -496,20 +497,12 @@ class MediaDownloaderMediaStoreTest {
         val store = ObservingGalleryStore(context)
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
-                return if (request.getHeader("Range") != null) {
-                    MockResponse()
-                        .setResponseCode(200)
-                        .addHeader("Content-Type", "video/mp4")
-                        .addHeader("Content-Length", payload.size.toString())
-                        .setBody(Buffer().write(payload))
-                } else {
-                    MockResponse()
-                        .setResponseCode(200)
-                        .addHeader("Content-Type", "video/mp4")
-                        .setBody(Buffer().write(truncated))
-                        .setHeader("Content-Length", payload.size.toString())
-                        .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
-                }
+                return MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Content-Type", "video/mp4")
+                    .setBody(Buffer().write(truncated))
+                    .setHeader("Content-Length", payload.size.toString())
+                    .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
             }
         }
 
@@ -534,10 +527,11 @@ class MediaDownloaderMediaStoreTest {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 return if (request.getHeader("Range") != null) {
                     MockResponse()
-                        .setResponseCode(200)
+                        .setResponseCode(206)
                         .addHeader("Content-Type", "video/mp4")
-                        .addHeader("Content-Length", singlePayload.size.toString())
-                        .setBody(Buffer().write(singlePayload))
+                        .addHeader("Content-Range", "bytes 0-${MediaDownloader.MEDIA_PREFIX_BYTES - 1}/${singlePayload.size}")
+                        .addHeader("Content-Length", MediaDownloader.MEDIA_PREFIX_BYTES.toString())
+                        .setBody(Buffer().write(singlePayload, 0, MediaDownloader.MEDIA_PREFIX_BYTES))
                 } else {
                     MockResponse()
                         .setResponseCode(206)
