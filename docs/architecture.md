@@ -2,6 +2,10 @@
 
 `video-extractor` is a small FastAPI app that turns a public share text or URL into a downloadable media file.
 
+## Image requests
+
+`POST /api/images` uses a separate, cookie-free path in `app/images.py`. It probes direct images or parses up to 2 MiB of static HTML. A separate in-memory job holds up to 30 URLs for 15 minutes; video endpoints cannot resolve these IDs. `GET /api/images` rechecks each hop with the pinned network policy and validates MIME, size and raster signatures before returning an attachment. The UI previews and saves the same local Blob, revoking it when the selection changes.
+
 ## Request flow
 
 1. **UI / API** — `static/` is served at `/`. `POST /api/parse` accepts JSON or multipart (optional Netscape cookies).

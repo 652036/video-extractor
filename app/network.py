@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import socket
 from typing import Any
 from urllib.parse import urlsplit
@@ -12,6 +13,33 @@ import httpcore
 import httpx
 
 from .util import is_blocked
+
+log = logging.getLogger("video_extractor")
+
+_PW_ROUTE_TIMEOUT = 15.0
+_PW_MAX_REDIRECTS = 5
+_PW_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_HOP_BY_HOP_REQUEST_HEADERS = frozenset({
+    "host",
+    "content-length",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "upgrade",
+    "te",
+    "accept-encoding",
+})
+_HOP_BY_HOP_RESPONSE_HEADERS = frozenset({
+    "content-encoding",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "upgrade",
+    "te",
+})
 
 _TRANSPORT_KWARGS = (
     "verify",
@@ -49,14 +77,8 @@ def _is_public_ip(raw: str) -> bool:
     )
 
 
-def resolve_allowed_ips(host: str, port: int, *, require_resolution: bool = False) -> list[str]:
-    """Resolve *host* and ensure every address is globally routable.
-
-    When *require_resolution* is False (pre-flight URL validation), DNS lookup
-    failures return an empty list so offline synthetic-domain tests with mock
-    transports keep working; actual TCP connections always pass
-    ``require_resolution=True``.
-    """
+def _validate_static_host(host: str) -> tuple[str, str | None]:
+    """Validate hostname/IP literal without DNS resolution; return (normalized_host, ip_literal_or_none)."""
     normalized = (host or "").strip().lower().rstrip(".")
     if normalized.startswith("[") and normalized.endswith("]"):
         normalized = normalized[1:-1]
@@ -71,7 +93,21 @@ def resolve_allowed_ips(host: str, port: int, *, require_resolution: bool = Fals
     if ip_literal is not None:
         if not _is_public_ip(normalized):
             raise BlockedUrlError(f"不允许访问内网或保留地址：{host}")
-        return [str(ip_literal)]
+        return normalized, str(ip_literal)
+    return normalized, None
+
+
+def resolve_allowed_ips(host: str, port: int, *, require_resolution: bool = False) -> list[str]:
+    """Resolve *host* and ensure every address is globally routable.
+
+    When *require_resolution* is False (pre-flight URL validation), DNS lookup
+    failures return an empty list so offline synthetic-domain tests with mock
+    transports keep working; actual TCP connections always pass
+    ``require_resolution=True``.
+    """
+    normalized, ip_literal = _validate_static_host(host)
+    if ip_literal is not None:
+        return [ip_literal]
 
     try:
         infos = socket.getaddrinfo(normalized, port, type=socket.SOCK_STREAM)
@@ -96,8 +132,8 @@ def resolve_allowed_ips(host: str, port: int, *, require_resolution: bool = Fals
     return resolved
 
 
-def validate_and_resolve_url(url: str, *, require_resolution: bool = False) -> list[str]:
-    """Validate URL scheme, authority, blocklist, and resolved IPs; return resolved public IPs."""
+def _validate_url_static(url: str) -> tuple[str, int, str | None]:
+    """Validate URL scheme, credentials, host, blocklist, localhost, and IP literals without DNS."""
     if not isinstance(url, str) or not url.strip():
         raise BlockedUrlError("无效的链接")
     candidate = url.strip()
@@ -120,7 +156,21 @@ def validate_and_resolve_url(url: str, *, require_resolution: bool = False) -> l
     if blocked:
         raise BlockedUrlError(f"不支持会员/DRM 平台：{blocked}")
 
+    normalized, ip_literal = _validate_static_host(hostname)
     effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return normalized, effective_port, ip_literal
+
+
+def ensure_allowed_url_static(url: str) -> None:
+    """Validate URL policy checks that do not require DNS resolution."""
+    _validate_url_static(url)
+
+
+def validate_and_resolve_url(url: str, *, require_resolution: bool = False) -> list[str]:
+    """Validate URL scheme, authority, blocklist, and resolved IPs; return resolved public IPs."""
+    hostname, effective_port, ip_literal = _validate_url_static(url)
+    if ip_literal is not None:
+        return [ip_literal]
     try:
         return resolve_allowed_ips(hostname, effective_port, require_resolution=require_resolution)
     except OSError as exc:
@@ -249,6 +299,10 @@ async def _check_async_request(request: httpx.Request) -> None:
     await anyio.to_thread.run_sync(ensure_allowed_url, str(request.url))
 
 
+async def _check_async_request_static(request: httpx.Request) -> None:
+    ensure_allowed_url_static(str(request.url))
+
+
 def policy_client(**kwargs: Any) -> httpx.Client:
     """Build a client that checks the initial request and every redirect before sending."""
     hooks = dict(kwargs.pop("event_hooks", {}) or {})
@@ -264,34 +318,205 @@ def policy_client(**kwargs: Any) -> httpx.Client:
 def policy_async_client(**kwargs: Any) -> httpx.AsyncClient:
     """Async equivalent of :func:`policy_client`."""
     hooks = dict(kwargs.pop("event_hooks", {}) or {})
-    hooks["request"] = [*hooks.get("request", []), _check_async_request]
     if kwargs.get("mounts") or kwargs.get("proxy"):
         raise ValueError("Outbound policy clients do not support proxy or transport mounts")
     if "transport" not in kwargs:
         transport_kwargs = {k: kwargs.pop(k) for k in _TRANSPORT_KWARGS if k in kwargs}
         kwargs["transport"] = _PolicyAsyncHTTPTransport(**transport_kwargs)
+    check_hook = (
+        _check_async_request_static
+        if isinstance(kwargs["transport"], _PolicyAsyncHTTPTransport)
+        else _check_async_request
+    )
+    hooks["request"] = [*hooks.get("request", []), check_hook]
     return httpx.AsyncClient(event_hooks=hooks, **kwargs)
 
 
-def enforce_playwright_route(route: Any, request: Any) -> None:
-    """Abort a blocked Playwright request before Chromium sends it."""
+def _origin_of(url: str) -> tuple[str, str, int]:
+    parsed = urlsplit(url)
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def _extract_playwright_request_headers(request: Any) -> dict[str, str]:
+    raw_headers: dict[str, str] = {}
+    all_headers_fn = getattr(request, "all_headers", None)
+    if callable(all_headers_fn):
+        try:
+            raw_headers = dict(all_headers_fn() or {})
+        except Exception:
+            raw_headers = {}
+    if not raw_headers:
+        hdrs = getattr(request, "headers", None)
+        if isinstance(hdrs, dict):
+            raw_headers = dict(hdrs)
+
+    cleaned: dict[str, str] = {}
+    for key, value in raw_headers.items():
+        if not isinstance(key, str) or not key or key.startswith(":"):
+            continue
+        if key.lower() in _HOP_BY_HOP_REQUEST_HEADERS:
+            continue
+        cleaned[key] = str(value)
+    return cleaned
+
+
+def _extract_playwright_request_body(request: Any) -> bytes | None:
+    body = getattr(request, "post_data_buffer", None)
+    if isinstance(body, (bytes, bytearray)):
+        return bytes(body)
+    post_data = getattr(request, "post_data", None)
+    if isinstance(post_data, (bytes, bytearray)):
+        return bytes(post_data)
+    if isinstance(post_data, str):
+        return post_data.encode("utf-8")
+    return None
+
+
+def _format_playwright_response_headers(response: httpx.Response) -> dict[str, str]:
+    formatted: dict[str, str] = {}
+    set_cookies: list[str] = []
+    for key, value in response.headers.multi_items():
+        low = key.lower()
+        if low in _HOP_BY_HOP_RESPONSE_HEADERS:
+            continue
+        if low == "set-cookie":
+            set_cookies.append(value)
+            continue
+        if low in formatted:
+            formatted[low] = f"{formatted[low]}, {value}"
+        else:
+            formatted[low] = value
+    if set_cookies:
+        formatted["set-cookie"] = "\n".join(set_cookies)
+    return formatted
+
+
+def _merge_cookie_header(base: str | None, override: str | None) -> str | None:
+    ordered: dict[str, str] = {}
+    for raw in (base, override):
+        if not raw:
+            continue
+        for part in raw.split(";"):
+            item = part.strip()
+            if not item or "=" not in item:
+                continue
+            name, val = item.split("=", 1)
+            ordered[name.strip()] = val.strip()
+    if not ordered:
+        return None
+    return "; ".join(f"{name}={val}" for name, val in ordered.items())
+
+
+def enforce_playwright_route(route: Any, request: Any, *, context: Any = None) -> None:
+    """Validate and fulfill a Playwright request via the DNS-pinned policy client.
+
+    Never falls back to unpinned ``route.continue_()`` so Chromium cannot perform
+    an independent DNS lookup after validation (closing the DNS-rebinding window).
+    """
+    url = str(getattr(request, "url", "") or "")
     try:
-        validate_and_resolve_url(str(request.url), require_resolution=True)
+        validate_and_resolve_url(url, require_resolution=True)
     except BlockedUrlError:
         route.abort("blockedbyclient")
         return
-    route.continue_()
+
+    method = str(getattr(request, "method", None) or "GET").upper()
+    headers = _extract_playwright_request_headers(request)
+    body = _extract_playwright_request_body(request)
+
+    initial_cookie: str | None = None
+    for key in list(headers):
+        if key.lower() == "cookie":
+            initial_cookie = headers.pop(key)
+    initial_origin = _origin_of(url)
+
+    def apply_scoped_cookies(req: httpx.Request) -> None:
+        target = str(req.url)
+        ensure_allowed_url(target)
+        jar_cookie = req.headers.get("cookie")
+        if context is not None and callable(getattr(context, "cookies", None)):
+            try:
+                rows = context.cookies([target]) or []
+            except Exception:
+                rows = []
+            ctx_cookie = "; ".join(
+                f"{row['name']}={row['value']}"
+                for row in rows
+                if isinstance(row, dict) and row.get("name") is not None
+            )
+            merged = _merge_cookie_header(ctx_cookie or None, jar_cookie)
+            if merged:
+                req.headers["Cookie"] = merged
+            else:
+                req.headers.pop("Cookie", None)
+            return
+
+        if initial_cookie and _origin_of(target) == initial_origin:
+            merged = _merge_cookie_header(initial_cookie, jar_cookie)
+            if merged:
+                req.headers["Cookie"] = merged
+        elif not jar_cookie:
+            req.headers.pop("Cookie", None)
+
+    try:
+        with policy_client(
+            follow_redirects=True,
+            max_redirects=_PW_MAX_REDIRECTS,
+            timeout=_PW_ROUTE_TIMEOUT,
+            event_hooks={"request": [apply_scoped_cookies]},
+        ) as client:
+            # Playwright fulfill needs the whole payload in memory. Bound the
+            # decoded body even if the server does not advertise its size.
+            with client.stream(method, url, headers=headers, content=body) as resp:
+                payload = bytearray()
+                for chunk in resp.iter_bytes():
+                    if len(chunk) > _PW_MAX_RESPONSE_BYTES - len(payload):
+                        route.abort("failed")
+                        return
+                    payload.extend(chunk)
+    except BlockedUrlError:
+        route.abort("blockedbyclient")
+        return
+    except (httpx.HTTPError, OSError):
+        route.abort("failed")
+        return
+
+    route.fulfill(
+        status=resp.status_code,
+        headers=_format_playwright_response_headers(resp),
+        body=bytes(payload),
+    )
+
+
+def enforce_playwright_websocket(ws: Any) -> None:
+    """Block WebSocket egress from Playwright browser contexts."""
+    ws.close(code=1008, reason="WebSocket blocked")
+
+
+def configure_playwright_context(ctx: Any) -> None:
+    """Register pinned HTTP(S) routing and WebSocket blocking on a Playwright context."""
+    ctx.route("**/*", lambda route, request: enforce_playwright_route(route, request, context=ctx))
+    route_ws = getattr(ctx, "route_web_socket", None)
+    if callable(route_ws):
+        route_ws("**/*", enforce_playwright_websocket)
+    else:
+        log.warning("Playwright context missing route_web_socket; WebSocket interception unavailable")
 
 
 def blocked_result_url(result: dict) -> tuple[str, str] | None:
     """Return the first blocked URL-bearing extraction field, if any."""
+    seen: set[str] = set()
     for field in ("page_url", "direct_url", "preview_direct_url", "thumbnail"):
         value = result.get(field)
         if not isinstance(value, str):
             continue
         candidate = value.strip()
-        if not candidate:
+        if not candidate or candidate in seen:
             continue
+        seen.add(candidate)
         blocked = is_blocked(candidate)
         if blocked:
             return field, blocked
@@ -300,3 +525,8 @@ def blocked_result_url(result: dict) -> tuple[str, str] | None:
         except BlockedUrlError as exc:
             return field, str(exc)
     return None
+
+
+async def async_blocked_result_url(result: dict) -> tuple[str, str] | None:
+    """Offload URL policy checks and synchronous DNS lookups off the event loop."""
+    return await anyio.to_thread.run_sync(blocked_result_url, result)

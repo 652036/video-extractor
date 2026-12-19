@@ -23,7 +23,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from ..config import MOBILE_UA, ROOT, UA
-from ..network import BlockedUrlError, enforce_playwright_route, ensure_allowed_url, policy_client
+from ..network import BlockedUrlError, configure_playwright_context, ensure_allowed_url, policy_client
 from ..media_content import media_kind
 from ..redaction import redact_exception, redact_url
 from ..urls import aweme_id_of, is_douyin
@@ -46,8 +46,9 @@ RANGE_HEADERS = {
     "Accept": "*/*",
 }
 
+CHROME_NO_SANDBOX_ENV = "VIDEO_EXTRACTOR_CHROME_NO_SANDBOX"
+
 CHROME_ARGS = [
-    "--no-sandbox",
     "--disable-dev-shm-usage",
     "--autoplay-policy=no-user-gesture-required",
     "--mute-audio",
@@ -122,8 +123,29 @@ def _is_mp4(status: int, content_type: str, body: bytes) -> bool:
     return status in (200, 206) and media_kind(body or b"", content_type) in {"mp4", "webm"}
 
 
-def _browser_installed() -> bool:
-    """Do not advertise a usable browser just because the Python package imports."""
+_BROWSER_PROBE_TTL = 30.0
+_BROWSER_PROBE_LOCK = threading.Lock()
+_BROWSER_PROBE_CACHE: tuple[tuple[str, ...], float, bool] | None = None
+
+
+def clear_browser_installed_cache() -> None:
+    """Clear the cached browser availability probe (intended for tests)."""
+    global _BROWSER_PROBE_CACHE
+    with _BROWSER_PROBE_LOCK:
+        _BROWSER_PROBE_CACHE = None
+
+
+def _browser_env_key() -> tuple[str, ...]:
+    return (
+        os.environ.get("PATH", ""),
+        os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""),
+        os.environ.get("LOCALAPPDATA", ""),
+        os.environ.get("PROGRAMFILES", ""),
+        os.environ.get("PROGRAMFILES(X86)", ""),
+    )
+
+
+def _probe_browser_installed() -> bool:
     if any(shutil.which(name) for name in ("google-chrome", "google-chrome-stable")):
         return True
     chrome_paths = [Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")]
@@ -151,6 +173,21 @@ def _browser_installed() -> bool:
         "chromium_headless_shell-*/chrome-headless-shell-win*/chrome-headless-shell.exe",
     )
     return any(path.is_file() for root in roots for pattern in patterns for path in root.glob(pattern))
+
+
+def _browser_installed() -> bool:
+    """Do not advertise a usable browser just because the Python package imports."""
+    global _BROWSER_PROBE_CACHE
+    key = _browser_env_key()
+    now = time.monotonic()
+    with _BROWSER_PROBE_LOCK:
+        cached = _BROWSER_PROBE_CACHE
+        if cached is not None and cached[0] == key and (now - cached[1]) < _BROWSER_PROBE_TTL:
+            return cached[2]
+    installed = _probe_browser_installed()
+    with _BROWSER_PROBE_LOCK:
+        _BROWSER_PROBE_CACHE = (key, time.monotonic(), installed)
+    return installed
 
 
 _MAX_VERIFY_REDIRECTS = 5
@@ -334,12 +371,37 @@ class DouyinBrowserEngine:
             _LOCK.release()
 
 
+def _chrome_no_sandbox_enabled() -> bool:
+    return (os.environ.get(CHROME_NO_SANDBOX_ENV) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _chrome_launch_args() -> list[str]:
+    args = list(CHROME_ARGS)
+    if _chrome_no_sandbox_enabled():
+        args.append("--no-sandbox")
+    return args
+
+
 def _launch_browser(p):
+    no_sandbox = _chrome_no_sandbox_enabled()
+    args = _chrome_launch_args()
+    sandbox = not no_sandbox
     try:
-        return p.chromium.launch(channel="chrome", headless=True, args=CHROME_ARGS)
+        return p.chromium.launch(channel="chrome", headless=True, args=args, chromium_sandbox=sandbox)
     except Exception as exc:
         log.info("douyin-browser chrome channel failed: %s; trying bundled chromium", redact_exception(exc))
-        return p.chromium.launch(headless=True, args=CHROME_ARGS)
+        try:
+            return p.chromium.launch(headless=True, args=args, chromium_sandbox=sandbox)
+        except Exception as fallback_exc:
+            if not no_sandbox:
+                log.warning(
+                    "Chromium sandboxed launch failed (%s). If running in an unprivileged container "
+                    "without user namespaces or setuid sandbox support, set %s=1 to explicitly opt in "
+                    "to --no-sandbox.",
+                    redact_exception(fallback_exc),
+                    CHROME_NO_SANDBOX_ENV,
+                )
+            raise
 
 
 def _extract_locked(url: str) -> dict:
@@ -439,7 +501,7 @@ def _extract_locked(url: str) -> dict:
                     extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
                 )
                 try:
-                    mobile.route("**/*", enforce_playwright_route)
+                    configure_playwright_context(mobile)
                     mobile.add_init_script(
                         "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                     )
@@ -521,7 +583,7 @@ def _extract_locked(url: str) -> dict:
                         extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
                     )
                     try:
-                        desktop.route("**/*", enforce_playwright_route)
+                        configure_playwright_context(desktop)
                         desktop.add_init_script(
                             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                         )

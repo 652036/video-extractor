@@ -22,10 +22,13 @@ from tests.a11y_helpers import (
     BASELINE_AXE_ALLOWLIST,
     FlowCheckResult,
     WebA11yReportCollector,
+    assert_control_border_contrast,
+    assert_no_horizontal_overflow,
     assert_no_unexpected_axe_violations,
     get_accessible_name,
     get_active_element_info,
     get_live_region_attributes,
+    measure_control_border_contrast,
     run_axe_scan,
     tab_until_selector,
 )
@@ -62,6 +65,17 @@ def offline_web_server() -> Iterator[str]:
     orig_create = STORE.create
 
     async def stub_extract_media(url: str) -> dict:
+        if "long-parse-error" in url:
+            return {
+                "ok": False,
+                "error": (
+                    "解析失败：https://cdn-edge-node-01.example.invalid/v2/streams/"
+                    "very_long_unspaced_upstream_error_token_0123456789abcdef0123456789abcdef/manifest.m3u8"
+                ),
+                "needs_cookie": True,
+                "hint": "可上传本地Netscape_cookies_file_without_spaces_0123456789abcdef.txt",
+                "platform": "demo",
+            }
         if "parse-error" in url:
             return {
                 "ok": False,
@@ -80,6 +94,22 @@ def offline_web_server() -> Iterator[str]:
                 "extractor": "fixture",
                 "platform": "demo-dl-err",
                 "direct_url": "https://cdn.example.invalid/fail.webm",
+                "preview_available": True,
+                "media_verification": "header",
+            }
+        if "long-title" in url:
+            return {
+                "ok": True,
+                "title": (
+                    "SuperLongUnspacedVideoTitleAndFilename_0123456789abcdefghijklmnopqrstuvwxyz"
+                    "_ABCDEFGHIJKLMNOPQRSTUVWXYZ_9876543210_final_export_v2"
+                ),
+                "ext": "webm",
+                "filesize": video_size,
+                "thumbnail": None,
+                "extractor": "fixture",
+                "platform": "demo-long-platform-name-for-wrapping",
+                "direct_url": "https://cdn.example.invalid/long-sample.webm",
                 "preview_available": True,
                 "media_verification": "header",
             }
@@ -205,7 +235,7 @@ def test_axe_wcag22_initial_parsed_preview_and_error_states(
     # 4. Error state
     page.fill("#url", "https://example.com/video/parse-error")
     page.click("#parse")
-    page.wait_for_function("document.querySelector('#statusError').textContent.trim().length > 0")
+    page.wait_for_function("() => document.querySelector('#statusError').textContent.trim().length > 0")
     error_scan = run_axe_scan(page, "error", collector=a11y_report)
     assert_no_unexpected_axe_violations(error_scan)
 
@@ -236,6 +266,85 @@ def test_web_a11y_gate_fails_on_injected_regressions(
     page.evaluate("document.querySelector('#status').hidden = true")
     live_info = get_live_region_attributes(page, "#status")
     assert live_info["isLive"] is False
+
+    # Inject a low-contrast border below 3.0:1 on #url and verify the gate fails.
+    page.evaluate("() => { document.getElementById('url').style.borderColor = '#2a3140'; }")
+    with pytest.raises(AssertionError, match="Control border contrast below WCAG 1.4.11"):
+        assert_control_border_contrast(page, ["#url"])
+
+
+def test_control_border_contrast_meets_wcag_1_4_11(
+    page: Page,
+    offline_web_server: str,
+    a11y_report: WebA11yReportCollector,
+) -> None:
+    """Verify >= 3.0:1 computed border contrast across all interactive form and ghost controls."""
+    all_controls = [
+        "#url",
+        "#cookiesFile",
+        "#cookiesBrowser",
+        "#clear",
+        "#paste",
+        "#togglePreview",
+        "#copyDirect",
+        "#dlRetry",
+    ]
+    checked: dict[str, dict] = {}
+
+    # 1. Initial state: #url, #clear, #paste are visible; hidden controls are skipped
+    page.goto(offline_web_server, wait_until="networkidle")
+    initial_results = assert_control_border_contrast(page, all_controls)
+    by_sel = {r["selector"]: r for r in initial_results}
+    for sel in ("#url", "#clear", "#paste"):
+        assert not by_sel[sel]["skipped"], f"Expected {sel} to be visible and checked"
+        checked[sel] = by_sel[sel]
+    for sel in ("#cookiesFile", "#cookiesBrowser", "#togglePreview", "#copyDirect", "#dlRetry"):
+        assert by_sel[sel]["skipped"] and by_sel[sel]["reason"] == "hidden"
+
+    # Disabled controls are exempt under WCAG 1.4.11 and must be skipped
+    page.evaluate("() => { document.getElementById('clear').setAttribute('aria-disabled', 'true'); }")
+    disabled_check = measure_control_border_contrast(page, ["#clear"])[0]
+    assert disabled_check["skipped"] and disabled_check["reason"] == "disabled"
+    page.evaluate("() => { document.getElementById('clear').removeAttribute('aria-disabled'); }")
+
+    # 2. Expanded cookie options: #cookiesFile and #cookiesBrowser become visible
+    page.click(".cookie-opt summary")
+    cookie_results = assert_control_border_contrast(page, ["#cookiesFile", "#cookiesBrowser"])
+    for r in cookie_results:
+        assert not r["skipped"], f"Expected {r['selector']} to be visible after expanding details"
+        checked[r["selector"]] = r
+
+    # 3. Parsed + preview state: #togglePreview and #copyDirect become visible
+    page.fill("#url", "https://example.com/video/ok")
+    page.click("#parse")
+    page.wait_for_selector("#result:not([hidden])")
+    page.wait_for_selector("#togglePreview:not([hidden])")
+    page.wait_for_selector("#copyDirect:not([hidden])")
+    parsed_results = assert_control_border_contrast(page, ["#togglePreview", "#copyDirect"])
+    for r in parsed_results:
+        assert not r["skipped"], f"Expected {r['selector']} to be visible in parsed state"
+        checked[r["selector"]] = r
+
+    # 4. Download error state: #dlRetry becomes visible
+    _parse_via_ui(page, offline_web_server, "https://example.com/video/download-error")
+    page.wait_for_selector("#result:not([hidden])")
+    page.click("#dl")
+    page.wait_for_selector("#dlErrorActions:not([hidden])")
+    retry_results = assert_control_border_contrast(page, ["#dlRetry"])
+    assert not retry_results[0]["skipped"], "Expected #dlRetry to be visible in download error state"
+    checked["#dlRetry"] = retry_results[0]
+
+    assert set(checked.keys()) == set(all_controls)
+    min_measured = min(r["contrast_ratio"] for r in checked.values())
+    a11y_report.add_flow_check(
+        FlowCheckResult(
+            flow_id="contrast-1.4.11",
+            step="Interactive form and ghost button borders meet >= 3.0:1 contrast",
+            wcag_criteria=["SC 1.4.11 (G209)"],
+            status="passed",
+            details=f"Checked {len(checked)} controls; minimum contrast={min_measured:.2f}:1",
+        )
+    )
 
 
 def test_flow1_keyboard_input_and_parse(
@@ -306,9 +415,12 @@ def test_flow2_keyboard_preview_playback_and_exit(
     )
     assert get_accessible_name(page, "#preview")
 
-    page.focus("#title")
-    reached_toggle, toggle_path = tab_until_selector(page, "#togglePreview", max_tabs=15)
-    assert reached_toggle, f"Could not Tab to the preview toggle (visited: {toggle_path})"
+    assert get_active_element_info(page)["id"] == "title"
+    reached_toggle, toggle_path = tab_until_selector(
+        page, "#togglePreview", max_tabs=15, within_selector="#result",
+    )
+    assert reached_toggle, f"Could not Tab to #togglePreview within #result without wrapping (visited: {toggle_path})"
+    assert "BODY" not in toggle_path and "TEXTAREA#url" not in toggle_path
     page.keyboard.press("Space")
     page.wait_for_selector("#togglePreview[aria-expanded=false]")
     assert page.locator("#preview").is_hidden()
@@ -316,19 +428,27 @@ def test_flow2_keyboard_preview_playback_and_exit(
     page.wait_for_selector("#togglePreview[aria-expanded=true]")
     assert page.locator("#preview").is_visible()
 
-    reached_preview, preview_path = tab_until_selector(page, "#preview", max_tabs=15)
-    assert reached_preview, f"Could not Tab to the video (visited: {preview_path})"
-    reached_dl, download_path = tab_until_selector(page, "#dl", max_tabs=15)
+    reached_preview, preview_path = tab_until_selector(
+        page, "#preview", max_tabs=15, within_selector="#result",
+    )
+    assert reached_preview, f"Could not Tab to #preview within #result without wrapping (visited: {preview_path})"
+    reached_dl, download_path = tab_until_selector(
+        page, "#dl", max_tabs=15, within_selector="#result",
+    )
+    assert reached_dl, f"Keyboard trap or wrap exiting #preview to #dl (visited: {download_path})"
+    reached_copy, copy_path = tab_until_selector(
+        page, "#copyDirect", max_tabs=5, within_selector="#result",
+    )
     a11y_report.add_flow_check(
         FlowCheckResult(
             flow_id="flow2",
-            step="Operate preview toggle by keyboard and exit to download",
-            wcag_criteria=["SC 2.1.1 (G202)", "SC 2.1.2", "SC 4.1.2 (ARIA14)"],
-            status="passed" if reached_dl else "failed",
-            details=f"Tab exit path: {' -> '.join(download_path)}",
+            step="Operate preview toggle by keyboard and exit to download without wrapping",
+            wcag_criteria=["SC 2.1.1 (G202)", "SC 2.1.2", "SC 2.4.3 (G59)", "SC 4.1.2 (ARIA14)"],
+            status="passed" if (reached_toggle and reached_preview and reached_dl and reached_copy) else "failed",
+            details=f"Tab path: {' -> '.join(toggle_path + preview_path + download_path + copy_path)}",
         )
     )
-    assert reached_dl, f"Keyboard trap inside the video player (visited: {download_path})"
+    assert reached_copy, f"Could not Tab from #dl to #copyDirect within #result (visited: {copy_path})"
 
 
 def test_flow3_keyboard_download_and_error_recovery(
@@ -380,3 +500,85 @@ def test_flow3_keyboard_download_and_error_recovery(
         )
     )
     assert inline_error_ok, f"Expected an announced inline error and focused Retry: {live_info}"
+
+
+def test_reflow_320px_long_dynamic_text_no_horizontal_overflow(
+    page: Page,
+    offline_web_server: str,
+    a11y_report: WebA11yReportCollector,
+) -> None:
+    """Verify WCAG 1.4.10 Reflow at 320x640 with long unspaced titles, filenames, and error URLs."""
+    page.set_viewport_size({"width": 320, "height": 640})
+    checked_states: list[str] = []
+
+    # 1. Long unspaced parse error URL in #statusError
+    _parse_via_ui(page, offline_web_server, "https://example.com/video/long-parse-error")
+    page.wait_for_function("() => document.querySelector('#statusError').textContent.includes('manifest.m3u8')")
+    status_err_metrics = assert_no_horizontal_overflow(
+        page,
+        selectors=[".card", ".status-regions", "#statusError"],
+    )
+    status_err_item = next(c for c in status_err_metrics["containers"] if c["selector"] == "#statusError")
+    assert status_err_item["overflowX"] != "hidden"
+    assert status_err_item["textOverflow"] != "ellipsis"
+    checked_states.append(f"statusError(scrollWidth={status_err_metrics['docScrollWidth']})")
+
+    # 2. Long unspaced title in #title and long unspaced filename in #dlStatus
+    _parse_via_ui(page, offline_web_server, "https://example.com/video/long-title")
+    page.wait_for_selector("#result:not([hidden])")
+    title_metrics = assert_no_horizontal_overflow(
+        page,
+        selectors=["#result", ".result-header", "#title", "#info"],
+    )
+    title_item = next(c for c in title_metrics["containers"] if c["selector"] == "#title")
+    assert title_item["overflowX"] != "hidden"
+    assert title_item["textOverflow"] != "ellipsis"
+    checked_states.append(f"title(scrollWidth={title_metrics['docScrollWidth']})")
+
+    with page.expect_download(timeout=5000):
+        page.click("#dl")
+    page.wait_for_function("() => document.querySelector('#dlStatus').textContent.includes('准备完成')")
+    dl_status_metrics = assert_no_horizontal_overflow(
+        page,
+        selectors=["#result", ".result-actions", "#dlStatus"],
+    )
+    dl_status_item = next(c for c in dl_status_metrics["containers"] if c["selector"] == "#dlStatus")
+    assert dl_status_item["overflowX"] != "hidden"
+    assert dl_status_item["textOverflow"] != "ellipsis"
+    checked_states.append(f"dlStatus(scrollWidth={dl_status_metrics['docScrollWidth']})")
+
+    # 3. Long unspaced upstream download error URL in #dlError
+    page.route(
+        "**/api/download/prepare",
+        lambda route: route.fulfill(
+            status=502,
+            content_type="application/json",
+            body=(
+                '{"detail":"上游下载失败：https://storage-node-09.example.invalid/segments/'
+                'unspaced_download_error_payload_0123456789abcdef0123456789abcdef/chunk_0001.ts"}'
+            ),
+        ),
+    )
+    page.click("#dl")
+    page.wait_for_selector("#dlErrorActions:not([hidden])")
+    page.wait_for_function("() => document.querySelector('#dlError').textContent.includes('chunk_0001.ts')")
+    dl_err_metrics = assert_no_horizontal_overflow(
+        page,
+        selectors=["#result", "#dlErrorBox", "#dlError"],
+    )
+    dl_err_item = next(c for c in dl_err_metrics["containers"] if c["selector"] == "#dlError")
+    assert dl_err_item["overflowX"] != "hidden"
+    assert dl_err_item["textOverflow"] != "ellipsis"
+    checked_states.append(f"dlError(scrollWidth={dl_err_metrics['docScrollWidth']})")
+    page.unroute("**/api/download/prepare")
+
+    a11y_report.add_flow_check(
+        FlowCheckResult(
+            flow_id="reflow-1.4.10",
+            step="320x640 reflow wraps long unspaced titles, filenames, and error URLs without overflow",
+            wcag_criteria=["SC 1.4.10 (C32, C33)"],
+            status="passed",
+            details=", ".join(checked_states),
+        )
+    )
+

@@ -1,6 +1,7 @@
 package com.videoextractor.app.ui
 
 import android.view.View
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,6 +26,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
@@ -129,39 +131,41 @@ fun LabeledOutlinedTextField(
     minLines: Int = 1,
     maxLines: Int = Int.MAX_VALUE,
     shape: Shape = RoundedCornerShape(12.dp),
+    leadingIcon: (@Composable () -> Unit)? = null,
+    trailingIcon: (@Composable () -> Unit)? = null,
 ) {
-    OutlinedTextField(
-        value = value,
-        onValueChange = onValueChange,
-        modifier = modifier.semantics {
-            this.contentDescription = contentDescription
-        },
-        minLines = minLines,
-        maxLines = maxLines,
-        label = {
-            Text(
-                text = label,
-                fontSize = 13.sp,
-            )
-        },
-        placeholder = {
-            Text(
-                text = placeholder,
-                color = TextMuted,
-                fontSize = 13.sp,
-            )
-        },
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = AccentSky,
-            unfocusedBorderColor = SurfaceVariantDark,
-            focusedLabelColor = AccentSky,
-            unfocusedLabelColor = TextMuted,
-            focusedTextColor = TextPrimary,
-            unfocusedTextColor = TextPrimary,
-            cursorColor = AccentSky,
-        ),
-        shape = shape,
-    )
+    val colors = MaterialTheme.colorScheme
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = label,
+            color = colors.onSurfaceVariant,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.clearAndSetSemantics {},
+        )
+        OutlinedTextField(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = Modifier.fillMaxWidth().semantics {
+                this.contentDescription = contentDescription
+            },
+            minLines = minLines,
+            maxLines = maxLines,
+            placeholder = { Text(text = placeholder, color = colors.onSurfaceVariant, fontSize = 14.sp) },
+            leadingIcon = leadingIcon,
+            trailingIcon = trailingIcon,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedContainerColor = colors.surfaceContainer,
+                unfocusedContainerColor = colors.surfaceContainer,
+                focusedBorderColor = colors.primary,
+                unfocusedBorderColor = colors.outline,
+                focusedTextColor = colors.onSurface,
+                unfocusedTextColor = colors.onSurface,
+                cursorColor = colors.primary,
+            ),
+            shape = shape,
+        )
+    }
 }
 
 @Composable
@@ -173,8 +177,9 @@ fun LoadingActionButton(
     enabled: Boolean = true,
     loadingStateDescription: String = "正在处理中",
     shape: Shape = RoundedCornerShape(12.dp),
-    colors: ButtonColors = ButtonDefaults.buttonColors(containerColor = AccentSky),
-    textColor: Color = BgDark,
+    colors: ButtonColors = ButtonDefaults.buttonColors(),
+    textColor: Color = MaterialTheme.colorScheme.onPrimary,
+    border: BorderStroke? = null,
 ) {
     Button(
         onClick = onClick,
@@ -187,6 +192,7 @@ fun LoadingActionButton(
         },
         shape = shape,
         colors = colors,
+        border = border,
     ) {
         if (isLoading) {
             CircularProgressIndicator(
@@ -206,7 +212,7 @@ fun LoadingActionButton(
 fun SectionHeading(
     text: String,
     modifier: Modifier = Modifier,
-    color: Color = TextPrimary,
+    color: Color = MaterialTheme.colorScheme.onSurface,
     fontSize: TextUnit = 16.sp,
     fontWeight: FontWeight = FontWeight.SemiBold,
     maxLines: Int = Int.MAX_VALUE,
@@ -242,7 +248,7 @@ fun AccessibleStatusText(
     text: String,
     modifier: Modifier = Modifier,
     liveRegionMode: LiveRegionMode = LiveRegionMode.Polite,
-    color: Color = TextPrimary,
+    color: Color = MaterialTheme.colorScheme.onSurface,
     fontSize: TextUnit = 12.sp,
     fontWeight: FontWeight? = null,
     lineHeight: TextUnit = TextUnit.Unspecified,
@@ -260,43 +266,103 @@ fun AccessibleStatusText(
 }
 
 @Composable
+fun MountedLiveAnnouncer(
+    announcement: String,
+    modifier: Modifier = Modifier,
+    liveRegionMode: LiveRegionMode = LiveRegionMode.Polite,
+) {
+    Box(
+        modifier = modifier
+            .size(1.dp)
+            .semantics {
+                liveRegion = liveRegionMode
+                contentDescription = announcement
+            },
+    )
+}
+
+@Composable
+fun AccessibleLinearProgress(
+    progress: () -> Float,
+    contentDescription: String,
+    stateDescription: String,
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.primary,
+    trackColor: Color = MaterialTheme.colorScheme.surfaceVariant,
+) {
+    LinearProgressIndicator(
+        progress = progress,
+        modifier = modifier.semantics {
+            this.contentDescription = contentDescription
+            this.stateDescription = stateDescription
+        },
+        color = color,
+        trackColor = trackColor,
+    )
+}
+
+@Composable
+fun AccessibleLinearProgress(
+    contentDescription: String,
+    stateDescription: String,
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.primary,
+    trackColor: Color = MaterialTheme.colorScheme.surfaceVariant,
+) {
+    LinearProgressIndicator(
+        modifier = modifier.semantics {
+            this.contentDescription = contentDescription
+            this.stateDescription = stateDescription
+        },
+        color = color,
+        trackColor = trackColor,
+    )
+}
+
+@Composable
 fun StatusCard(
     title: String,
     message: String,
     accentColor: Color,
     modifier: Modifier = Modifier,
-    liveRegionMode: LiveRegionMode = LiveRegionMode.Polite,
+    liveRegionMode: LiveRegionMode? = LiveRegionMode.Polite,
     actionLabel: String? = null,
     onAction: (() -> Unit)? = null,
 ) {
+    val colors = MaterialTheme.colorScheme
     Card(
-        colors = CardDefaults.cardColors(containerColor = SurfaceDark),
+        colors = CardDefaults.cardColors(containerColor = colors.surfaceContainer),
         shape = RoundedCornerShape(16.dp),
-        modifier = modifier
-            .fillMaxWidth()
-            .semantics {
-                liveRegion = liveRegionMode
-            },
+        modifier = modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
-            SectionHeading(
-                text = title,
-                color = accentColor,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(text = message, color = TextPrimary, fontSize = 13.sp, lineHeight = 19.sp)
+            val statusModifier = if (liveRegionMode != null) {
+                Modifier.semantics {
+                    liveRegion = liveRegionMode
+                }
+            } else {
+                Modifier
+            }
+            Column(modifier = statusModifier) {
+                SectionHeading(
+                    text = title,
+                    color = accentColor,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(text = message, color = colors.onSurface, fontSize = 13.sp, lineHeight = 19.sp)
+            }
             if (actionLabel != null && onAction != null) {
                 Spacer(modifier = Modifier.height(12.dp))
                 Button(
                     onClick = onAction,
                     shape = RoundedCornerShape(12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentSky),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.primary),
                 ) {
-                    Icon(Icons.Default.Language, contentDescription = null, tint = BgDark, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Default.Language, contentDescription = null, tint = colors.onPrimary, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(actionLabel, color = BgDark, fontWeight = FontWeight.Bold)
+                    Text(actionLabel, color = colors.onPrimary, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -308,7 +374,10 @@ fun DownloadStatusSection(
     downloadState: DownloadState,
     onOpenSaved: (String) -> Unit,
     modifier: Modifier = Modifier,
+    notificationsEnabled: Boolean = true,
+    onOpenNotificationSettings: (() -> Unit)? = null,
 ) {
+    val colors = MaterialTheme.colorScheme
     val milestoneTracker = remember { DownloadMilestoneTracker() }
     if (downloadState !is DownloadState.Downloading) {
         milestoneTracker.reset()
@@ -321,39 +390,31 @@ fun DownloadStatusSection(
                 val milestoneAnnouncement = milestoneTracker.update(downloadState)
                 if (downloadState.progress >= 0f) {
                     val pct = (downloadState.progress * 100).toInt().coerceIn(0, 100)
-                    LinearProgressIndicator(
+                    AccessibleLinearProgress(
                         progress = { downloadState.progress },
+                        contentDescription = "视频下载进度",
+                        stateDescription = "$pct%",
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(4.dp))
-                            .semantics {
-                                contentDescription = "视频下载进度"
-                                stateDescription = "$pct%"
-                            },
-                        color = SuccessGreen,
-                        trackColor = SurfaceVariantDark,
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = colors.primary,
+                        trackColor = colors.surfaceVariant,
                     )
                 } else {
-                    LinearProgressIndicator(
+                    AccessibleLinearProgress(
+                        contentDescription = "视频下载进度",
+                        stateDescription = downloadState.stage.ifBlank { "正在下载" },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(4.dp))
-                            .semantics {
-                                contentDescription = "视频下载进度"
-                                stateDescription = downloadState.stage.ifBlank { "正在下载" }
-                            },
-                        color = SuccessGreen,
-                        trackColor = SurfaceVariantDark,
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = colors.primary,
+                        trackColor = colors.surfaceVariant,
                     )
                 }
                 // Dedicated milestone-throttled live region; raw speed/bytes text below stays out of liveRegion.
-                Box(
-                    modifier = Modifier
-                        .size(1.dp)
-                        .semantics {
-                            liveRegion = LiveRegionMode.Polite
-                            contentDescription = milestoneAnnouncement
-                        },
+                MountedLiveAnnouncer(
+                    announcement = milestoneAnnouncement,
+                    liveRegionMode = LiveRegionMode.Polite,
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 val pctText = if (downloadState.progress >= 0f) "${(downloadState.progress * 100).toInt()}%" else ""
@@ -365,16 +426,48 @@ fun DownloadStatusSection(
                 }
                 Text(
                     text = "${downloadState.stage} $pctText · $sizeText$speedText",
-                    color = AccentSky,
+                    color = colors.primary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
                 )
-                Text(
-                    text = "已开启前台保活服务：切到后台或锁屏仍会继续下载，通知栏可随时查看或取消",
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                    modifier = Modifier.padding(top = 3.dp),
-                )
+                if (notificationsEnabled) {
+                    Text(
+                        text = "已开启前台保活服务：切到后台或锁屏仍会继续下载，通知栏可随时查看或取消",
+                        color = colors.onSurfaceVariant,
+                        fontSize = 11.sp,
+                        modifier = Modifier.padding(top = 3.dp),
+                    )
+                } else {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(colors.tertiaryContainer)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        AccessibleStatusText(
+                            text = "部分或全部下载通知已关闭，请在本页面查看进度、结果或取消下载",
+                            liveRegionMode = LiveRegionMode.Polite,
+                            color = colors.onTertiaryContainer,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (onOpenNotificationSettings != null) {
+                            TextButton(
+                                onClick = onOpenNotificationSettings,
+                                colors = ButtonDefaults.textButtonColors(
+                                    contentColor = colors.onTertiaryContainer,
+                                ),
+                            ) {
+                                Text("去开启通知", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
             }
 
             is DownloadState.Saved -> {
@@ -383,7 +476,7 @@ fun DownloadStatusSection(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
-                        .background(SurfaceVariantDark)
+                        .background(colors.surfaceVariant)
                         .padding(horizontal = 12.dp, vertical = 8.dp)
                         .semantics {
                             liveRegion = LiveRegionMode.Polite
@@ -394,21 +487,21 @@ fun DownloadStatusSection(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             "已保存到相册 (Movies/VideoExtractor)",
-                            color = SuccessGreen,
+                            color = colors.primary,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
                         Text(
                             downloadState.displayName,
-                            color = TextMuted,
+                            color = colors.onSurfaceVariant,
                             fontSize = 11.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
                     TextButton(onClick = { onOpenSaved(downloadState.uriString) }) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = AccentSky, modifier = Modifier.size(16.dp))
-                        Text("打开", color = AccentSky)
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = colors.primary, modifier = Modifier.size(16.dp))
+                        Text("打开", color = colors.primary)
                     }
                 }
             }
@@ -418,7 +511,7 @@ fun DownloadStatusSection(
                 AccessibleStatusText(
                     text = downloadState.error,
                     liveRegionMode = LiveRegionMode.Assertive,
-                    color = ErrorCoral,
+                    color = colors.error,
                     fontSize = 12.sp,
                 )
             }
@@ -428,7 +521,7 @@ fun DownloadStatusSection(
                 AccessibleStatusText(
                     text = downloadState.message,
                     liveRegionMode = LiveRegionMode.Polite,
-                    color = WarningAmber,
+                    color = colors.tertiary,
                     fontSize = 12.sp,
                 )
             }

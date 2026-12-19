@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
+
+import anyio
 
 from .config import BROWSER_TIMEOUT, CN_OVERALL_TIMEOUT, ENGINE_TIMEOUT, OVERALL_TIMEOUT, SHARE_TIMEOUT
 from .cookies import current
 from .engines import load_engines
-from .network import blocked_result_url
+from .network import async_blocked_result_url
 from .redaction import redact_exception, redact_text
 from .resources import BROWSER_ADMISSION, EXTRACT_PROCESS_WORK, ResourceBusy
 from .urls import (
@@ -22,6 +25,7 @@ from .util import extract_url, hostname_of, is_blocked, is_public_platform_url, 
 log = logging.getLogger("video_extractor")
 
 _ENGINES = None
+_ENGINES_LOCK = threading.Lock()
 _OPAQUE_EGRESS_ENGINES = {"yt-dlp", "videofetch", "you-get", "lux", "webparser"}
 _RESOLVING_ENGINES = {"share-page", "douyin-browser", "xianyu"}
 
@@ -36,7 +40,9 @@ BROWSER_MIN_S = BROWSER_TIMEOUT
 def get_engines():
     global _ENGINES
     if _ENGINES is None:
-        _ENGINES = load_engines()
+        with _ENGINES_LOCK:
+            if _ENGINES is None:
+                _ENGINES = load_engines()
     return _ENGINES
 
 
@@ -103,23 +109,42 @@ async def _expand_share(url: str) -> str:
 
 
 async def _run_engine(engine, url: str, timeout: float) -> dict:
+    extract_async = getattr(engine, "extract_async", None)
+    if callable(extract_async):
+        async def _run_async() -> dict:
+            result = await extract_async(url)
+            if isinstance(result, dict) and result.get("ok") and result.get("_media_checked") is not True:
+                from .media_validation import validate_result_async
+
+                result = await validate_result_async(result)
+            return result
+
+        try:
+            return await asyncio.wait_for(_run_async(), timeout=timeout)
+        except ResourceBusy:
+            return {"ok": False, "error": "服务繁忙，请稍后重试", "busy": True}
+
     browser_lease = None
+    lease_handed_off = False
     try:
         if getattr(engine, "name", "") in {"douyin-browser", "xianyu"}:
             browser_lease = BROWSER_ADMISSION.try_acquire()
             if browser_lease is None:
                 raise ResourceBusy("浏览器解析正忙，请稍后重试")
+        run_kwargs = {"timeout": timeout, "cookie_opts": current()}
+        if browser_lease is not None:
+            run_kwargs["on_release"] = browser_lease.release
+            lease_handed_off = True
         return await EXTRACT_PROCESS_WORK.run(
             _extract_in_worker,
             engine,
             url,
-            timeout=timeout,
-            cookie_opts=current(),
+            **run_kwargs,
         )
     except ResourceBusy:
         return {"ok": False, "error": "服务繁忙，请稍后重试", "busy": True}
     finally:
-        if browser_lease is not None:
+        if browser_lease is not None and not lease_handed_off:
             browser_lease.release()
 
 
@@ -182,7 +207,7 @@ async def _race(
                             and discovered not in resolved_urls):
                         resolved_urls.append(discovered)
                 if result and result.get("ok"):
-                    violation = blocked_result_url(result)
+                    violation = await async_blocked_result_url(result)
                     if violation:
                         field, blocked = violation
                         winner = {
@@ -194,7 +219,8 @@ async def _race(
                             p.cancel()
                         pending.clear()
                         break
-                    winner = result
+                    winner = dict(result)
+                    winner["_url_policy_checked"] = True
                     for p in pending:
                         p.cancel()
                     pending.clear()
@@ -229,8 +255,12 @@ def _usable_resolution(original: str, resolved: str, candidate: str) -> bool:
     return False
 
 
+def _available_engines() -> list:
+    return [e for e in get_engines() if _is_available(e)]
+
+
 async def extract_media(url: str) -> dict:
-    engines = [e for e in get_engines() if _is_available(e)]
+    engines = await anyio.to_thread.run_sync(_available_engines)
     if not engines:
         return {"ok": False, "error": "没有可用的解析引擎"}
 

@@ -1,12 +1,27 @@
 package com.videoextractor.app.a11y
 
 import android.app.Application
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ApplicationProvider
+import com.videoextractor.app.core.AppUpdate
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
@@ -15,6 +30,8 @@ import com.videoextractor.app.ui.ExtractorViewModel
 import com.videoextractor.app.ui.MainScreen
 import com.videoextractor.app.ui.VideoExtractorTheme
 import org.junit.AfterClass
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.BeforeClass
 import org.junit.Rule
 import org.junit.Test
@@ -37,6 +54,23 @@ class MainScreenA11yTest {
         val app = ApplicationProvider.getApplicationContext<Application>()
         return ExtractorViewModel(app).apply {
             setStateForTesting(state)
+        }
+    }
+
+    private fun hasLiveRegion(mode: LiveRegionMode): SemanticsMatcher =
+        SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, mode)
+
+    private fun hasStateDescription(expected: String): SemanticsMatcher =
+        SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, expected)
+
+    private fun assertNotInsideLiveRegion(node: SemanticsNode) {
+        var current: SemanticsNode? = node
+        while (current != null) {
+            assertNull(
+                "Fallback button should not be a descendant of a liveRegion semantics node",
+                current.config.getOrNull(SemanticsProperties.LiveRegion),
+            )
+            current = current.parent
         }
     }
 
@@ -66,12 +100,12 @@ class MainScreenA11yTest {
         }
 
         // Initial input controls
-        composeRule.onNodeWithText("公开视频提取").assertIsDisplayed()
+        composeRule.onNodeWithText("视频提取").assertIsDisplayed()
         ComposeA11yTestHelper.assertEditableInputPresent(composeRule, flowId = "android-flow1")
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "粘贴", flowId = "android-flow1")
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "清空", flowId = "android-flow1")
+        composeRule.onNodeWithContentDescription("清空").assertIsDisplayed().assertHasClickAction()
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "提取视频", flowId = "android-flow1")
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "清除登录态", flowId = "android-flow1")
+        composeRule.onNodeWithContentDescription("更多操作").assertIsDisplayed()
         ComposeA11yTestHelper.auditTraversalAndHeadings(composeRule, flowId = "android-flow1", stateName = "initial")
 
         // Parsing in-progress state
@@ -84,8 +118,29 @@ class MainScreenA11yTest {
                 )
             )
         }
+        composeRule.onNodeWithContentDescription("视频解析进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("正在识别链接…"))
         composeRule.onNodeWithText("正在识别链接…").assertIsDisplayed()
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+            .assert(hasContentDescription("正在识别链接…"))
         ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow1", stateName = "parsing")
+
+        // Stage transition updates both progress stateDescription and mounted polite announcer
+        composeRule.runOnIdle {
+            vm.setStateForTesting(
+                ExtractorUiState(
+                    inputText = "https://example.invalid/video/123",
+                    isParsing = true,
+                    stageMessage = "正在获取视频流…",
+                )
+            )
+        }
+        composeRule.onNodeWithContentDescription("视频解析进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("正在获取视频流…"))
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+            .assert(hasContentDescription("正在获取视频流…"))
 
         // Failure state with browser fallback action
         composeRule.runOnIdle {
@@ -102,7 +157,8 @@ class MainScreenA11yTest {
         }
         composeRule.onNodeWithText("解析未成功").assertIsDisplayed()
         composeRule.onNodeWithText("离线示例解析失败").assertIsDisplayed()
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在内置浏览器打开嗅探", flowId = "android-flow1")
+        val failureFallback = ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在内置浏览器打开嗅探", flowId = "android-flow1")
+        assertNotInsideLiveRegion(failureFallback.fetchSemanticsNode())
         ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow1", stateName = "failure")
 
         // NeedsAuth state
@@ -118,7 +174,8 @@ class MainScreenA11yTest {
             )
         }
         composeRule.onNodeWithText("抖音 需要登录或风控验证").assertIsDisplayed()
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在内置浏览器打开", flowId = "android-flow1")
+        val authFallback = ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在内置浏览器打开", flowId = "android-flow1")
+        assertNotInsideLiveRegion(authFallback.fetchSemanticsNode())
 
         // Blocked state
         composeRule.runOnIdle {
@@ -130,6 +187,64 @@ class MainScreenA11yTest {
         }
         composeRule.onNodeWithText("不支持该平台").assertIsDisplayed()
         composeRule.onNodeWithText("不支持会员/DRM 平台").assertIsDisplayed()
+    }
+
+    @Test
+    fun flow1_shareAndPasteConfirmViaSnackbarWithoutStealingFocus() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = ExtractorViewModel(
+            application = app,
+            extractAction = { _, _ -> error("Should not auto-start extraction") },
+            observeDownloads = false,
+        )
+
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreen(viewModel = vm)
+            }
+        }
+
+        // Share intent confirmation without moving focus
+        composeRule.runOnIdle {
+            vm.onSharedTextReceived("  https://example.invalid/shared/1  ")
+        }
+        composeRule.waitForIdle()
+        assertEquals("https://example.invalid/shared/1", vm.state.value.inputText)
+        composeRule.onNodeWithText("已接收分享链接").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("视频、图片链接或分享口令").assertIsNotFocused()
+
+        // Clipboard paste confirmation
+        val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("url", "https://example.invalid/pasted/2"))
+        composeRule.onNodeWithText("粘贴").performClick()
+        composeRule.waitForIdle()
+        assertEquals("https://example.invalid/pasted/2", vm.state.value.inputText)
+        composeRule.onNodeWithText("已粘贴剪贴板内容").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("视频、图片链接或分享口令").assertIsNotFocused()
+    }
+
+    @Test
+    fun updateCheckIsReachableFromMainMenuAndShowsAvailableVersion() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val vm = ExtractorViewModel(
+            application = app,
+            extractAction = { _, _ -> error("Update checking should not start extraction") },
+            observeDownloads = false,
+            checkForUpdate = {
+                AppUpdate("1.3.3", "https://github.com/652036/video-extractor/releases/download/v1.3.3/video-extractor-android.apk")
+            },
+        )
+        composeRule.setContent {
+            VideoExtractorTheme { MainScreen(viewModel = vm) }
+        }
+
+        composeRule.onNodeWithContentDescription("更多操作").performClick()
+        composeRule.onNodeWithText("清除登录态").assertIsDisplayed()
+        composeRule.onNodeWithText("检查更新").performClick()
+        composeRule.onNodeWithText("可下载新版 v1.3.3。", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("下载更新").assertIsDisplayed()
+        composeRule.onNodeWithText("关闭").performClick()
+        composeRule.onNodeWithText("视频提取").assertIsDisplayed()
     }
 
     @Test
@@ -151,10 +266,13 @@ class MainScreenA11yTest {
         }
 
         // Metadata and on-demand preview trigger
+        composeRule.onNodeWithText("提取成功").assertIsDisplayed()
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+            .assert(hasContentDescription("提取成功，${video.platform}，${video.title}"))
         composeRule.onNodeWithText(video.title).assertIsDisplayed()
-        composeRule.onNodeWithText("演示平台").assertIsDisplayed()
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "点击在线预览", flowId = "android-flow2")
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "多线程保存到相册", flowId = "android-flow2")
+        composeRule.onNodeWithText("演示平台 · MP4", substring = true).assertIsDisplayed()
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在线播放", flowId = "android-flow2")
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "保存到相册", flowId = "android-flow2")
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "复制直链", flowId = "android-flow2")
         ComposeA11yTestHelper.auditTraversalAndHeadings(composeRule, flowId = "android-flow2", stateName = "preview-ready")
 
@@ -182,6 +300,9 @@ class MainScreenA11yTest {
 
     @Test
     fun flow3_downloadProgressCompletionAndFailureStatesExposeAccessibleStatus() {
+        // This flow asserts the enabled notification copy after MainScreen's first resume.
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        org.robolectric.Shadows.shadowOf(app).grantPermissions(android.Manifest.permission.POST_NOTIFICATIONS)
         val video = sampleVideo()
         val vm = createViewModel(
             ExtractorUiState(

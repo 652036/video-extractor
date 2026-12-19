@@ -20,7 +20,9 @@ import android.webkit.WebViewClient
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.videoextractor.app.core.BlockedUrlException
 import com.videoextractor.app.core.HttpClients
+import com.videoextractor.app.core.PublicOnlyDns
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
@@ -30,6 +32,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Dns
+import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -46,7 +50,15 @@ object SniffHelper {
         "avatar", "logo", "splash", "/ad_", "_ad_", "/ads/", "doubleclick", "googlesyndication",
     )
 
-    private val REDDIT_SILENT_DASH_MP4_RE = Regex("/dash_[^/]*\\.mp4$")
+    private val REDDIT_SILENT_TRACK_MP4_RE = Regex("/(?:dash|cmaf)_[^/]*\\.mp4$")
+    private val REDDIT_VARIANT_HLS_RE = Regex("/(?:hls|cmaf|dash)_[^/]*\\.m3u8$")
+
+    fun isRedditVariantHlsUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        if (!UrlUtils.hostMatches(UrlUtils.hostnameOf(url), "v.redd.it")) return false
+        val path = url.lowercase().substringBefore('?').substringBefore('#')
+        return REDDIT_VARIANT_HLS_RE.containsMatchIn(path)
+    }
 
     fun looksLikeMediaUrl(url: String?): Boolean {
         if (url == null || !UrlUtils.isHttpsUrl(url)) return false
@@ -54,7 +66,7 @@ object SniffHelper {
         if (REJECT_WORDS.any { low.contains(it) }) return false
         val path = low.substringBefore('?').substringBefore('#')
         if (UrlUtils.hostMatches(UrlUtils.hostnameOf(url), "v.redd.it") &&
-            REDDIT_SILENT_DASH_MP4_RE.containsMatchIn(path)
+            (REDDIT_SILENT_TRACK_MP4_RE.containsMatchIn(path) || REDDIT_VARIANT_HLS_RE.containsMatchIn(path))
         ) return false
         return low.contains(".mp4") ||
             low.contains(".m3u8") ||
@@ -126,6 +138,33 @@ object SniffHelper {
         UrlUtils.isDouyin(url) || UrlUtils.isKuaishou(url) || UrlUtils.isTikTok(url) ||
             UrlUtils.isXiaohongshu(url) || UrlUtils.isInstagram(url) || UrlUtils.isFacebook(url) ||
             UrlUtils.isXTwitter(url) || UrlUtils.isXianyu(url) || UrlUtils.isShareLinkUrl(url)
+
+    private fun isStructuredCapture(video: ExtractedVideo): Boolean =
+        video.engine.endsWith("router") || video.engine.endsWith("mtop")
+
+    private fun isRedditCapture(video: ExtractedVideo): Boolean =
+        UrlUtils.isReddit(video.pageUrl) ||
+            UrlUtils.hostMatches(UrlUtils.hostnameOf(video.directUrl), "v.redd.it") ||
+            video.platform.equals("Reddit", ignoreCase = true)
+
+    fun shouldReplaceCapturedVideo(
+        current: ExtractedVideo?,
+        candidate: ExtractedVideo,
+        candidateIsStructured: Boolean = isStructuredCapture(candidate),
+    ): Boolean {
+        if (current == null) return true
+        val currentIsStructured = isStructuredCapture(current)
+        if (currentIsStructured && !candidateIsStructured) return false
+        if (candidateIsStructured) return true
+        val currentIsManifest = current.isHls || current.isDash
+        val candidateIsManifest = candidate.isHls || candidate.isDash
+        if (isRedditCapture(current) && currentIsManifest &&
+            (!candidateIsManifest || isRedditVariantHlsUrl(candidate.directUrl))
+        ) {
+            return false
+        }
+        return true
+    }
 
     fun parseStructuredHtml(html: String, pageUrl: String): ExtractResult? = when {
         UrlUtils.isDouyin(pageUrl) -> DouyinExtractor.parseShareHtml(html, pageUrl)
@@ -278,6 +317,30 @@ object SniffHelper {
         if (url.isNullOrBlank()) return null
         if (UrlUtils.isNonPublicUrl(url)) return UrlUtils.NON_PUBLIC_HOST_ERROR
         return UrlUtils.checkBlocked(url)
+    }
+
+    /**
+     * Runs syntactic blocklist checks followed by [PublicOnlyDns] resolution.
+     * Must only be called off the Android main thread (e.g. `Dispatchers.IO`).
+     */
+    internal fun checkWebViewUrlBlockedWithDns(
+        url: String?,
+        dns: Dns = PublicOnlyDns(),
+    ): String? {
+        if (url.isNullOrBlank()) return null
+        checkWebViewUrlBlocked(url)?.let { return it }
+        if (!UrlUtils.isHttpsUrl(url)) return null
+        val host = UrlUtils.hostnameOf(url)
+        if (host.isBlank()) return UrlUtils.NON_PUBLIC_HOST_ERROR
+        val publicDns = if (dns is PublicOnlyDns) dns else PublicOnlyDns(dns)
+        return try {
+            publicDns.lookup(host)
+            null
+        } catch (blocked: BlockedUrlException) {
+            blocked.message ?: UrlUtils.NON_PUBLIC_HOST_ERROR
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     /**
@@ -509,7 +572,16 @@ internal class ScopedWebViewBridge(
     }
 }
 
-class WebViewSniffer(private val appContext: Context) {
+class WebViewSniffer internal constructor(
+    private val appContext: Context,
+    private val webViewDns: Dns? = null,
+    private val proxyClient: OkHttpClient? = null,
+) {
+    constructor(appContext: Context) : this(
+        appContext = appContext,
+        webViewDns = null,
+        proxyClient = null,
+    )
 
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun sniff(canonicalUrl: String, timeoutMs: Long = 18_000L): ExtractResult? {
@@ -522,6 +594,16 @@ class WebViewSniffer(private val appContext: Context) {
         } else SniffHelper.buildSniffTargetUrl(canonicalUrl)
         if (!UrlUtils.isHttpsUrl(targetUrl)) return null
         SniffHelper.checkWebViewUrlBlocked(targetUrl)?.let { return ExtractResult.Blocked(it) }
+        val dnsBlocked = withContext(Dispatchers.IO) {
+            val activeDns = webViewDns ?: (proxyClient ?: HttpClients.webViewProxy).dns
+            SniffHelper.checkWebViewUrlBlockedWithDns(canonicalUrl, activeDns)
+                ?: if (UrlUtils.hostnameOf(targetUrl) != UrlUtils.hostnameOf(canonicalUrl)) {
+                    SniffHelper.checkWebViewUrlBlockedWithDns(targetUrl, activeDns)
+                } else {
+                    null
+                }
+        }
+        if (dnsBlocked != null) return ExtractResult.Blocked(dnsBlocked)
         val platform = UrlUtils.platformOf(canonicalUrl)
         val deferred = CompletableDeferred<ExtractResult?>()
         var webView: WebView? = null
@@ -849,22 +931,30 @@ class WebViewSniffer(private val appContext: Context) {
                         request: WebResourceRequest?,
                     ): WebResourceResponse? {
                         val reqUrl = request?.url?.toString()
-                        val scheme = request?.url?.scheme?.lowercase().orEmpty()
-                        if (!reqUrl.isNullOrBlank()) {
-                            SniffHelper.checkWebViewUrlBlocked(reqUrl)?.let {
-                                if (!deferred.isCompleted) deferred.complete(ExtractResult.Blocked(it))
-                                view?.let { blockedView -> blockedView.post { blockedView.stopLoading() } }
-                                return SniffHelper.blockedWebResponse()
+                        val activeClient = proxyClient ?: HttpClients.webViewProxy
+                        val result = WebViewRequestProxy.interceptRequest(
+                            request = request,
+                            client = activeClient,
+                            dns = webViewDns ?: activeClient.dns,
+                        )
+                        return when (result) {
+                            is WebViewInterceptResult.Blocked -> {
+                                if (result.stopNavigation) {
+                                    if (!deferred.isCompleted) deferred.complete(ExtractResult.Blocked(result.reason))
+                                    view?.let { blockedView -> blockedView.post { blockedView.stopLoading() } }
+                                }
+                                result.toWebResourceResponse()
                             }
-                            if (scheme == "http") {
-                                return SniffHelper.blockedWebResponse()
+                            is WebViewInterceptResult.Proxied -> {
+                                if (!reqUrl.isNullOrBlank() && !deferred.isCompleted && SniffHelper.looksLikeMediaUrl(reqUrl)) {
+                                    val ref = request.requestHeaders?.get("Referer")
+                                    completeVideo(reqUrl, "webview-sniff", refererOverride = ref)
+                                }
+                                result.toWebResourceResponse()
                             }
-                            if (!deferred.isCompleted && SniffHelper.looksLikeMediaUrl(reqUrl)) {
-                                val ref = request.requestHeaders?.get("Referer")
-                                completeVideo(reqUrl, "webview-sniff", refererOverride = ref)
-                            }
+                            is WebViewInterceptResult.NetworkError -> result.toWebResourceResponse()
+                            WebViewInterceptResult.AllowNative -> null
                         }
-                        return super.shouldInterceptRequest(view, request)
                     }
                 }
 

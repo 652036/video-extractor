@@ -19,6 +19,7 @@ WCAG_22_TAGS: list[str] = [
     "wcag21a",
     "wcag21aa",
     "wcag22aa",
+    "best-practice",
 ]
 
 BASELINE_AXE_ALLOWLIST: dict[str, set[str]] = {}
@@ -285,21 +286,35 @@ def get_active_element_info(page: Page) -> dict[str, Any]:
     )
 
 
-def tab_until_selector(page: Page, selector: str, *, max_tabs: int = 30) -> tuple[bool, list[str]]:
-    """Press Tab up to max_tabs times until document.activeElement matches selector."""
+def tab_until_selector(
+    page: Page,
+    selector: str,
+    *,
+    max_tabs: int = 30,
+    within_selector: str | None = None,
+) -> tuple[bool, list[str]]:
+    """Press Tab up to max_tabs times until document.activeElement matches selector.
+
+    When within_selector is provided, immediately stops and returns (False, visited)
+    if focus hits BODY or leaves within_selector.
+    """
     visited: list[str] = []
     for _ in range(max_tabs):
         page.keyboard.press("Tab")
         info = page.evaluate(
-            """(sel) => {
+            """([sel, containerSel]) => {
                 const el = document.activeElement;
-                if (!el) return { matched: false, desc: "null" };
+                if (!el) return { matched: false, inContainer: false, desc: "null" };
                 const desc = el.tagName + (el.id ? "#" + el.id : "");
-                return { matched: el.matches(sel), desc };
+                const inContainer = !containerSel
+                    || (el !== document.body && Boolean(el.closest(containerSel)));
+                return { matched: el.matches(sel), inContainer, desc };
             }""",
-            selector,
+            [selector, within_selector],
         )
         visited.append(info["desc"])
+        if not info["inContainer"]:
+            return False, visited
         if info["matched"]:
             return True, visited
     return False, visited
@@ -355,3 +370,297 @@ def get_accessible_name(page: Page, selector: str) -> str:
         }""",
         selector,
     )
+
+
+def _srgb_channel_to_linear(channel: float) -> float:
+    c = max(0.0, min(255.0, channel)) / 255.0
+    if c <= 0.04045:
+        return c / 12.92
+    return ((c + 0.055) / 1.055) ** 2.4
+
+
+def _relative_luminance(rgb: tuple[float, float, float]) -> float:
+    r, g, b = rgb
+    return (
+        0.2126 * _srgb_channel_to_linear(r)
+        + 0.7152 * _srgb_channel_to_linear(g)
+        + 0.0722 * _srgb_channel_to_linear(b)
+    )
+
+
+def _contrast_ratio(
+    fg: tuple[float, float, float],
+    bg: tuple[float, float, float],
+) -> float:
+    l1 = _relative_luminance(fg)
+    l2 = _relative_luminance(bg)
+    lighter, darker = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def _composite_rgba(
+    fg: tuple[float, float, float, float],
+    bg: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    r, g, b, a = fg
+    alpha = max(0.0, min(1.0, a))
+    return (
+        r * alpha + bg[0] * (1.0 - alpha),
+        g * alpha + bg[1] * (1.0 - alpha),
+        b * alpha + bg[2] * (1.0 - alpha),
+    )
+
+
+def measure_control_border_contrast(
+    page: Page,
+    selectors: list[str],
+) -> list[dict[str, Any]]:
+    """Measure WCAG 1.4.11 computed border contrast for visible, enabled controls.
+
+    Hidden elements (including those inside closed <details>) and disabled controls
+    (disabled or aria-disabled="true") are returned with skipped=True.
+    Translucent ancestor backgrounds (such as --card over --bg) are composited
+    bottom-up so results stay consistent across Chromium and Firefox.
+    """
+    raw_items: list[dict[str, Any]] = page.evaluate(
+        """(sels) => {
+            function parseColor(value) {
+                if (!value || value === "transparent") return [0, 0, 0, 0];
+                const m = value.match(/rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:\\s*[,/]\\s*([\\d.]+%?))?\\s*\\)/i);
+                if (!m) return null;
+                let a = 1.0;
+                if (m[4] !== undefined) {
+                    a = m[4].endsWith("%") ? parseFloat(m[4]) / 100.0 : parseFloat(m[4]);
+                }
+                return [parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3]), a];
+            }
+
+            const bodyBg = parseColor(getComputedStyle(document.body).backgroundColor) || [11, 13, 18, 1];
+            const htmlBg = parseColor(getComputedStyle(document.documentElement).backgroundColor) || [0, 0, 0, 0];
+
+            return sels.map((sel) => {
+                const el = document.querySelector(sel);
+                if (!el) {
+                    return { selector: sel, skipped: true, reason: "missing" };
+                }
+                const style = getComputedStyle(el);
+                const rect = el.getBoundingClientRect();
+                const inClosedDetails = Boolean(el.closest("details:not([open])")) && !el.closest("summary");
+                const hidden = Boolean(el.closest("[hidden], [aria-hidden='true']")) ||
+                    inClosedDetails ||
+                    style.display === "none" ||
+                    style.visibility === "hidden" ||
+                    parseFloat(style.opacity || "1") === 0 ||
+                    rect.width <= 0 ||
+                    rect.height <= 0;
+                if (hidden) {
+                    return { selector: sel, skipped: true, reason: "hidden" };
+                }
+                const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true";
+                if (disabled) {
+                    return { selector: sel, skipped: true, reason: "disabled" };
+                }
+
+                const ancestorLayers = [];
+                let cur = el.parentElement;
+                while (cur && cur !== document.documentElement) {
+                    const bg = parseColor(getComputedStyle(cur).backgroundColor);
+                    if (bg && bg[3] > 0) {
+                        ancestorLayers.push(bg);
+                    }
+                    cur = cur.parentElement;
+                }
+                if (htmlBg[3] > 0) {
+                    ancestorLayers.push(htmlBg);
+                }
+
+                const borderWidth = parseFloat(style.borderTopWidth || "0") || 0;
+                const borderStyle = style.borderTopStyle || "none";
+                const borderColor = parseColor(style.borderTopColor);
+                const ownBg = parseColor(style.backgroundColor);
+
+                return {
+                    selector: sel,
+                    skipped: false,
+                    reason: null,
+                    borderWidth,
+                    borderStyle,
+                    borderColor,
+                    ownBg,
+                    bodyBg,
+                    ancestorLayers,
+                };
+            });
+        }""",
+        selectors,
+    )
+
+    results: list[dict[str, Any]] = []
+    for item in raw_items:
+        if item["skipped"]:
+            results.append(item)
+            continue
+
+        base_bg = (
+            float(item["bodyBg"][0]),
+            float(item["bodyBg"][1]),
+            float(item["bodyBg"][2]),
+        )
+        # Composite ancestor layers from outermost to innermost
+        outer_bg = base_bg
+        for layer in reversed(item["ancestorLayers"]):
+            outer_bg = _composite_rgba(
+                (float(layer[0]), float(layer[1]), float(layer[2]), float(layer[3])),
+                outer_bg,
+            )
+
+        own_bg_raw = item["ownBg"] or [0, 0, 0, 0]
+        inner_bg = _composite_rgba(
+            (float(own_bg_raw[0]), float(own_bg_raw[1]), float(own_bg_raw[2]), float(own_bg_raw[3])),
+            outer_bg,
+        )
+
+        border_raw = item["borderColor"]
+        if border_raw is None or item["borderWidth"] <= 0 or item["borderStyle"] == "none":
+            results.append(
+                {
+                    "selector": item["selector"],
+                    "skipped": False,
+                    "reason": "no_border",
+                    "contrast_ratio": 0.0,
+                    "outer_contrast": 0.0,
+                    "inner_contrast": 0.0,
+                }
+            )
+            continue
+
+        border_rgb = _composite_rgba(
+            (float(border_raw[0]), float(border_raw[1]), float(border_raw[2]), float(border_raw[3])),
+            outer_bg,
+        )
+        outer_contrast = _contrast_ratio(border_rgb, outer_bg)
+        inner_contrast = _contrast_ratio(border_rgb, inner_bg)
+        results.append(
+            {
+                "selector": item["selector"],
+                "skipped": False,
+                "reason": None,
+                "contrast_ratio": min(outer_contrast, inner_contrast),
+                "outer_contrast": outer_contrast,
+                "inner_contrast": inner_contrast,
+                "border_rgb": tuple(round(c, 1) for c in border_rgb),
+                "outer_bg": tuple(round(c, 1) for c in outer_bg),
+                "inner_bg": tuple(round(c, 1) for c in inner_bg),
+            }
+        )
+    return results
+
+
+def assert_control_border_contrast(
+    page: Page,
+    selectors: list[str],
+    *,
+    min_ratio: float = 3.0,
+) -> list[dict[str, Any]]:
+    """Assert that all visible, enabled controls meet the WCAG 1.4.11 border contrast minimum."""
+    measurements = measure_control_border_contrast(page, selectors)
+    failures: list[str] = []
+    for m in measurements:
+        if m["skipped"]:
+            continue
+        if m["contrast_ratio"] < min_ratio:
+            failures.append(
+                f"  - {m['selector']}: {m['contrast_ratio']:.2f}:1 < {min_ratio:.1f}:1 "
+                f"(outer={m['outer_contrast']:.2f}:1, inner={m['inner_contrast']:.2f}:1)"
+            )
+    if failures:
+        raise AssertionError(
+            "Control border contrast below WCAG 1.4.11 minimum:\n" + "\n".join(failures)
+        )
+    return measurements
+
+
+def measure_reflow_bounds(
+    page: Page,
+    selectors: list[str] | None = None,
+) -> dict[str, Any]:
+    """Measure viewport scroll width and bounding boxes of visible containers for WCAG 1.4.10 Reflow."""
+    target_selectors = list(selectors or [])
+    return page.evaluate(
+        """(sels) => {
+            const innerWidth = window.innerWidth;
+            const docEl = document.documentElement;
+            const containers = sels.map((sel) => {
+                const el = document.querySelector(sel);
+                if (!el) {
+                    return { selector: sel, skipped: true, reason: "missing" };
+                }
+                const style = getComputedStyle(el);
+                const rect = el.getBoundingClientRect();
+                const hidden = Boolean(el.closest("[hidden], [aria-hidden='true']")) ||
+                    style.display === "none" ||
+                    style.visibility === "hidden" ||
+                    rect.width <= 0 ||
+                    rect.height <= 0;
+                if (hidden) {
+                    return { selector: sel, skipped: true, reason: "hidden" };
+                }
+                return {
+                    selector: sel,
+                    skipped: false,
+                    reason: null,
+                    left: rect.left,
+                    right: rect.right,
+                    width: rect.width,
+                    scrollWidth: el.scrollWidth,
+                    clientWidth: el.clientWidth,
+                    overflowX: style.overflowX,
+                    textOverflow: style.textOverflow,
+                };
+            });
+            return {
+                innerWidth,
+                docScrollWidth: docEl.scrollWidth,
+                docClientWidth: docEl.clientWidth,
+                bodyScrollWidth: document.body.scrollWidth,
+                containers,
+            };
+        }""",
+        target_selectors,
+    )
+
+
+def assert_no_horizontal_overflow(
+    page: Page,
+    selectors: list[str] | None = None,
+    *,
+    tolerance_px: float = 1.0,
+) -> dict[str, Any]:
+    """Assert WCAG 1.4.10 reflow: no document horizontal overflow and containers stay within viewport."""
+    metrics = measure_reflow_bounds(page, selectors)
+    failures: list[str] = []
+    inner_width = metrics["innerWidth"]
+    doc_scroll_width = metrics["docScrollWidth"]
+    if doc_scroll_width > inner_width:
+        failures.append(
+            f"  - documentElement.scrollWidth ({doc_scroll_width}px) > window.innerWidth ({inner_width}px)"
+        )
+    for item in metrics["containers"]:
+        if item["skipped"]:
+            continue
+        sel = item["selector"]
+        if item["left"] < -tolerance_px or item["right"] > inner_width + tolerance_px:
+            failures.append(
+                f"  - {sel} bounds [{item['left']:.1f}, {item['right']:.1f}] exceed viewport [0, {inner_width}]"
+            )
+        if item["scrollWidth"] > item["clientWidth"] + tolerance_px:
+            failures.append(
+                f"  - {sel} scrollWidth ({item['scrollWidth']}px) > clientWidth ({item['clientWidth']}px)"
+            )
+    if failures:
+        raise AssertionError(
+            "Horizontal overflow detected (WCAG 1.4.10 Reflow):\n" + "\n".join(failures)
+        )
+    return metrics
+
+

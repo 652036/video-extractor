@@ -108,6 +108,13 @@ def test_static_html_accessibility_markup():
     assert parsed.by_id["dlReparse"][0] == "button"
     assert parsed.by_id["dlRetry"][0] == "button"
 
+    # DOM order inside #result: heading precedes preview controls, which precede download actions
+    ordered_ids = [attrs["id"] for _, attrs in parsed.tags if attrs.get("id")]
+    assert ordered_ids.index("title") < ordered_ids.index("togglePreview")
+    assert ordered_ids.index("togglePreview") < ordered_ids.index("preview")
+    assert ordered_ids.index("preview") < ordered_ids.index("dl")
+    assert ordered_ids.index("dl") < ordered_ids.index("copyDirect")
+
 
 def test_static_css_hidden_focus_and_contrast_tokens():
     css = STYLES_CSS.read_text(encoding="utf-8")
@@ -117,8 +124,11 @@ def test_static_css_hidden_focus_and_contrast_tokens():
     assert "video#preview:focus-visible" in css
     assert "button[aria-disabled=\"true\"]" in css
     assert "textarea[aria-invalid=\"true\"]" in css
+    assert re.search(r"textarea::placeholder\s*\{[^}]*color:\s*var\(--muted\)[^}]*opacity:\s*1", css)
     assert re.search(r"\.engines\s+li\.off\s*\{[^}]*color:\s*var\(--muted\)[^}]*border-style:\s*dashed", css)
     assert "#64748b" not in css
+    assert "minmax(0, 1fr)" in css
+    assert "overflow-wrap: anywhere" in css
 
 
 def test_index_route_serves_updated_html():
@@ -196,7 +206,7 @@ def test_stale_download_prepare_cannot_download_after_reparse(page, live_server_
 
     page.locator("#url").focus()
     page.evaluate("window.waiting[1]()")
-    page.wait_for_function("window.saved.length === 1")
+    page.wait_for_function("() => window.saved.length === 1")
     assert page.evaluate("window.saved") == ["/api/download?job=new_job_2"]
     playwright_sync.expect(page.locator("#url")).to_be_focused()
 
@@ -246,7 +256,7 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
     assert initial["offStyle"]["color"] == "rgb(147, 160, 184)"  # #93a0b8
     assert initial["offStyle"]["borderStyle"] == "dashed"
 
-    # Verify Tab traversal on initial load visits only #url, summary, #clear, #paste, #parse
+    # Verify Tab traversal on initial load visits only #url, summary, #clear, #paste, #parse, #parseImages
     visited = []
     for _ in range(10):
         page.keyboard.press("Tab")
@@ -260,7 +270,7 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
         if active == "BODY" or (visited and active == visited[0]):
             break
         visited.append(active)
-    assert visited == ["#url", "summary", "#clear", "#paste", "#parse"]
+    assert visited == ["#url", "summary", "#clear", "#paste", "#parse", "#parseImages"]
 
     # 2. Empty submit sets aria-invalid & aria-describedby, moves focus to #url, announces in role="alert"
     page.locator("#parse").focus()
@@ -286,19 +296,10 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
     assert page.locator("#url").get_attribute("aria-describedby") is None
 
     # 3. Parse flow: keeps focus on #parse while in-flight, moves focus to #title on success
-    # Return a minimal MP4 header with 206 Partial Content so Chromium does not trigger onerror
-    minimal_mp4_chunk = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64
+    # Use decodable media so focus assertions never race a spontaneous decoder error.
     page.route(
         "**/api/preview*",
-        lambda route: route.fulfill(
-            status=206,
-            headers={
-                "Content-Type": "video/mp4",
-                "Content-Range": f"bytes 0-{len(minimal_mp4_chunk) - 1}/1048576",
-                "Accept-Ranges": "bytes",
-            },
-            body=minimal_mp4_chunk,
-        ),
+        lambda route: route.fulfill(path=ROOT / "tests" / "fixtures" / "sample.webm", content_type="video/webm"),
     )
     page.evaluate(
         """() => {
@@ -375,8 +376,15 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
     assert after_parse["toggleText"] == "收起预览"
     assert after_parse["dlTag"] == "BUTTON"
 
-    # 4. Keyboard toggle collapse/expand preview keeps focus on #togglePreview and restores #thumb
-    page.locator("#togglePreview").focus()
+    # 4. Forward Tab from #title reaches #togglePreview without wrapping, and collapsing moves Tab to #dl
+    from tests.a11y_helpers import tab_until_selector
+
+    reached_toggle, toggle_path = tab_until_selector(
+        page, "#togglePreview", max_tabs=5, within_selector="#result",
+    )
+    assert reached_toggle, f"Expected forward Tab from #title to #togglePreview inside #result: {toggle_path}"
+    assert toggle_path == ["BUTTON#togglePreview"]
+
     page.keyboard.press("Enter")
     collapsed = page.evaluate(
         """() => ({
@@ -393,6 +401,14 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
     assert collapsed["expanded"] == "false"
     assert collapsed["text"] == "展开预览"
 
+    # With preview collapsed, Tab moves directly from #togglePreview to #dl
+    reached_dl_collapsed, dl_collapsed_path = tab_until_selector(
+        page, "#dl", max_tabs=3, within_selector="#result",
+    )
+    assert reached_dl_collapsed, f"Expected Tab from collapsed #togglePreview to reach #dl: {dl_collapsed_path}"
+    assert dl_collapsed_path == ["BUTTON#dl"]
+
+    page.locator("#togglePreview").focus()
     page.keyboard.press("Space")
     expanded = page.evaluate(
         """() => ({
@@ -408,6 +424,21 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
     assert expanded["thumbHidden"] is True
     assert expanded["expanded"] == "true"
     assert expanded["text"] == "收起预览"
+
+    # With preview expanded, forward Tab visits #preview -> #dl -> #copyDirect without leaving #result
+    reached_preview, preview_path = tab_until_selector(
+        page, "#preview", max_tabs=5, within_selector="#result",
+    )
+    assert reached_preview, f"Expected Tab from #togglePreview to reach #preview inside #result: {preview_path}"
+    reached_dl, dl_path = tab_until_selector(
+        page, "#dl", max_tabs=15, within_selector="#result",
+    )
+    assert reached_dl, f"Expected Tab from #preview to reach #dl inside #result: {dl_path}"
+    reached_copy, copy_path = tab_until_selector(
+        page, "#copyDirect", max_tabs=5, within_selector="#result",
+    )
+    assert reached_copy, f"Expected Tab from #dl to reach #copyDirect inside #result: {copy_path}"
+    assert copy_path == ["BUTTON#copyDirect"]
 
     # 5. Download prepare 404 error stays on / and moves focus to #dlReparse
     page.route(
@@ -485,3 +516,429 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
     assert dl_ok["activeId"] == "dl"
     assert "准备完成" in dl_ok["statusText"]
     assert dl_ok["errorText"] == ""
+
+
+@pytest.mark.web_a11y
+def test_unavailable_preview_reveals_result_before_live_hint_and_cancels_stale_reparse(
+    page,
+    live_server_url: str,
+):
+    from tests.a11y_helpers import get_live_region_attributes
+
+    page.route("**/api/health", lambda route: route.fulfill(json={"engines": []}))
+    page.route(
+        "**/api/parse",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "ok": True,
+                    "title": "无预览分片视频",
+                    "ext": "mp4",
+                    "filesize": 1024000,
+                    "thumbnail": None,
+                    "extractor": "yt-dlp",
+                    "platform": "bilibili.com",
+                    "preview_available": False,
+                    "media_warning": "当前格式需要分片合并",
+                    "media_verification": "manifest",
+                    "job": "job_nopreview_1",
+                }
+            ),
+        ),
+    )
+
+    page.goto(live_server_url, wait_until="networkidle")
+
+    # Record the exact order of #result becoming visible vs #previewHint text mutating
+    page.evaluate(
+        """() => {
+            window.__a11yEvents = [];
+            const resultEl = document.getElementById("result");
+            const hintEl = document.getElementById("previewHint");
+            new MutationObserver(() => {
+                if (!resultEl.hidden) {
+                    window.__a11yEvents.push({
+                        kind: "result-visible",
+                        hintText: hintEl.textContent,
+                    });
+                }
+            }).observe(resultEl, { attributes: true, attributeFilter: ["hidden"] });
+            new MutationObserver(() => {
+                const text = (hintEl.textContent || "").trim();
+                if (text) {
+                    window.__a11yEvents.push({
+                        kind: "preview-hint-text",
+                        resultHidden: resultEl.hidden,
+                        hintText: text,
+                    });
+                }
+            }).observe(hintEl, { childList: true, characterData: true, subtree: true });
+        }"""
+    )
+
+    page.locator("#url").fill("https://www.bilibili.com/video/BV1test")
+    page.locator("#parse").click()
+    page.wait_for_function("() => document.getElementById('previewHint').textContent.trim().length > 0")
+
+    events = page.evaluate("() => window.__a11yEvents")
+    kinds = [e["kind"] for e in events]
+    assert "result-visible" in kinds and "preview-hint-text" in kinds, f"Unexpected events: {events}"
+    assert kinds.index("result-visible") < kinds.index("preview-hint-text"), (
+        f"#result must become visible before #previewHint mutates: {events}"
+    )
+    reveal_event = next(e for e in events if e["kind"] == "result-visible")
+    hint_event = next(e for e in events if e["kind"] == "preview-hint-text")
+    assert reveal_event["hintText"] == ""
+    assert hint_event["resultHidden"] is False
+
+    assert page.evaluate("() => document.activeElement.id") == "title"
+    live_info = get_live_region_attributes(page, "#previewHint")
+    assert live_info["isLive"] is True
+    assert live_info["hidden"] is False
+    assert live_info["role"] == "status"
+    assert live_info["ariaLive"] == "polite"
+    assert live_info["ariaAtomic"] == "true"
+    assert "当前格式需要分片合并" in live_info["text"]
+
+    # Rapid re-parse while a deferred #previewHint frame is pending must not leak the stale warning
+    page.unroute("**/api/parse")
+    parse_responses = [
+        {
+            "ok": True,
+            "title": "旧解析视频",
+            "ext": "mp4",
+            "filesize": 1024,
+            "extractor": "yt-dlp",
+            "platform": "demo",
+            "preview_available": False,
+            "media_warning": "旧解析提示不应泄漏",
+            "job": "job_stale_1",
+        },
+        {
+            "ok": True,
+            "title": "新解析视频",
+            "ext": "mp4",
+            "filesize": 2048,
+            "extractor": "share-page",
+            "platform": "demo",
+            "preview_url": "/api/preview?job=job_fresh_2",
+            "preview_available": True,
+            "job": "job_fresh_2",
+        },
+    ]
+
+    def next_parse_response(route):
+        payload = parse_responses.pop(0)
+        route.fulfill(status=200, content_type="application/json", body=json.dumps(payload))
+
+    page.route("**/api/parse", next_parse_response)
+    page.route(
+        "**/api/preview*",
+        lambda route: route.fulfill(path=ROOT / "tests" / "fixtures" / "sample.webm", content_type="video/webm"),
+    )
+
+    # Queue rAF callbacks manually so we can trigger the second parse before the first rAF fires
+    page.evaluate(
+        """() => {
+            window.__pendingRafs = [];
+            window.__origRaf = window.requestAnimationFrame.bind(window);
+            window.requestAnimationFrame = (cb) => {
+                window.__pendingRafs.push(cb);
+                return window.__pendingRafs.length;
+            };
+        }"""
+    )
+
+    page.locator("#url").fill("https://example.com/video/stale")
+    page.locator("#parse").click()
+    page.wait_for_function("() => document.getElementById('title').textContent === '旧解析视频'")
+    assert page.evaluate("() => window.__pendingRafs.length") >= 1
+    assert page.locator("#previewHint").text_content() == ""
+
+    # Immediately trigger the second parse before flushing the pending rAF from the first parse
+    page.locator("#url").fill("https://example.com/video/fresh")
+    page.locator("#parse").click()
+    page.wait_for_function("() => document.getElementById('title').textContent === '新解析视频'")
+
+    # Flush all queued rAF callbacks (including the stale one from the first parse)
+    page.evaluate(
+        """() => {
+            const cbs = window.__pendingRafs.splice(0);
+            for (const cb of cbs) cb(performance.now());
+            window.requestAnimationFrame = window.__origRaf;
+        }"""
+    )
+
+    assert page.locator("#title").text_content() == "新解析视频"
+    assert page.locator("#previewHint").text_content() == ""
+
+
+@pytest.mark.web_a11y
+def test_preview_error_relocates_focus_without_stealing_elsewhere(page, live_server_url: str):
+    page.route("**/api/health", lambda route: route.fulfill(json={"engines": []}))
+
+    page.route(
+        "**/api/preview*",
+        lambda route: route.fulfill(path=ROOT / "tests" / "fixtures" / "sample.webm", content_type="video/webm"),
+    )
+
+    thumb_uri = (
+        "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='88'%3E"
+        "%3Crect width='140' height='88' fill='%231e293b'/%3E%3C/svg%3E"
+    )
+    parse_seq = {"n": 0}
+
+    def fulfill_parse(route):
+        parse_seq["n"] += 1
+        job = f"job_preview_err_{parse_seq['n']}"
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "ok": True,
+                    "title": f"预览出错视频 {parse_seq['n']}",
+                    "ext": "mp4",
+                    "filesize": 1024000,
+                    "thumbnail": thumb_uri,
+                    "extractor": "share-page",
+                    "platform": "douyin.com",
+                    "preview_url": f"/api/preview?job={job}",
+                    "preview_available": True,
+                    "media_verification": "header",
+                    "job": job,
+                }
+            ),
+        )
+
+    page.route("**/api/parse", fulfill_parse)
+    page.goto(live_server_url, wait_until="networkidle")
+
+    def run_parse(idx: int) -> None:
+        page.locator("#url").fill(f"https://www.douyin.com/video/9000{idx}")
+        page.locator("#parse").click()
+        page.wait_for_function(
+            "expected => document.getElementById('title').textContent === expected && !document.getElementById('preview').hidden",
+            arg=f"预览出错视频 {idx}",
+        )
+
+    # 1. Focus on #togglePreview moves to #dl when preview errors
+    run_parse(1)
+    page.locator("#togglePreview").focus()
+    assert page.evaluate("() => document.activeElement.id") == "togglePreview"
+    page.evaluate("() => document.getElementById('preview').dispatchEvent(new Event('error'))")
+    after_toggle_err = page.evaluate(
+        """() => ({
+            activeId: document.activeElement.id,
+            previewHidden: document.getElementById("preview").hidden,
+            toggleHidden: document.getElementById("togglePreview").hidden,
+            thumbHidden: document.getElementById("thumb").hidden,
+            hintText: document.getElementById("previewHint").textContent,
+        })"""
+    )
+    assert after_toggle_err["activeId"] == "dl"
+    assert after_toggle_err["previewHidden"] is True
+    assert after_toggle_err["toggleHidden"] is True
+    assert after_toggle_err["thumbHidden"] is False
+    assert "无法预览" in after_toggle_err["hintText"]
+
+    # 2. Focus on #preview moves to #dl when preview errors
+    run_parse(2)
+    page.locator("#preview").focus()
+    assert page.evaluate("() => document.activeElement.id") == "preview"
+    page.evaluate("() => document.getElementById('preview').dispatchEvent(new Event('error'))")
+    assert page.evaluate("() => document.activeElement.id") == "dl"
+
+    # 3. Fallback to #title when #dl is hidden
+    run_parse(3)
+    page.evaluate("() => { document.getElementById('dl').hidden = true; }")
+    page.locator("#togglePreview").focus()
+    page.evaluate("() => document.getElementById('preview').dispatchEvent(new Event('error'))")
+    assert page.evaluate("() => document.activeElement.id") == "title"
+    page.evaluate("() => { document.getElementById('dl').hidden = false; }")
+
+    # 4. Do not steal focus when activeElement is outside #preview and #togglePreview
+    run_parse(4)
+    page.locator("#url").focus()
+    assert page.evaluate("() => document.activeElement.id") == "url"
+    page.evaluate("() => document.getElementById('preview').dispatchEvent(new Event('error'))")
+    assert page.evaluate("() => document.activeElement.id") == "url"
+
+    # 5. Do not relocate focus when #result is already hidden
+    run_parse(5)
+    page.locator("#togglePreview").focus()
+    page.evaluate(
+        """() => {
+            document.getElementById("result").hidden = true;
+            document.getElementById("preview").dispatchEvent(new Event("error"));
+        }"""
+    )
+    assert page.evaluate("() => document.activeElement.id") not in {"dl", "title"}
+
+
+@pytest.mark.web_a11y
+def test_paste_button_announces_all_clipboard_outcomes(page, live_server_url: str):
+    page.route("**/api/health", lambda route: route.fulfill(json={"engines": []}))
+    page.goto(live_server_url, wait_until="networkidle")
+
+    # 1. Non-empty clipboard populates #url and announces ok status in #status
+    page.evaluate(
+        """() => {
+            Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: {
+                    readText: () => Promise.resolve("https://v.douyin.com/clip123/"),
+                },
+            });
+        }"""
+    )
+    page.locator("#paste").click()
+    page.wait_for_function("() => document.getElementById('status').textContent === '已粘贴剪贴板内容'")
+    ok_state = page.evaluate(
+        """() => ({
+            urlValue: document.getElementById("url").value,
+            statusClass: document.getElementById("status").className,
+            statusText: document.getElementById("status").textContent,
+            errorText: document.getElementById("statusError").textContent,
+        })"""
+    )
+    assert ok_state["urlValue"] == "https://v.douyin.com/clip123/"
+    assert ok_state["statusClass"] == "status ok"
+    assert ok_state["statusText"] == "已粘贴剪贴板内容"
+    assert ok_state["errorText"] == ""
+
+    # 2. Empty/whitespace clipboard preserves existing #url input and announces info status
+    page.evaluate(
+        """() => {
+            Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: {
+                    readText: () => Promise.resolve("   \\n\\t  "),
+                },
+            });
+        }"""
+    )
+    page.locator("#paste").click()
+    page.wait_for_function("() => document.getElementById('status').textContent === '剪贴板为空'")
+    empty_state = page.evaluate(
+        """() => ({
+            urlValue: document.getElementById("url").value,
+            statusClass: document.getElementById("status").className,
+            statusText: document.getElementById("status").textContent,
+            errorText: document.getElementById("statusError").textContent,
+        })"""
+    )
+    assert empty_state["urlValue"] == "https://v.douyin.com/clip123/"
+    assert empty_state["statusClass"] == "status"
+    assert empty_state["statusText"] == "剪贴板为空"
+    assert empty_state["errorText"] == ""
+
+    # 3. Permission denial announces assertive error in #statusError and focuses #url
+    page.evaluate(
+        """() => {
+            Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: {
+                    readText: () => Promise.reject(new DOMException("Permission denied", "NotAllowedError")),
+                },
+            });
+        }"""
+    )
+    page.locator("#paste").focus()
+    page.locator("#paste").click()
+    page.wait_for_function("() => document.getElementById('statusError').textContent === '无法读取剪贴板，请手动粘贴'")
+    err_state = page.evaluate(
+        """() => ({
+            activeId: document.activeElement.id,
+            statusText: document.getElementById("status").textContent,
+            errorText: document.getElementById("statusError").textContent,
+            errorRole: document.getElementById("statusError").getAttribute("role"),
+        })"""
+    )
+    assert err_state["activeId"] == "url"
+    assert err_state["statusText"] == ""
+    assert err_state["errorText"] == "无法读取剪贴板，请手动粘贴"
+    assert err_state["errorRole"] == "alert"
+
+    # 4. Missing navigator.clipboard (non-secure context) uses the same fallback
+    page.evaluate(
+        """() => {
+            Object.defineProperty(navigator, "clipboard", {
+                configurable: true,
+                value: undefined,
+            });
+            document.getElementById("statusError").textContent = "";
+        }"""
+    )
+    page.locator("#paste").focus()
+    page.locator("#paste").click()
+    page.wait_for_function("() => document.getElementById('statusError').textContent === '无法读取剪贴板，请手动粘贴'")
+    assert page.evaluate("() => document.activeElement.id") == "url"
+
+
+@pytest.mark.web_a11y
+def test_url_placeholder_computed_contrast_meets_wcag_aa(page, live_server_url: str):
+    from tests.a11y_helpers import _contrast_ratio
+
+    page.route("**/api/health", lambda route: route.fulfill(json={"engines": []}))
+    page.goto(live_server_url, wait_until="networkidle")
+
+    styles = page.evaluate(
+        """() => {
+            const el = document.getElementById("url");
+            const bg = getComputedStyle(el).backgroundColor;
+            const ph = getComputedStyle(el, "::placeholder");
+            return {
+                bg,
+                color: ph.color,
+                opacity: ph.opacity,
+            };
+        }"""
+    )
+    assert styles["color"] == "rgb(147, 160, 184)"
+    assert styles["opacity"] == "1"
+
+    def parse_rgb(value: str) -> tuple[float, float, float]:
+        match = re.match(r"rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)", value)
+        assert match, f"Unexpected CSS color: {value}"
+        return (float(match.group(1)), float(match.group(2)), float(match.group(3)))
+
+    ratio = _contrast_ratio(parse_rgb(styles["color"]), parse_rgb(styles["bg"]))
+    assert ratio >= 7.0, f"Expected placeholder contrast >= 7.0:1, got {ratio:.2f}:1 ({styles})"
+
+
+@pytest.mark.web_a11y
+def test_image_gallery_download(page, live_server_url, monkeypatch):
+    """Use the real FastAPI image endpoints; mock only the upstream post and files."""
+    import httpx
+    from playwright.sync_api import expect
+    from app import network
+    from tests.test_images import PNG, POST, use_transport
+
+    def upstream(request):
+        if str(request.url) == POST:
+            return httpx.Response(200, html='<article><img src="/one"><img src="/two"></article>')
+        return httpx.Response(200, content=PNG, headers={"Content-Type": "image/png"})
+
+    monkeypatch.setattr(network, "resolve_allowed_ips", lambda *args, **kwargs: ["93.184.216.34"])
+    use_transport(monkeypatch, upstream)
+    page.route("**/api/health", lambda route: route.fulfill(json={"engines": []}))
+    page.set_viewport_size({"width": 320, "height": 640})
+    page.goto(live_server_url)
+    page.locator("#url").fill(POST)
+    page.locator("#parseImages").press("Enter")
+    expect(page.locator("#galleryTitle")).to_be_focused()
+    expect(page.locator("#imageView")).to_be_visible()
+    expect(page.locator("#imageStatus")).to_contain_text("第 1 / 2 张")
+    page.locator("#imageNext").press("Enter")
+    expect(page.locator("#imageStatus")).to_contain_text("第 2 / 2 张 · PNG")
+    assert not page.evaluate("document.documentElement.scrollWidth > innerWidth")
+    with page.expect_download() as saved:
+        page.locator("#imageSave").click()
+    assert saved.value.suggested_filename == "image-02.png"
+    assert saved.value.path().read_bytes() == PNG
+    page.locator("#url").fill("")
+    page.locator("#parse").click()
+    expect(page.locator("#gallery")).to_be_hidden()
