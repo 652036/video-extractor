@@ -108,7 +108,7 @@ internal object WebViewRequestProxy {
         client: OkHttpClient = HttpClients.webViewProxy,
         dns: Dns = client.dns,
         maxBodyBytes: Long = MAX_PROXIED_BODY_BYTES,
-        cookieReader: (String) -> String? = HttpClients::readWebViewCookiesFreshFor,
+        cookieReader: (String) -> String? = HttpClients::webViewCookiesFor,
         cookieWriter: (String, List<String>) -> Unit = HttpClients::writeWebViewSetCookies,
     ): WebViewInterceptResult {
         val url = request?.url?.toString()
@@ -139,7 +139,7 @@ internal object WebViewRequestProxy {
         client: OkHttpClient = HttpClients.webViewProxy,
         dns: Dns = client.dns,
         maxBodyBytes: Long = MAX_PROXIED_BODY_BYTES,
-        cookieReader: (String) -> String? = HttpClients::readWebViewCookiesFreshFor,
+        cookieReader: (String) -> String? = HttpClients::webViewCookiesFor,
         cookieWriter: (String, List<String>) -> Unit = HttpClients::writeWebViewSetCookies,
     ): WebViewInterceptResult {
         if (url.isNullOrBlank()) {
@@ -185,7 +185,11 @@ internal object WebViewRequestProxy {
         }
 
         if (!isProxyableMethod) {
+            HttpClients.invalidateCookieCache()
             return WebViewInterceptResult.AllowNative
+        }
+        if (isForMainFrame) {
+            HttpClients.invalidateCookieCache()
         }
 
         val requestBuilder = try {
