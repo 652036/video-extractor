@@ -8,9 +8,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.FlowRowScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -354,25 +351,6 @@ fun AccessibleActionBanner(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-fun MergedChipGroup(
-    contentDescription: String,
-    modifier: Modifier = Modifier,
-    horizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(6.dp),
-    verticalArrangement: Arrangement.Vertical = Arrangement.spacedBy(6.dp),
-    content: @Composable FlowRowScope.() -> Unit,
-) {
-    FlowRow(
-        modifier = modifier.clearAndSetSemantics {
-            this.contentDescription = contentDescription
-        },
-        horizontalArrangement = horizontalArrangement,
-        verticalArrangement = verticalArrangement,
-        content = content,
-    )
-}
-
 @Composable
 fun StatusCard(
     title: String,
@@ -465,16 +443,12 @@ fun DownloadStatusSection(
                         trackColor = colors.surfaceVariant,
                     )
                 }
+                // Dedicated milestone-throttled live region; raw speed/bytes text below stays out of liveRegion.
+                MountedLiveAnnouncer(
+                    announcement = milestoneAnnouncement,
+                    liveRegionMode = LiveRegionMode.Polite,
+                )
                 Spacer(modifier = Modifier.height(6.dp))
-                if (milestoneAnnouncement.isNotBlank()) {
-                    AccessibleStatusText(
-                        text = milestoneAnnouncement,
-                        liveRegionMode = LiveRegionMode.Polite,
-                        color = colors.primary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
                 val pctText = if (downloadState.progress >= 0f) "${(downloadState.progress * 100).toInt()}%" else ""
                 val speedText = if (downloadState.speedBytesPerSec > 0L) " · ${formatSpeed(downloadState.speedBytesPerSec)}" else ""
                 val sizeText = if (downloadState.totalBytes > 0L) {
@@ -487,7 +461,6 @@ fun DownloadStatusSection(
                     color = colors.primary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(top = 2.dp),
                 )
                 if (notificationsEnabled) {
                     Text(

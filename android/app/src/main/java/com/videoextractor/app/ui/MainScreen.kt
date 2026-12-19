@@ -65,6 +65,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -581,12 +582,14 @@ internal fun ResultSuccessCard(
     }
     val openPreviewFocusRequester = remember { FocusRequester() }
     val closePreviewFocusRequester = remember { FocusRequester() }
-    var pendingPreviewFocusMove by remember(video.directUrl) { mutableStateOf(false) }
+    var previewFocusRequestId by remember(video.directUrl) { mutableIntStateOf(0) }
+    var expectedPreviewEnabled by remember(video.directUrl) { mutableStateOf<Boolean?>(null) }
 
-    LaunchedEffect(previewEnabled) {
-        if (pendingPreviewFocusMove) {
-            pendingPreviewFocusMove = false
-            if (previewEnabled) {
+    LaunchedEffect(previewFocusRequestId) {
+        val targetPreviewEnabled = expectedPreviewEnabled ?: return@LaunchedEffect
+        expectedPreviewEnabled = null
+        if (previewEnabled == targetPreviewEnabled) {
+            if (targetPreviewEnabled) {
                 runCatching { closePreviewFocusRequester.requestFocus() }
             } else {
                 runCatching { openPreviewFocusRequester.requestFocus() }
@@ -610,7 +613,8 @@ internal fun ResultSuccessCard(
             if (previewEnabled) {
                 TextButton(
                     onClick = {
-                        pendingPreviewFocusMove = true
+                        expectedPreviewEnabled = false
+                        previewFocusRequestId += 1
                         onDisablePreview()
                     },
                     modifier = Modifier.focusRequester(closePreviewFocusRequester),
@@ -646,7 +650,8 @@ internal fun ResultSuccessCard(
                 }
                 Button(
                     onClick = {
-                        pendingPreviewFocusMove = true
+                        expectedPreviewEnabled = true
+                        previewFocusRequestId += 1
                         if (fixture) {
                             previewTrace?.finish()
                             previewTrace = PreviewStartupTrace()
