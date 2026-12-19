@@ -651,6 +651,7 @@ object MediaDownloader {
                         validateIsoBmff = engine.galleryStore::validateIsoBmff,
                         markComplete = { engine.galleryStore.markComplete(it, mimeType) },
                         onProgress = onProgress,
+                        publishIfAllowed = publishIfAllowed,
                     )
                 } catch (t: Throwable) {
                     initialResponse.close()

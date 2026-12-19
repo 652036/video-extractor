@@ -862,6 +862,41 @@ class MediaDownloaderEngineTest {
         assertTrue(galleryStore.entries.all { it.cleanedUp.get() })
     }
 
+    @Test
+    fun reused200ProbeForwardsPublishIfAllowedGateAndCleansUpWhenSuperseded() = runBlocking {
+        val payload = fixtureMp4(64 * 1024)
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "video/mp4")
+                .addHeader("Content-Length", payload.size.toString())
+                .setBody(Buffer().write(payload))
+        )
+
+        val publishGateCalls = AtomicInteger(0)
+        try {
+            newEngine().downloadToGallery(
+                video = videoFor("/reused_200_fenced.mp4"),
+                onProgress = {},
+                publishIfAllowed = {
+                    publishGateCalls.incrementAndGet()
+                    false
+                },
+            )
+            fail("Expected CancellationException when publishIfAllowed denies publication")
+        } catch (_: CancellationException) {
+            // Expected
+        }
+
+        assertEquals("Reused 200 OK download must issue only 1 HTTP request", 1, server.requestCount)
+        assertEquals("publishIfAllowed must be invoked for reused 200 OK downloads", 1, publishGateCalls.get())
+        assertEquals(1, galleryStore.entries.size)
+        val entry = galleryStore.entries.single()
+        assertFalse("Superseded download must not be marked complete", entry.completed.get())
+        assertTrue("Superseded download must clean up its gallery entry", entry.cleanedUp.get())
+        assertTrue(tempFiles().isEmpty())
+    }
+
     private fun rangeDispatcher(payload: ByteArray, rangeCounter: AtomicInteger): Dispatcher =
         object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
