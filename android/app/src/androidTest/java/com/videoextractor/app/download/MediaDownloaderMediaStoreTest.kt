@@ -464,6 +464,7 @@ class MediaDownloaderMediaStoreTest {
         }
 
         assertEquals("Fake prefixes must never open MediaStore rows", 0, store.openCount.get())
+        assertEquals("Fake prefixes must never open random-access MediaStore rows", 0, store.openRandomAccessCount.get())
         assertEquals("Fake prefixes must never publish MediaStore rows", 0, store.markCompleteCount.get())
         assertEquals("Expected zero MediaStore rows for fake prefixes", 0, countAllRowsForPrefix(uniquePrefix))
         assertTrue("Expected zero ve_dl_* temp files, found ${leakedTempFiles()}", leakedTempFiles().isEmpty())
@@ -486,6 +487,7 @@ class MediaDownloaderMediaStoreTest {
 
         assertEquals("Preview-only items must not make HTTP requests", 0, server.requestCount)
         assertEquals("Preview-only items must not open MediaStore rows", 0, store.openCount.get())
+        assertEquals("Preview-only items must not open random-access MediaStore rows", 0, store.openRandomAccessCount.get())
         assertEquals("Expected zero MediaStore rows for preview-only items", 0, countAllRowsForPrefix(uniquePrefix))
         assertTrue("Expected zero ve_dl_* temp files, found ${leakedTempFiles()}", leakedTempFiles().isEmpty())
     }
@@ -547,6 +549,8 @@ class MediaDownloaderMediaStoreTest {
             videoFor(singlePrefix, path = "/bad_range_single.mp4"),
         ) {}
         assertTrue("Expected Failed for partial 206 single response, got $singleState", singleState is DownloadState.Failed)
+        assertEquals("Single-stream bad Content-Range must not open sequential MediaStore rows", 0, store.openCount.get())
+        assertEquals("Single-stream bad Content-Range must not open random-access MediaStore rows", 0, store.openRandomAccessCount.get())
 
         val parallelPayload = fixtureMp4(700_000)
         val parallelPrefix = uniquePrefix("BadRangeParallel")
@@ -583,7 +587,10 @@ class MediaDownloaderMediaStoreTest {
         ) {}
         assertTrue("Expected Failed for bad parallel Content-Range, got $parallelState", parallelState is DownloadState.Failed)
 
-        assertEquals("Bad Content-Range responses must never open MediaStore rows", 0, store.openCount.get())
+        assertEquals("Bad Content-Range responses must never open sequential MediaStore rows", 0, store.openCount.get())
+        assertEquals("Parallel direct-write path opens one pending target before segment mismatch cleanup", 1, store.openRandomAccessCount.get())
+        assertEquals("Parallel bad Content-Range must clean up its pending target", 1, store.cleanupCount.get())
+        assertEquals("Bad Content-Range responses must never publish MediaStore rows", 0, store.markCompleteCount.get())
         assertEquals("Expected zero MediaStore rows for single bad range", 0, countAllRowsForPrefix(singlePrefix))
         assertEquals("Expected zero MediaStore rows for parallel bad range", 0, countAllRowsForPrefix(parallelPrefix))
         assertTrue("Expected zero ve_dl_* temp files, found ${leakedTempFiles()}", leakedTempFiles().isEmpty())
@@ -593,7 +600,11 @@ class MediaDownloaderMediaStoreTest {
     fun cancelDuringParallelDownloadLeavesZeroTempFilesAndZeroPendingRows() = runBlocking {
         val payload = fixtureMp4(1_200_000)
         val firstChunkStarted = CountDownLatch(1)
-        val store = ObservingGalleryStore(context)
+        val openedTargetRef = AtomicReference<MediaDownloader.RandomAccessTarget?>(null)
+        val store = ObservingGalleryStore(
+            context = context,
+            onOpenRandomAccess = { target -> openedTargetRef.set(target) },
+        )
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val range = request.getHeader("Range") ?: return MockResponse().setResponseCode(400)
@@ -630,48 +641,59 @@ class MediaDownloaderMediaStoreTest {
             // Expected
         }
 
-        assertEquals("Parallel mid-transfer cancel should not open MediaStore rows", 0, store.openCount.get())
+        val openedTarget = openedTargetRef.get()
+        assertNotNull("Expected direct parallel write to open a pending random-access target", openedTarget)
+        assertEquals("Parallel direct-write cancel should open one random-access target", 1, store.openRandomAccessCount.get())
+        assertEquals("Parallel mid-transfer cancel should not open sequential MediaStore rows", 0, store.openCount.get())
+        assertEquals("Parallel mid-transfer cancel should clean up its pending target", 1, store.cleanupCount.get())
+        assertEquals("Parallel mid-transfer cancel should never publish", 0, store.markCompleteCount.get())
+        assertFalse(
+            "Expected active pending URI to be unregistered after parallel cancel",
+            MediaDownloader.isActivePendingUri(openedTarget!!.uriString),
+        )
         assertEquals("Expected zero MediaStore rows after parallel cancel", 0, countAllRowsForPrefix(uniquePrefix))
         assertTrue("Expected zero ve_dl_* temp files after parallel cancel, found ${leakedTempFiles()}", leakedTempFiles().isEmpty())
     }
 
     @Test
-    fun cancelDuringParallelSavePhaseCleansPendingRowAndTempFile() = runBlocking {
+    fun cancelDuringParallelBeforePublishCleansPendingRow() = runBlocking {
         val payload = fixtureMp4(700_000)
         server.dispatcher = rangeDispatcher(payload)
 
-        val saveWriteStarted = CountDownLatch(1)
+        val validationReached = CountDownLatch(1)
         val cancelDispatched = CountDownLatch(1)
-        val firstWriteIntercepted = AtomicBoolean(false)
-        val openedTargetRef = AtomicReference<MediaDownloader.OutputTarget?>(null)
+        val openedTargetRef = AtomicReference<MediaDownloader.RandomAccessTarget?>(null)
         val store = ObservingGalleryStore(
             context = context,
-            onOpen = { target -> openedTargetRef.set(target) },
-            onWrite = {
-                if (firstWriteIntercepted.compareAndSet(false, true)) {
-                    saveWriteStarted.countDown()
-                    cancelDispatched.await(5, TimeUnit.SECONDS)
-                }
+            onOpenRandomAccess = { target -> openedTargetRef.set(target) },
+            onValidateIsoBmff = { _, _, _ ->
+                validationReached.countDown()
+                cancelDispatched.await(5, TimeUnit.SECONDS)
             },
         )
 
-        val uniquePrefix = uniquePrefix("SavePhaseCancel")
-        val video = videoFor(uniquePrefix, path = "/save_phase_cancel.mp4")
+        val uniquePrefix = uniquePrefix("ParallelValidateCancel")
+        val video = videoFor(uniquePrefix, path = "/parallel_validate_cancel.mp4")
 
         val job = async(Dispatchers.IO) {
             newEngine(galleryStore = store).downloadToGallery(video) {}
         }
         try {
-            assertTrue("Timed out waiting for save-phase write to start", saveWriteStarted.await(10, TimeUnit.SECONDS))
-            assertNotNull("Expected pending MediaStore target during save phase", openedTargetRef.get())
+            assertTrue("Timed out waiting for parallel validation before publish", validationReached.await(10, TimeUnit.SECONDS))
+            val pendingTarget = openedTargetRef.get()
+            assertNotNull("Expected pending random-access MediaStore target before publish", pendingTarget)
+            assertTrue(
+                "Expected pending URI to be registered as active before cancellation",
+                MediaDownloader.isActivePendingUri(pendingTarget!!.uriString),
+            )
             assertEquals(
-                "Expected pending MediaStore row to exist during save phase",
+                "Expected pending MediaStore row to exist before publish cancellation",
                 1,
                 countPendingRowsForPrefix(uniquePrefix),
             )
             assertTrue(
-                "Expected ve_dl_* temp file to exist during save phase",
-                leakedTempFiles().isNotEmpty(),
+                "Direct FileChannel parallel writes must not create ve_dl_* temp files, found ${leakedTempFiles()}",
+                leakedTempFiles().isEmpty(),
             )
             job.cancel()
         } finally {
@@ -686,24 +708,28 @@ class MediaDownloaderMediaStoreTest {
         }
 
         val openedTarget = openedTargetRef.get()!!
-        assertEquals("Expected exactly one MediaStore open before save-phase cancel", 1, store.openCount.get())
-        assertEquals("Expected markComplete not to be called when cancelled in save phase", 0, store.markCompleteCount.get())
+        assertEquals("Expected exactly one random-access MediaStore open", 1, store.openRandomAccessCount.get())
+        assertEquals("Expected zero sequential MediaStore opens for direct parallel write", 0, store.openCount.get())
+        assertEquals("Expected validateIsoBmff to run once before publish cancellation", 1, store.validateCount.get())
+        assertEquals(IsoBmffValidator.ValidationResult.Valid, store.lastValidationResult.get())
+        assertEquals("Expected markComplete not to be called when cancelled before publish", 0, store.markCompleteCount.get())
+        assertEquals("Expected NonCancellable cleanup to delete the pending target", 1, store.cleanupCount.get())
         assertFalse(
-            "Expected active pending URI to be unregistered after save-phase cancel",
+            "Expected active pending URI to be unregistered after cancel",
             MediaDownloader.isActivePendingUri(openedTarget.uriString),
         )
         assertEquals(
-            "Expected zero IS_PENDING = 1 MediaStore rows after save-phase cancel",
+            "Expected zero IS_PENDING = 1 MediaStore rows after cancel",
             0,
             countPendingRowsForPrefix(uniquePrefix),
         )
         assertEquals(
-            "Expected zero published MediaStore rows after save-phase cancel",
+            "Expected zero published MediaStore rows after cancel",
             0,
             countPublishedRowsForPrefix(uniquePrefix),
         )
         assertTrue(
-            "Expected zero ve_dl_* temp files after save-phase cancel, found ${leakedTempFiles()}",
+            "Expected zero ve_dl_* temp files after cancel, found ${leakedTempFiles()}",
             leakedTempFiles().isEmpty(),
         )
     }

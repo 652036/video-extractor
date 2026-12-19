@@ -9,37 +9,40 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Test decorator over [AndroidMediaStoreGalleryStore] (via [GalleryStore]) that exposes
- * deterministic synchronization hooks for open, stream write/flush, ISO-BMFF validation,
- * completion, and cleanup without altering production MediaStore behavior.
+ * deterministic synchronization hooks for open, random-access open, stream write/flush,
+ * ISO-BMFF validation, completion, and cleanup without altering production MediaStore behavior.
  */
 internal class ObservingGalleryStore(
     private val delegate: GalleryStore,
     private val onOpen: (MediaDownloader.OutputTarget?) -> Unit = {},
+    private val onOpenRandomAccess: (MediaDownloader.RandomAccessTarget?) -> Unit = {},
     private val onWrite: (Int) -> Unit = {},
     private val onFlush: () -> Unit = {},
     private val onValidateIsoBmff: (
-        MediaDownloader.OutputTarget,
+        MediaDownloader.GalleryTarget,
         Long,
         IsoBmffValidator.ValidationResult,
     ) -> Unit = { _, _, _ -> },
-    private val onMarkComplete: (MediaDownloader.OutputTarget, String) -> Unit = { _, _ -> },
-    private val onCleanup: (MediaDownloader.OutputTarget) -> Unit = {},
+    private val onMarkComplete: (MediaDownloader.GalleryTarget, String) -> Unit = { _, _ -> },
+    private val onCleanup: (MediaDownloader.GalleryTarget) -> Unit = {},
 ) : GalleryStore {
     constructor(
         context: Context,
         onOpen: (MediaDownloader.OutputTarget?) -> Unit = {},
+        onOpenRandomAccess: (MediaDownloader.RandomAccessTarget?) -> Unit = {},
         onWrite: (Int) -> Unit = {},
         onFlush: () -> Unit = {},
         onValidateIsoBmff: (
-            MediaDownloader.OutputTarget,
+            MediaDownloader.GalleryTarget,
             Long,
             IsoBmffValidator.ValidationResult,
         ) -> Unit = { _, _, _ -> },
-        onMarkComplete: (MediaDownloader.OutputTarget, String) -> Unit = { _, _ -> },
-        onCleanup: (MediaDownloader.OutputTarget) -> Unit = {},
+        onMarkComplete: (MediaDownloader.GalleryTarget, String) -> Unit = { _, _ -> },
+        onCleanup: (MediaDownloader.GalleryTarget) -> Unit = {},
     ) : this(
         delegate = AndroidMediaStoreGalleryStore(context),
         onOpen = onOpen,
+        onOpenRandomAccess = onOpenRandomAccess,
         onWrite = onWrite,
         onFlush = onFlush,
         onValidateIsoBmff = onValidateIsoBmff,
@@ -48,12 +51,13 @@ internal class ObservingGalleryStore(
     )
 
     val openCount = AtomicInteger(0)
+    val openRandomAccessCount = AtomicInteger(0)
     val writeCallCount = AtomicInteger(0)
     val flushCount = AtomicInteger(0)
     val validateCount = AtomicInteger(0)
     val markCompleteCount = AtomicInteger(0)
     val cleanupCount = AtomicInteger(0)
-    val openedTargets = CopyOnWriteArrayList<MediaDownloader.OutputTarget>()
+    val openedTargets = CopyOnWriteArrayList<MediaDownloader.GalleryTarget>()
     val lastValidationResult = AtomicReference<IsoBmffValidator.ValidationResult?>(null)
 
     override fun open(displayName: String, mimeType: String): MediaDownloader.OutputTarget? {
@@ -90,8 +94,38 @@ internal class ObservingGalleryStore(
         return wrappedTarget
     }
 
+    override fun openRandomAccess(
+        displayName: String,
+        mimeType: String,
+    ): MediaDownloader.RandomAccessTarget? {
+        openRandomAccessCount.incrementAndGet()
+        val target = delegate.openRandomAccess(displayName, mimeType)
+        if (target == null) {
+            onOpenRandomAccess(null)
+            return null
+        }
+        val wrappedTarget = MediaDownloader.RandomAccessTarget(
+            channel = target.channel,
+            uri = target.uri,
+            uriString = target.uriString,
+            legacyFile = target.legacyFile,
+            closeAction = { target.close() },
+            cleanup = {
+                try {
+                    target.cleanup()
+                } finally {
+                    cleanupCount.incrementAndGet()
+                    onCleanup(target)
+                }
+            },
+        )
+        openedTargets.add(wrappedTarget)
+        onOpenRandomAccess(wrappedTarget)
+        return wrappedTarget
+    }
+
     override fun validateIsoBmff(
-        target: MediaDownloader.OutputTarget,
+        target: MediaDownloader.GalleryTarget,
         expectedLength: Long,
     ): IsoBmffValidator.ValidationResult {
         validateCount.incrementAndGet()
@@ -101,7 +135,7 @@ internal class ObservingGalleryStore(
         return result
     }
 
-    override fun markComplete(target: MediaDownloader.OutputTarget, mimeType: String) {
+    override fun markComplete(target: MediaDownloader.GalleryTarget, mimeType: String) {
         markCompleteCount.incrementAndGet()
         delegate.markComplete(target, mimeType)
         onMarkComplete(target, mimeType)
