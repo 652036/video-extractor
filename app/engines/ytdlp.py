@@ -2,17 +2,262 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
+import json
+import os
 from pathlib import Path
 import math
+import subprocess
+import sys
 import time
+from typing import Any
 from urllib.parse import urlparse
 
+import httpcore
+import httpx
 import yt_dlp
+from yt_dlp.networking.common import Request, RequestHandler, Response
+from yt_dlp.networking.exceptions import HTTPError, RequestError, TransportError
 
 from ..config import UA
-from ..cookies import current, ytdlp_cookie_opts
+from ..cookies import CookieOpts, cookie_scope, current, ytdlp_cookie_opts
+from ..egress_proxy import get_egress_proxy, proxy_subprocess_env
+from ..network import BlockedUrlError, ensure_allowed_url, policy_client, validate_and_resolve_url
 from ..redaction import redact_text
 from ..util import is_hls, looks_like_login_error, platform_of
+
+# Explicit yt-dlp extractor allowlist matching supported public platforms in app/util.py.
+# Excludes 'generic' and 'default' fallback extractors.
+ALLOWED_EXTRACTORS: tuple[str, ...] = (
+    "Douyin",
+    "TikTok",
+    "BiliBili",
+    "XiaoHongShu",
+    "Weibo",
+    "WeiboVideo",
+    "youtube",
+    "Instagram",
+    "twitter",
+    "twitter:card",
+    "twitter:amplify",
+    "twitter:broadcast",
+    "facebook",
+    "facebook:reel",
+    "FacebookPluginsVideo",
+    "Reddit",
+    "vimeo",
+)
+
+# ffmpeg's http/https protocols internally require the tcp/tls sub-protocols to open
+# connections (including through HTTP_PROXY), while excluding file/pipe/concat/data.
+# Normal HLS downloads stay inside yt-dlp's native HLS downloader (_PolicyHttpxRH)
+# because hls_prefer_native=True is set in _ydl_opts; any ffmpeg fallback runs in an
+# isolated download subprocess with proxy_subprocess_env enforcing ValidatingEgressProxy.
+_FFMPEG_PROTOCOL_WHITELIST = "http,https,tcp,tls,crypto"
+_MAX_ERROR_BODY_BYTES = 64 * 1024
+_REAL_YOUTUBEDL = yt_dlp.YoutubeDL
+_REAL_YDL_EXTRACT_INFO = yt_dlp.YoutubeDL.extract_info
+
+
+class _HttpxByteStream(io.RawIOBase):
+    """Readable byte stream backed by a streaming httpx.Response."""
+
+    def __init__(self, response: httpx.Response, client: httpx.Client) -> None:
+        self._response = response
+        self._client = client
+        self._iter = response.iter_bytes()
+        self._buf = bytearray()
+        self._eof = False
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: bytearray | memoryview) -> int:
+        if self.closed:
+            raise ValueError("I/O operation on closed stream")
+        target_len = len(b)
+        if target_len == 0:
+            return 0
+        while not self._buf and not self._eof:
+            try:
+                chunk = next(self._iter)
+            except StopIteration:
+                self._eof = True
+                break
+            except (httpx.HTTPError, httpcore.NetworkError) as exc:
+                raise TransportError(cause=exc) from exc
+            if chunk:
+                self._buf.extend(chunk)
+        if not self._buf:
+            return 0
+        n = min(target_len, len(self._buf))
+        b[:n] = self._buf[:n]
+        del self._buf[:n]
+        return n
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        try:
+            self._response.close()
+        finally:
+            try:
+                self._client.close()
+            finally:
+                super().close()
+
+
+class _PolicyHttpxResponse(Response):
+    """yt-dlp Response adapter backed by an httpx streaming response or buffered error body."""
+
+    def __init__(
+        self,
+        response: httpx.Response,
+        client: httpx.Client | None,
+        *,
+        buffered_body: bytes | None = None,
+    ) -> None:
+        if buffered_body is not None:
+            fp: io.IOBase = io.BytesIO(buffered_body)
+        else:
+            assert client is not None
+            raw_stream = _HttpxByteStream(response, client)
+            fp = io.BufferedReader(raw_stream)
+        encoding = (response.headers.get("content-encoding") or "").strip().lower()
+        decoded = bool(encoding and encoding != "identity")
+        super().__init__(
+            fp=fp,
+            url=str(response.url),
+            headers={},
+            status=response.status_code,
+            reason=response.reason_phrase,
+        )
+        for name, value in response.headers.multi_items():
+            low = name.lower()
+            if decoded and low in {"content-encoding", "content-length"}:
+                continue
+            self.headers.add_header(name, value)
+
+    @classmethod
+    def from_buffered(cls, response: httpx.Response, body: bytes) -> _PolicyHttpxResponse:
+        return cls(response, None, buffered_body=body)
+
+
+class _PolicyHttpxRH(RequestHandler):
+    """yt-dlp RequestHandler enforcing app/network.py URL validation and connect-time IP pinning."""
+
+    RH_NAME = "PolicyHttpx"
+    _SUPPORTED_URL_SCHEMES = ("http", "https")
+    _SUPPORTED_PROXY_SCHEMES = ("http", "https")
+
+    def _check_extensions(self, extensions: dict[str, Any]) -> None:
+        super()._check_extensions(extensions)
+        extensions.pop("cookiejar", None)
+        extensions.pop("timeout", None)
+        extensions.pop("legacy_ssl", None)
+        extensions.pop("keep_header_casing", None)
+
+    def _send(self, request: Request) -> Response:
+        try:
+            validate_and_resolve_url(request.url)
+        except BlockedUrlError as exc:
+            raise RequestError(f"Blocked by network policy: {exc}", cause=exc) from exc
+
+        headers = dict(self._get_headers(request))
+        cookiejar = self._get_cookiejar(request)
+        timeout = self._calculate_timeout(request)
+
+        cookies = httpx.Cookies(cookiejar) if cookiejar is not None else None
+        extra_hooks: dict[str, list[Any]] = {}
+        if cookies is not None:
+            def apply_cookie_scope(httpx_req: httpx.Request) -> None:
+                httpx_req.headers.pop("Cookie", None)
+                cookies.set_cookie_header(httpx_req)
+
+            extra_hooks["request"] = [apply_cookie_scope]
+
+        client = policy_client(
+            follow_redirects=True,
+            max_redirects=20,
+            timeout=timeout,
+            verify=self.verify,
+            trust_env=False,
+            cookies=cookies.jar if cookies is not None else None,
+            event_hooks=extra_hooks or None,
+        )
+
+        content: Any = request.data
+        if isinstance(content, io.IOBase):
+            content = content.read()
+
+        try:
+            httpx_req = client.build_request(
+                method=request.method,
+                url=request.url,
+                headers=headers,
+                content=content,
+            )
+            httpx_resp = client.send(httpx_req, stream=True)
+        except BlockedUrlError as exc:
+            client.close()
+            raise RequestError(f"Blocked by network policy: {exc}", cause=exc) from exc
+        except (httpx.TimeoutException, httpx.NetworkError, httpcore.NetworkError) as exc:
+            client.close()
+            raise TransportError(cause=exc) from exc
+        except httpx.HTTPError as exc:
+            client.close()
+            raise RequestError(cause=exc) from exc
+        except Exception:
+            client.close()
+            raise
+
+        if httpx_resp.status_code >= 400:
+            body_chunks: list[bytes] = []
+            remaining = _MAX_ERROR_BODY_BYTES
+            try:
+                for chunk in httpx_resp.iter_bytes():
+                    if not chunk:
+                        continue
+                    if len(chunk) >= remaining:
+                        body_chunks.append(chunk[:remaining])
+                        break
+                    body_chunks.append(chunk)
+                    remaining -= len(chunk)
+            except (httpx.HTTPError, httpcore.NetworkError):
+                pass
+            finally:
+                try:
+                    httpx_resp.close()
+                finally:
+                    client.close()
+            error_adapter = _PolicyHttpxResponse.from_buffered(httpx_resp, b"".join(body_chunks))
+            raise HTTPError(error_adapter)
+
+        try:
+            return _PolicyHttpxResponse(httpx_resp, client)
+        except Exception:
+            try:
+                httpx_resp.close()
+            finally:
+                client.close()
+            raise
+
+
+def _install_policy_request_handler(ydl: Any) -> None:
+    """Restrict a YoutubeDL instance to use only _PolicyHttpxRH (fail closed)."""
+    builder = getattr(ydl, "build_request_director", None)
+    if not callable(builder):
+        raise RuntimeError(
+            "yt-dlp YoutubeDL instance is missing build_request_director; cannot enforce request policy"
+        )
+    director = builder([_PolicyHttpxRH], [])
+    handlers = getattr(director, "handlers", None)
+    if handlers is not None and list(handlers.keys()) != [_PolicyHttpxRH.RH_KEY]:
+        raise RuntimeError(
+            "yt-dlp request director did not install _PolicyHttpxRH as sole handler"
+        )
+    ydl._request_director = director
 
 
 def _format_for(url: str) -> str:
@@ -23,7 +268,13 @@ def _format_for(url: str) -> str:
     return "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/best"
 
 
-def _ydl_opts(url: str, *, download: bool = False, outtmpl: str | None = None) -> dict:
+def _ydl_opts(
+    url: str,
+    *,
+    download: bool = False,
+    outtmpl: str | None = None,
+    proxy_url: str | None = None,
+) -> dict:
     opts: dict = {
         "quiet": True,
         "no_warnings": True,
@@ -36,8 +287,16 @@ def _ydl_opts(url: str, *, download: bool = False, outtmpl: str | None = None) -
         "retries": 2,
         "http_headers": {"User-Agent": UA},
         "cachedir": False,
+        "allowed_extractors": list(ALLOWED_EXTRACTORS),
+        "enable_file_urls": False,
+        "hls_prefer_native": True,
+        "external_downloader_args": {
+            "ffmpeg_i": ["-protocol_whitelist", _FFMPEG_PROTOCOL_WHITELIST],
+        },
         "extractor_args": {"twitter": {"api": ["syndication", "legacy"]}},
     }
+    if proxy_url:
+        opts["proxy"] = proxy_url
     cookie_opts = ytdlp_cookie_opts(current())
     opts.update(cookie_opts)
     # Logged-in / cookie path: Vimeo anonymous macos OAuth is dead; web client needs cookies.
@@ -65,8 +324,12 @@ class YtDlpEngine:
 
     def extract(self, url: str) -> dict:
         try:
+            ensure_allowed_url(url)
             with yt_dlp.YoutubeDL(_ydl_opts(url)) as ydl:
+                _install_policy_request_handler(ydl)
                 info = ydl.extract_info(url, download=False)
+        except BlockedUrlError as exc:
+            return {"ok": False, "error": _short_err(str(exc))}
         except yt_dlp.utils.DownloadError as exc:
             msg = str(exc)
             if looks_like_login_error(msg):
@@ -151,29 +414,151 @@ class YtDlpEngine:
         max_bytes: int,
         max_seconds: float,
     ) -> str | None:
-        opts = _ydl_opts(url, download=True, outtmpl=outtmpl)
-        opts["skip_download"] = False
-        budget = _DownloadBudget(max_bytes=max_bytes, max_seconds=max_seconds)
-        opts["max_filesize"] = max_bytes
-        opts["progress_hooks"] = [budget.check]
+        ensure_allowed_url(url)
+        proxy = get_egress_proxy()
         try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                if not info:
-                    return None
-                if info.get("_type") == "playlist" and info.get("entries"):
-                    info = info["entries"][0] or {}
-                req = info.get("requested_downloads") or []
-                path = (
-                    req[0].get("filepath") if req and isinstance(req[0], dict) else None
-                ) or info.get("_filename")
-                result = path or ydl.prepare_filename(info)
-            if result and Path(result).is_file() and Path(result).stat().st_size > max_bytes:
-                raise yt_dlp.utils.DownloadError("文件过大")
-            return result
+            if (
+                yt_dlp.YoutubeDL is not _REAL_YOUTUBEDL
+                or yt_dlp.YoutubeDL.extract_info is not _REAL_YDL_EXTRACT_INFO
+            ):
+                return _download_in_process(
+                    url,
+                    outtmpl,
+                    max_bytes=max_bytes,
+                    max_seconds=max_seconds,
+                    proxy_url=proxy.proxy_url,
+                )
+            return _download_in_subprocess(
+                url,
+                outtmpl,
+                max_bytes=max_bytes,
+                max_seconds=max_seconds,
+                proxy_url=proxy.proxy_url,
+            )
         except BaseException:
             _cleanup_download_artifacts(outtmpl)
             raise
+
+
+def _download_in_process(
+    url: str,
+    outtmpl: str,
+    *,
+    max_bytes: int,
+    max_seconds: float,
+    proxy_url: str,
+) -> str | None:
+    opts = _ydl_opts(url, download=True, outtmpl=outtmpl, proxy_url=proxy_url)
+    opts["skip_download"] = False
+    budget = _DownloadBudget(max_bytes=max_bytes, max_seconds=max_seconds)
+    opts["max_filesize"] = max_bytes
+    opts["progress_hooks"] = [budget.check]
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        _install_policy_request_handler(ydl)
+        info = ydl.extract_info(url, download=True)
+        if not info:
+            return None
+        if info.get("_type") == "playlist" and info.get("entries"):
+            info = info["entries"][0] or {}
+        req = info.get("requested_downloads") or []
+        path = (
+            req[0].get("filepath") if req and isinstance(req[0], dict) else None
+        ) or info.get("_filename")
+        result = path or ydl.prepare_filename(info)
+    if result and Path(result).is_file() and Path(result).stat().st_size > max_bytes:
+        raise yt_dlp.utils.DownloadError("文件过大")
+    return result
+
+
+def _download_in_subprocess(
+    url: str,
+    outtmpl: str,
+    *,
+    max_bytes: int,
+    max_seconds: float,
+    proxy_url: str,
+) -> str | None:
+    """Run yt-dlp download in an isolated subprocess with proxy_subprocess_env."""
+    cookie_opts = current()
+    payload = {
+        "url": url,
+        "outtmpl": outtmpl,
+        "max_bytes": max_bytes,
+        "max_seconds": max_seconds,
+        "proxy_url": proxy_url,
+        "cookiefile": cookie_opts.cookiefile,
+        "cookies_from_browser": cookie_opts.cookies_from_browser,
+    }
+    child_env = proxy_subprocess_env(proxy_url)
+    repo_root = str(Path(__file__).resolve().parents[2])
+    existing_pypath = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pypath}" if existing_pypath else repo_root
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-m", "app.engines.ytdlp"],
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            timeout=max(1.0, float(max_seconds) + 15.0),
+            env=child_env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise yt_dlp.utils.DownloadError("下载超时") from exc
+
+    raw_out = (proc.stdout or "").strip()
+    if not raw_out:
+        err_msg = _short_err(proc.stderr or f"yt-dlp 子进程失败 (exit={proc.returncode})")
+        raise yt_dlp.utils.DownloadError(err_msg)
+    try:
+        data = json.loads(raw_out.splitlines()[-1])
+    except json.JSONDecodeError as exc:
+        raise yt_dlp.utils.DownloadError(_short_err(proc.stderr or raw_out)) from exc
+
+    if data.get("ok"):
+        return data.get("result")
+    err_type = data.get("error_type") or "DownloadError"
+    err_msg = str(data.get("error") or "yt-dlp 下载失败")
+    if err_type == "BlockedUrlError":
+        raise BlockedUrlError(err_msg)
+    if err_type == "RequestError":
+        raise RequestError(err_msg)
+    if err_type == "DownloadError":
+        raise yt_dlp.utils.DownloadError(err_msg)
+    raise RuntimeError(err_msg)
+
+
+def _run_download_cli() -> None:
+    payload = json.loads(sys.stdin.read() or "{}")
+    cookie_opts = CookieOpts(
+        cookiefile=payload.get("cookiefile"),
+        cookies_from_browser=payload.get("cookies_from_browser"),
+    )
+    try:
+        with redirect_stdout(sys.stderr), cookie_scope(cookie_opts):
+            result = _download_in_process(
+                payload["url"],
+                payload["outtmpl"],
+                max_bytes=int(payload["max_bytes"]),
+                max_seconds=float(payload["max_seconds"]),
+                proxy_url=payload["proxy_url"],
+            )
+    except BaseException as exc:
+        _cleanup_download_artifacts(payload.get("outtmpl", ""))
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                }
+            )
+            + "\n"
+        )
+        sys.stdout.flush()
+        sys.exit(1)
+    sys.stdout.write(json.dumps({"ok": True, "result": result}) + "\n")
+    sys.stdout.flush()
 
 
 class _DownloadBudget:
@@ -424,3 +809,7 @@ def _short_err(msg: str) -> str:
     if "ERROR:" in line:
         line = line.split("ERROR:", 1)[-1].strip()
     return redact_text(line, max_len=240)
+
+
+if __name__ == "__main__":
+    _run_download_cli()

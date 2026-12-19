@@ -113,6 +113,9 @@ def test_ytdlp_streaming_primary_selects_and_validates_progressive_preview(monke
             def extract_info(self, _url, download=False):
                 return info
 
+            def build_request_director(self, *_args, **_kwargs):
+                return None
+
         monkeypatch.setattr(ytdlp.yt_dlp, "YoutubeDL", FakeYdl)
         install_transport(monkeypatch, handler)
         with cookie_scope(CookieOpts()):
@@ -488,6 +491,7 @@ def test_ytdlp_keeps_original_auth_reason(monkeypatch):
         def __exit__(self, *args): pass
         def extract_info(self, *args, **kwargs):
             raise ytdlp.yt_dlp.utils.DownloadError("Fresh cookies (not necessarily logged in) are needed")
+        def build_request_director(self, *_args, **_kwargs): return None
 
     monkeypatch.setattr(ytdlp.yt_dlp, "YoutubeDL", FakeYdl)
     parsed = ytdlp.YtDlpEngine().extract("https://www.douyin.com/video/7321000000000000001")
