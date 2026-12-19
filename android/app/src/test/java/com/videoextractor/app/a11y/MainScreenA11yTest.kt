@@ -11,8 +11,12 @@ import android.widget.ImageButton
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -32,6 +36,8 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.media3.common.VideoSize
@@ -49,12 +55,14 @@ import com.videoextractor.app.ui.ExtractorUiState
 import com.videoextractor.app.ui.ExtractorViewModel
 import com.videoextractor.app.ui.InteractiveWebViewDialogContent
 import com.videoextractor.app.ui.MainScreen
+import com.videoextractor.app.ui.MainScreenContent
 import com.videoextractor.app.ui.VideoExtractorTheme
 import com.videoextractor.app.ui.VideoPlaybackDisplay
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
 import org.junit.Rule
 import org.junit.Test
@@ -628,6 +636,226 @@ class MainScreenA11yTest {
             wcagCriteria = listOf("SC 2.4.3"),
             status = "passed",
             details = "Verified one-shot preview focus transition ignores programmatic preview shutdown during download",
+        )
+    }
+
+    @Test
+    fun flow3_downloadButtonRetainsFocusAcrossDownloadStateTransitions() {
+        val video = sampleVideo()
+        var uiState by mutableStateOf(
+            ExtractorUiState(
+                inputText = video.pageUrl,
+                result = ExtractResult.Success(video),
+                downloadState = DownloadState.Idle,
+            )
+        )
+        val downloadingState = DownloadState.Downloading(
+            progress = 0.35f,
+            bytesRead = 1_470_000L,
+            totalBytes = 4_200_000L,
+            speedBytesPerSec = 512_000L,
+            threads = 4,
+            stage = "下载中",
+        )
+
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreenContent(
+                    state = uiState,
+                    onDownload = {
+                        uiState = uiState.copy(downloadState = downloadingState)
+                    },
+                    onCancelDownload = {
+                        uiState = uiState.copy(downloadState = DownloadState.Cancelled())
+                    },
+                )
+            }
+        }
+
+        // Focus the download button and start downloading; focus must stay on the unified button.
+        composeRule.onNodeWithText("保存到相册")
+            .performScrollTo()
+            .performSemanticsAction(SemanticsActions.RequestFocus)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("保存到相册").assertIsFocused()
+
+        composeRule.onNodeWithText("保存到相册").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("取消下载")
+            .assertIsDisplayed()
+            .assertIsFocused()
+        composeRule.onNodeWithText("在线播放").assertIsNotFocused()
+
+        // Cancel downloading; focus must stay on the unified button as its label returns to "保存到相册".
+        composeRule.onNodeWithText("取消下载").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("保存到相册")
+            .assertIsDisplayed()
+            .assertIsFocused()
+        composeRule.onNodeWithText("在线播放").assertIsNotFocused()
+
+        // Start downloading again and complete asynchronously (Saved); focus stays anchored.
+        composeRule.onNodeWithText("保存到相册").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("取消下载").assertIsFocused()
+
+        composeRule.runOnIdle {
+            uiState = uiState.copy(
+                downloadState = DownloadState.Saved(
+                    displayName = "focus_test.mp4",
+                    uriString = "content://media/external/video/media/99",
+                )
+            )
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("保存到相册")
+            .assertIsDisplayed()
+            .assertIsFocused()
+        composeRule.onNodeWithText("在线播放").assertIsNotFocused()
+
+        // Start downloading again and fail asynchronously (Failed); focus stays anchored.
+        composeRule.onNodeWithText("保存到相册").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("取消下载").assertIsFocused()
+
+        composeRule.runOnIdle {
+            uiState = uiState.copy(downloadState = DownloadState.Failed("离线模拟下载失败"))
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("保存到相册")
+            .assertIsDisplayed()
+            .assertIsFocused()
+        composeRule.onNodeWithText("在线播放").assertIsNotFocused()
+
+        ComposeA11yTestHelper.recordFinding(
+            flowId = "android-flow3",
+            checkName = "Unified download button retains focus across Idle, Downloading, Cancelled, Saved, and Failed transitions",
+            wcagCriteria = listOf("SC 2.4.3"),
+            status = "passed",
+            details = "Verified persistent OutlinedButton retains focus across all download states without jumping to '在线播放'",
+        )
+    }
+
+    @Test
+    fun flow1_clearInputRestoresUrlFieldFocusAndAnnouncesClearedStateWhenIdle() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val video = sampleVideo()
+        val vm = ExtractorViewModel(
+            application = app,
+            extractAction = { _, _ -> ExtractResult.Failure("离线测试未执行") },
+            observeDownloads = false,
+            cleanupStaleTempFilesAction = {},
+        ).apply {
+            setStateForTesting(
+                ExtractorUiState(
+                    inputText = video.pageUrl,
+                    result = ExtractResult.Success(video),
+                    downloadState = DownloadState.Idle,
+                )
+            )
+        }
+
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreen(viewModel = vm)
+            }
+        }
+
+        // Focus and activate the trailing clear button while idle.
+        composeRule.onNodeWithContentDescription("清空")
+            .performSemanticsAction(SemanticsActions.RequestFocus)
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("清空").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals("", vm.state.value.inputText)
+        assertNull(vm.state.value.result)
+        composeRule.onAllNodesWithContentDescription("清空").assertCountEquals(0)
+        composeRule.onNodeWithContentDescription("视频、图片链接或分享口令").assertIsFocused()
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+            .assert(hasContentDescription("已清空链接"))
+
+        // Editing the URL input clears the idle clear announcement so it won't replay.
+        composeRule.onNodeWithContentDescription("视频、图片链接或分享口令")
+            .performTextInput("https://example.invalid/new")
+        composeRule.waitForIdle()
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+            .assert(hasContentDescription(""))
+
+        // Clearing again re-emits the polite announcement, and starting extraction clears it.
+        composeRule.onNodeWithContentDescription("清空").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("视频、图片链接或分享口令").assertIsFocused()
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+            .assert(hasContentDescription("已清空链接"))
+
+        composeRule.onNodeWithText("提取视频").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+            .assert(hasContentDescription(""))
+
+        ComposeA11yTestHelper.recordFinding(
+            flowId = "android-flow1",
+            checkName = "Clear button restores URL input focus and announces cleared state politely when idle",
+            wcagCriteria = listOf("SC 2.4.3", "SC 4.1.3"),
+            status = "passed",
+            details = "Verified focus moves to URL OutlinedTextField and MountedLiveAnnouncer exposes '已清空链接' until input edit or new extraction",
+        )
+    }
+
+    @Test
+    fun flow3_clearInputDuringActiveDownloadPreservesCancellationSnackbarWithoutDuplicateAnnouncement() {
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val video = sampleVideo()
+        var cancelInvoked = false
+        val vm = ExtractorViewModel(
+            application = app,
+            extractAction = { _, _ -> error("Should not start extraction") },
+            observeDownloads = false,
+            cancelDownloadAction = { cancelInvoked = true },
+            cleanupStaleTempFilesAction = {},
+        ).apply {
+            setStateForTesting(
+                ExtractorUiState(
+                    inputText = video.pageUrl,
+                    result = ExtractResult.Success(video),
+                    downloadState = DownloadState.Downloading(
+                        progress = 0.5f,
+                        bytesRead = 2_100_000L,
+                        totalBytes = 4_200_000L,
+                        speedBytesPerSec = 512_000L,
+                        threads = 4,
+                        stage = "下载中",
+                    ),
+                )
+            )
+        }
+
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreen(viewModel = vm)
+            }
+        }
+
+        composeRule.onNodeWithContentDescription("清空").performClick()
+        composeRule.waitForIdle()
+
+        assertTrue("Expected clearInput() to cancel active download", cancelInvoked)
+        assertEquals("", vm.state.value.inputText)
+        assertNull(vm.state.value.result)
+        assertEquals(DownloadState.Idle, vm.state.value.downloadState)
+        composeRule.onNodeWithContentDescription("视频、图片链接或分享口令").assertIsFocused()
+        composeRule.onNodeWithText("已取消未完成的下载并清理临时文件").assertIsDisplayed()
+        composeRule.onAllNodesWithContentDescription("已清空链接").assertCountEquals(0)
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite) and hasContentDescription(""))
+            .assertExists()
+
+        ComposeA11yTestHelper.recordFinding(
+            flowId = "android-flow3",
+            checkName = "Clear button during active download restores focus and preserves cancellation snackbar without duplicate polite announcement",
+            wcagCriteria = listOf("SC 2.4.3", "SC 4.1.3"),
+            status = "passed",
+            details = "Verified URL field focus restoration and cancellation snackbar without emitting '已清空链接'",
         )
     }
 
