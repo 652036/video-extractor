@@ -267,12 +267,13 @@ class MediaDownloaderEngineTest {
         try {
             newEngine().downloadToGallery(
                 video = videoFor("/superseded_parallel.mp4"),
+                onProgress = { progress ->
+                    if (progress.stage.contains("校验")) {
+                        sawValidatingStage.set(true)
+                    }
+                },
                 publishIfAllowed = { false },
-            ) { progress ->
-                if (progress.stage.contains("校验")) {
-                    sawValidatingStage.set(true)
-                }
-            }
+            )
         } catch (_: CancellationException) {
             threwCancel = true
         }
