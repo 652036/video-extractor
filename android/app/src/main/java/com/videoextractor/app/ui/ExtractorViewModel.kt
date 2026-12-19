@@ -23,6 +23,7 @@ import com.videoextractor.app.model.ExtractedVideo
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -61,7 +62,17 @@ class ExtractorViewModel internal constructor(
     observeDownloads: Boolean,
     private val checkForUpdate: suspend () -> AppUpdate? = GitHubAppUpdates::check,
     private val webViewDns: Dns? = null,
+    private val cancelDownloadAction: (Boolean) -> Unit = { emitCancelled ->
+        DownloadService.cancel(
+            application.applicationContext,
+            emitCancelledState = emitCancelled,
+        )
+    },
+    private val cleanupStaleTempFilesAction: () -> Unit = {
+        MediaDownloader.cleanupStaleTempFiles(application.applicationContext)
+    },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val cleanupScope: CoroutineScope? = null,
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(
         application = application,
@@ -155,15 +166,15 @@ class ExtractorViewModel internal constructor(
     fun clearInput() {
         parseJob?.cancel()
         openBrowserJob?.cancel()
-        val wasDownloading = _state.value.downloadState is DownloadState.Downloading
+        val wasDownloading = _state.value.downloadState is DownloadState.Downloading ||
+            DownloadBus.state.value is DownloadState.Downloading
         if (wasDownloading) {
-            DownloadService.cancel(
-                getApplication<Application>().applicationContext,
-                emitCancelledState = false,
-            )
+            cancelDownloadAction(false)
         } else {
             DownloadBus.resetIfNotDownloading()
-            MediaDownloader.cleanupStaleTempFiles(getApplication<Application>().applicationContext)
+            (cleanupScope ?: viewModelScope).launch(ioDispatcher) {
+                cleanupStaleTempFilesAction()
+            }
         }
         _state.update {
             it.copy(
