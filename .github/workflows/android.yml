@@ -165,7 +165,15 @@ jobs:
           emulator-boot-timeout: 600
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
-          script: (cd android && ./gradlew :app:assembleDebug :app:connectedDebugAndroidTest --stacktrace) && timeout 120s bash "$HIERARCHY_SCRIPT"
+          script: |
+            status=0
+            (cd android && ./gradlew :app:assembleDebug :app:connectedDebugAndroidTest --stacktrace) || status=$?
+            mkdir -p android/app/build/reports/a11y
+            adb pull /sdcard/Android/data/com.videoextractor.app/files/a11y/android_atf_report.json android/app/build/reports/a11y/android_atf_report.json 2>/dev/null || true
+            if [ "$status" -eq 0 ]; then
+              timeout 120s bash "$HIERARCHY_SCRIPT" || status=$?
+            fi
+            exit "$status"
 
       - name: Upload Android emulator accessibility reports
         if: always()
