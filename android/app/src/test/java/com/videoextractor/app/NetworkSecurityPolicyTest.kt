@@ -26,6 +26,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.InetAddress
+import java.net.ProtocolException
 import java.net.ServerSocket
 import java.net.SocketException
 import java.util.concurrent.atomic.AtomicInteger
@@ -321,5 +322,50 @@ class NetworkSecurityPolicyTest {
         assertEquals("https://www.bilibili.com/video/BV1xx411c7mD", vm.state.value.inputText)
         assertNull(vm.state.value.snackbarMessage)
         assertFalse(extractInvoked)
+    }
+
+    @Test
+    fun playbackBlocksLoopbackFixturesWhenAllowLoopbackFixturesIsFalse() {
+        assertFalse("Debug/release builds must keep ALLOW_LOOPBACK_FIXTURES disabled", BuildConfig.ALLOW_LOOPBACK_FIXTURES)
+
+        val loopbackConnections = AtomicInteger(0)
+        val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+        val port = server.localPort
+        val acceptThread = Thread {
+            while (!server.isClosed) {
+                try {
+                    server.accept().use {
+                        loopbackConnections.incrementAndGet()
+                    }
+                } catch (_: SocketException) {
+                    break
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }
+        acceptThread.isDaemon = true
+        acceptThread.start()
+
+        try {
+            val fixtureUrl = "http://127.0.0.1:$port${HttpClients.BENCHMARK_MP4_PATH}"
+            assertFalse(HttpClients.isBenchmarkFixtureUrl(fixtureUrl))
+
+            val playbackClient = HttpClients.playback(fixtureUrl)
+            assertThrows(ProtocolException::class.java) {
+                playbackClient.newCall(Request.Builder().url(fixtureUrl).build()).execute().close()
+            }
+
+            // Even with allowLoopbackFixture = true, PublicOnlyDns must still block 127.0.0.1
+            // whenever BuildConfig.ALLOW_LOOPBACK_FIXTURES is false.
+            assertThrows(BlockedUrlException::class.java) {
+                PublicOnlyDns(allowLoopbackFixture = true).lookup("127.0.0.1")
+            }
+
+            assertEquals("Expected zero connections to local 127.0.0.1 fixture listener", 0, loopbackConnections.get())
+        } finally {
+            server.close()
+            acceptThread.join(1000)
+        }
     }
 }

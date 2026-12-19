@@ -771,6 +771,892 @@ def test_chromium_sandbox_enabled_by_default_and_no_sandbox_requires_opt_in(monk
     assert "--no-sandbox" in caplog.text
 
 
+# ---------------------------------------------------------------------------
+# yt-dlp extractor policy, request handler, and validating egress proxy tests
+# ---------------------------------------------------------------------------
+
+def _start_loopback_canary():
+    """Start a real local HTTPServer on 127.0.0.1:0 recording all hit paths."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+
+    hits: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            body = b"CANARY_OK"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, port, hits
+
+
+def test_ytdlp_opts_restricts_extractors_disables_file_urls_and_whitelists_ffmpeg_protocols():
+    import yt_dlp
+    from app.engines.ytdlp import ALLOWED_EXTRACTORS, _PolicyHttpxRH, _install_policy_request_handler, _ydl_opts
+
+    opts = _ydl_opts("https://www.reddit.com/r/example/comments/abc123/test_post/")
+    assert opts["allowed_extractors"] == list(ALLOWED_EXTRACTORS)
+    lowered = {name.lower() for name in opts["allowed_extractors"]}
+    assert "generic" not in lowered
+    assert "default" not in lowered
+    assert opts["enable_file_urls"] is False
+    assert opts["hls_prefer_native"] is True
+    ffmpeg_args = opts["external_downloader_args"]["ffmpeg_i"]
+    assert "-protocol_whitelist" in ffmpeg_args
+    wl = ffmpeg_args[ffmpeg_args.index("-protocol_whitelist") + 1]
+    assert "file" not in wl.split(",")
+    assert set(wl.split(",")).issubset({"http", "https", "tcp", "tls", "crypto"})
+
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        _install_policy_request_handler(ydl)
+        loaded_names = {ie.IE_NAME.lower() for ie in ydl._ies.values()}
+        assert "generic" not in loaded_names
+        assert "reddit" in loaded_names
+        assert list(ydl._request_director.handlers.keys()) == [_PolicyHttpxRH.RH_KEY]
+
+
+@pytest.mark.usefixtures("mock_public_dns")
+def test_ytdlp_reddit_ie_delegation_blocks_loopback_canary_via_api_parse(monkeypatch):
+    import json
+    from app import extract
+    from app.engines import ytdlp as ytdlp_mod
+    from app.engines.ytdlp import YtDlpEngine, _install_policy_request_handler, _ydl_opts
+    import yt_dlp
+    from yt_dlp.networking.exceptions import RequestError
+
+    server, port, hits = _start_loopback_canary()
+    canary_url = f"http://127.0.0.1:{port}/policy-check-canary"
+    reddit_post_url = "https://www.reddit.com/r/example/comments/abc123/test_post/"
+    synthetic_reddit = [
+        {
+            "kind": "Listing",
+            "data": {
+                "children": [
+                    {
+                        "kind": "t3",
+                        "data": {
+                            "id": "abc123",
+                            "title": "Synthetic Reddit Link Post",
+                            "url": canary_url,
+                            "is_video": False,
+                            "domain": f"127.0.0.1:{port}",
+                            "permalink": "/r/example/comments/abc123/test_post/",
+                            "created_utc": 1700000000,
+                            "author": "tester",
+                            "subreddit": "example",
+                        },
+                    }
+                ]
+            },
+        }
+    ]
+
+    def reddit_transport(req: httpx.Request) -> httpx.Response:
+        if "reddit.com" in str(req.url):
+            return httpx.Response(
+                200,
+                headers={"Content-Type": "application/json"},
+                content=json.dumps(synthetic_reddit).encode("utf-8"),
+            )
+        raise AssertionError(f"Unexpected outbound request to {req.url}")
+
+    async def run_in_process(fn, *args, timeout=None, cookie_opts=None, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setenv("VIDEO_EXTRACTOR_ALLOWED_HOSTS", "127.0.0.1,testserver")
+    monkeypatch.setattr(extract.EXTRACT_PROCESS_WORK, "run", run_in_process)
+    monkeypatch.setattr(extract, "get_engines", lambda: [YtDlpEngine()])
+    monkeypatch.setattr(
+        ytdlp_mod,
+        "policy_client",
+        lambda **kwargs: policy_client(transport=httpx.MockTransport(reddit_transport), **kwargs),
+    )
+
+    try:
+        with TestClient(fastapi_app) as client:
+            resp = client.post(
+                "/api/parse",
+                json={"url": reddit_post_url},
+                headers={"Host": "127.0.0.1:8787"},
+            )
+        assert hits == []
+        data = resp.json()
+        assert data.get("ok") is False
+        assert "CANARY_OK" not in resp.text
+
+        # Direct urlopen through _PolicyHttpxRH must also block loopback and file:// URLs.
+        with yt_dlp.YoutubeDL(_ydl_opts(reddit_post_url)) as ydl:
+            _install_policy_request_handler(ydl)
+            with pytest.raises(RequestError):
+                ydl.urlopen(canary_url)
+            with pytest.raises(RequestError):
+                ydl.urlopen("http://169.254.169.254/latest/meta-data/")
+            with pytest.raises(RequestError):
+                ydl.urlopen("file:///etc/passwd")
+        assert hits == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.usefixtures("mock_public_dns")
+def test_ytdlp_download_to_blocks_loopback_redirects_and_uses_subprocess_proxy_env(monkeypatch, tmp_path):
+    import json
+    import os
+    from app.egress_proxy import get_egress_proxy
+    from app.engines import ytdlp as ytdlp_mod
+    from app.engines.ytdlp import YtDlpEngine
+    import yt_dlp
+    from yt_dlp.networking.exceptions import RequestError
+
+    server, port, hits = _start_loopback_canary()
+    canary_url = f"http://127.0.0.1:{port}/redirect-canary"
+    seen_opts: dict = {}
+
+    def redirect_transport(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "127.0.0.1":
+            raise AssertionError("policy_client must block redirect before transport")
+        return httpx.Response(302, headers={"Location": canary_url})
+
+    monkeypatch.setattr(
+        ytdlp_mod,
+        "policy_client",
+        lambda **kwargs: policy_client(transport=httpx.MockTransport(redirect_transport), **kwargs),
+    )
+    monkeypatch.setenv("HTTP_PROXY", "http://poison.example:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://poison.example:3128")
+    monkeypatch.setenv("ALL_PROXY", "socks5://poison.example:1080")
+    monkeypatch.setenv("SOCKS_PROXY", "socks5://poison.example:1080")
+    monkeypatch.setenv("socks_proxy", "socks5://poison.example:1080")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost,*")
+
+    try:
+        proxy = get_egress_proxy()
+        outtmpl = str(tmp_path / "video.%(ext)s")
+
+        # 1. Production path runs yt-dlp in an isolated subprocess with proxy_subprocess_env
+        #    and NEVER mutates process-global os.environ.
+        subproc_calls: list[dict] = []
+
+        def fake_subprocess_run(cmd, **kwargs):
+            # Parent process os.environ must NOT be mutated while subprocess runs.
+            assert os.environ.get("HTTP_PROXY") == "http://poison.example:3128"
+            assert os.environ.get("NO_PROXY") == "127.0.0.1,localhost,*"
+            subproc_calls.append({"cmd": cmd, "env": kwargs.get("env") or {}, "input": kwargs.get("input")})
+            return SimpleNamespace(
+                stdout=json.dumps({"ok": True, "result": str(tmp_path / "video.mp4")}) + "\n",
+                stderr="",
+                returncode=0,
+            )
+
+        monkeypatch.setattr(ytdlp_mod.subprocess, "run", fake_subprocess_run)
+        res = YtDlpEngine().download_to(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            outtmpl,
+            max_bytes=1024 * 1024,
+            max_seconds=30.0,
+        )
+        assert res == str(tmp_path / "video.mp4")
+        assert len(subproc_calls) == 1
+        assert subproc_calls[0]["cmd"][-2:] == ["-m", "app.engines.ytdlp"]
+        child_env = subproc_calls[0]["env"]
+        assert child_env["HTTP_PROXY"] == proxy.proxy_url
+        assert child_env["HTTPS_PROXY"] == proxy.proxy_url
+        assert child_env["ALL_PROXY"] == proxy.proxy_url
+        assert child_env["NO_PROXY"] == ""
+        assert child_env["no_proxy"] == ""
+        assert "SOCKS_PROXY" not in child_env
+        assert "socks_proxy" not in child_env
+        assert os.environ.get("HTTP_PROXY") == "http://poison.example:3128"
+        assert os.environ.get("NO_PROXY") == "127.0.0.1,localhost,*"
+
+        # 2. In-process download path blocks loopback redirects via _PolicyHttpxRH
+        #    and does not mutate process-global os.environ.
+        def fake_extract_info(self, url, download=True, **_kwargs):
+            seen_opts.update(self.params)
+            assert os.environ.get("HTTP_PROXY") == "http://poison.example:3128"
+            assert os.environ.get("NO_PROXY") == "127.0.0.1,localhost,*"
+            self.urlopen("https://cdn.example/video.m3u8")
+            return {}
+
+        monkeypatch.setattr(yt_dlp.YoutubeDL, "extract_info", fake_extract_info)
+        with pytest.raises(RequestError):
+            YtDlpEngine().download_to(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                outtmpl,
+                max_bytes=1024 * 1024,
+                max_seconds=30.0,
+            )
+        assert hits == []
+        assert seen_opts.get("proxy") == proxy.proxy_url
+        assert os.environ.get("HTTP_PROXY") == "http://poison.example:3128"
+        assert os.environ.get("NO_PROXY") == "127.0.0.1,localhost,*"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_validating_egress_proxy_enforces_auth_policy_and_ip_pinning(monkeypatch):
+    import base64
+    from app import egress_proxy
+    from app.egress_proxy import ValidatingEgressProxy
+
+    server, port, hits = _start_loopback_canary()
+    orig_create_connection = socket.create_connection
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def raw_proxy_request(proxy_host: str, proxy_port: int, request_bytes: bytes) -> str:
+        with orig_create_connection((proxy_host, proxy_port), timeout=5.0) as sock:
+            sock.sendall(request_bytes)
+            chunks = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        return b"".join(chunks).decode("iso-8859-1", errors="replace")
+
+    try:
+        with ValidatingEgressProxy() as proxy:
+            assert proxy.host == "127.0.0.1"
+            assert proxy.port > 0
+            assert len(proxy.password) >= 16
+
+            # 1. Missing or wrong auth -> 407 before any connection.
+            resp_no_auth = raw_proxy_request(
+                proxy.host,
+                proxy.port,
+                f"GET http://127.0.0.1:{port}/no-auth HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode(),
+            )
+            assert resp_no_auth.startswith("HTTP/1.1 407 ")
+
+            bad_tok = base64.b64encode(b"veproxy:wrong-token").decode("ascii")
+            resp_bad_auth = raw_proxy_request(
+                proxy.host,
+                proxy.port,
+                (
+                    f"CONNECT 127.0.0.1:{port} HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Proxy-Authorization: Basic {bad_tok}\r\n\r\n"
+                ).encode(),
+            )
+            assert resp_bad_auth.startswith("HTTP/1.1 407 ")
+
+            # 2. Valid auth against loopback, metadata, RFC1918, non-HTTP schemes -> 403.
+            good_tok = base64.b64encode(f"{proxy.username}:{proxy.password}".encode()).decode("ascii")
+            blocked_http_targets = [
+                f"http://127.0.0.1:{port}/canary",
+                "http://169.254.169.254/latest/meta-data/",
+                "http://10.0.0.1/internal",
+                "http://localhost/admin",
+                "file:///etc/passwd",
+                "ftp://93.184.216.34/video.mp4",
+            ]
+            for target in blocked_http_targets:
+                resp = raw_proxy_request(
+                    proxy.host,
+                    proxy.port,
+                    (
+                        f"GET {target} HTTP/1.1\r\n"
+                        f"Host: target.invalid\r\n"
+                        f"Proxy-Authorization: Basic {good_tok}\r\n\r\n"
+                    ).encode(),
+                )
+                assert resp.startswith("HTTP/1.1 403 "), f"Expected 403 for {target}, got {resp[:40]!r}"
+
+            for authority in (f"127.0.0.1:{port}", "169.254.169.254:443", "10.0.0.1:443", "localhost:443"):
+                resp = raw_proxy_request(
+                    proxy.host,
+                    proxy.port,
+                    (
+                        f"CONNECT {authority} HTTP/1.1\r\n"
+                        f"Host: {authority}\r\n"
+                        f"Proxy-Authorization: Basic {good_tok}\r\n\r\n"
+                    ).encode(),
+                )
+                assert resp.startswith("HTTP/1.1 403 "), f"Expected 403 for CONNECT {authority}, got {resp[:40]!r}"
+
+            # 3. DNS rebinding / private DNS answer -> 403.
+            def rebind_getaddrinfo(host, p, *args, **kwargs):
+                if host == "127.0.0.1":
+                    return orig_getaddrinfo(host, p, *args, **kwargs)
+                return _fake_addrinfo(["127.0.0.1"], p)
+
+            monkeypatch.setattr(network.socket, "getaddrinfo", rebind_getaddrinfo)
+            resp_rebind = raw_proxy_request(
+                proxy.host,
+                proxy.port,
+                (
+                    "CONNECT rebind.example:443 HTTP/1.1\r\n"
+                    "Host: rebind.example:443\r\n"
+                    f"Proxy-Authorization: Basic {good_tok}\r\n\r\n"
+                ).encode(),
+            )
+            assert resp_rebind.startswith("HTTP/1.1 403 ")
+            assert hits == []
+
+            # 4. Verify connect-time IP pinning connects to validated IP literal, not hostname.
+            connected_addrs: list[tuple[str, int]] = []
+
+            def public_getaddrinfo(host, p, *args, **kwargs):
+                if host == "127.0.0.1":
+                    return orig_getaddrinfo(host, p, *args, **kwargs)
+                return _fake_addrinfo(["93.184.216.34"], p)
+
+            monkeypatch.setattr(network.socket, "getaddrinfo", public_getaddrinfo)
+
+            def fake_connect_pinned(ips, p, timeout):
+                for ip in ips:
+                    connected_addrs.append((ip, p))
+                raise OSError("synthetic connect stop")
+
+            monkeypatch.setattr(egress_proxy, "_connect_pinned_ip", fake_connect_pinned)
+            resp_pinned = raw_proxy_request(
+                proxy.host,
+                proxy.port,
+                (
+                    "CONNECT public.example:443 HTTP/1.1\r\n"
+                    "Host: public.example:443\r\n"
+                    f"Proxy-Authorization: Basic {good_tok}\r\n\r\n"
+                ).encode(),
+            )
+            assert resp_pinned.startswith("HTTP/1.1 502 ")
+            assert connected_addrs == [("93.184.216.34", 443)]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_opaque_engines_enforce_validating_egress_proxy_and_override_env(monkeypatch, tmp_path):
+    import hashlib
+    import os
+    import subprocess
+    from types import ModuleType
+    from app.egress_proxy import get_egress_proxy
+    from app.engines import lux, videofetch_engine, youget
+
+    server, port, hits = _start_loopback_canary()
+    canary_url = f"http://127.0.0.1:{port}/opaque-canary"
+    real_subprocess_run = subprocess.run
+
+    monkeypatch.setenv("HTTP_PROXY", "http://poison.example:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://poison.example:3128")
+    monkeypatch.setenv("ALL_PROXY", "socks5://poison.example:1080")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost,*")
+
+    proxy = get_egress_proxy()
+
+    try:
+        # 1. YouGetEngine passes sanitized proxy env and real subprocess cannot reach loopback canary.
+        youget_envs: list[dict[str, str]] = []
+
+        def fake_youget_run(args, **kwargs):
+            env = kwargs.get("env") or {}
+            youget_envs.append(env)
+            # Execute a real Python subprocess with this exact env attempting to reach canary_url.
+            probe = real_subprocess_run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import urllib.request, urllib.error, sys\n"
+                        f"try:\n"
+                        f"    urllib.request.urlopen({canary_url!r}, timeout=5)\n"
+                        f"    sys.exit(0)\n"
+                        f"except urllib.error.HTTPError as e:\n"
+                        f"    print(e.code)\n"
+                        f"    sys.exit(2 if e.code == 403 else 3)\n"
+                    ),
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            assert probe.returncode == 2, f"Expected proxy 403, got rc={probe.returncode} out={probe.stdout!r} err={probe.stderr!r}"
+            return SimpleNamespace(stdout="", stderr="blocked by proxy", returncode=1)
+
+        monkeypatch.setattr(youget.subprocess, "run", fake_youget_run)
+        monkeypatch.setattr(
+            network.socket,
+            "getaddrinfo",
+            lambda host, p, *args, **kwargs: _fake_addrinfo(["93.184.216.34"], p),
+        )
+
+        yg_res = youget.YouGetEngine().extract("https://www.bilibili.com/video/BV1xx411c7mD")
+        assert yg_res["ok"] is False
+        assert len(youget_envs) == 1
+        assert youget_envs[0]["HTTP_PROXY"] == proxy.proxy_url
+        assert youget_envs[0]["HTTPS_PROXY"] == proxy.proxy_url
+        assert youget_envs[0]["ALL_PROXY"] == proxy.proxy_url
+        assert youget_envs[0]["NO_PROXY"] == ""
+        assert youget_envs[0]["no_proxy"] == ""
+        assert hits == []
+
+        # Direct loopback URL is rejected before spawning you-get.
+        yg_blocked = youget.YouGetEngine().extract(canary_url)
+        assert yg_blocked["ok"] is False
+        assert len(youget_envs) == 1
+
+        # 2. LuxEngine passes sanitized proxy env and blocks loopback URLs before execution.
+        local_lux = tmp_path / lux.lux_bin_name()
+        lux_bytes = b"lux-stub-binary"
+        local_lux.write_bytes(lux_bytes)
+        if sys.platform != "win32":
+            local_lux.chmod(0o755)
+        monkeypatch.setattr(lux, "lux_bin_path", lambda: local_lux)
+        monkeypatch.setenv(lux.LUX_SHA256_ENV, hashlib.sha256(lux_bytes).hexdigest())
+
+        lux_envs: list[dict[str, str]] = []
+
+        def fake_lux_run(args, **kwargs):
+            lux_envs.append(kwargs.get("env") or {})
+            return SimpleNamespace(stdout="", stderr="blocked", returncode=1)
+
+        monkeypatch.setattr(lux.subprocess, "run", fake_lux_run)
+        lux.LuxEngine().extract("https://www.douyin.com/video/7321000000000000001")
+        assert len(lux_envs) == 1
+        assert lux_envs[0]["HTTP_PROXY"] == proxy.proxy_url
+        assert lux_envs[0]["HTTPS_PROXY"] == proxy.proxy_url
+        assert lux_envs[0]["ALL_PROXY"] == proxy.proxy_url
+        assert lux_envs[0]["NO_PROXY"] == ""
+        assert lux_envs[0]["no_proxy"] == ""
+
+        lux_blocked = lux.LuxEngine().extract(canary_url)
+        assert lux_blocked["ok"] is False
+        assert len(lux_envs) == 1
+
+        # 3. VideofetchEngine runs in an isolated subprocess with proxy_subprocess_env (no os.environ mutation)
+        #    and sets session.proxies + trust_env=False (fail closed).
+        vf_subproc_envs: list[dict[str, str]] = []
+
+        def fake_vf_subprocess_run(cmd, **kwargs):
+            env = kwargs.get("env") or {}
+            vf_subproc_envs.append(env)
+            assert os.environ.get("HTTP_PROXY") == "http://poison.example:3128"
+            assert os.environ.get("NO_PROXY") == "127.0.0.1,localhost,*"
+            return SimpleNamespace(
+                stdout=json.dumps({"ok": False, "error": "blocked in subprocess"}) + "\n",
+                stderr="",
+                returncode=0,
+            )
+
+        monkeypatch.setattr(videofetch_engine.subprocess, "run", fake_vf_subprocess_run)
+        vf_sub_res = videofetch_engine.VideofetchEngine().extract("https://www.bilibili.com/video/BV1xx411c7mD")
+        assert vf_sub_res["ok"] is False
+        assert len(vf_subproc_envs) == 1
+        assert vf_subproc_envs[0]["HTTP_PROXY"] == proxy.proxy_url
+        assert vf_subproc_envs[0]["HTTPS_PROXY"] == proxy.proxy_url
+        assert vf_subproc_envs[0]["ALL_PROXY"] == proxy.proxy_url
+        assert vf_subproc_envs[0]["NO_PROXY"] == ""
+        assert vf_subproc_envs[0]["no_proxy"] == ""
+
+        # In-process Kuaishou stub sets session.proxies + trust_env=False without mutating os.environ.
+        vf_seen: dict = {}
+
+        class StubKuaishou:
+            def __init__(self, **kwargs):
+                self.session = SimpleNamespace(proxies={}, trust_env=True)
+
+            def _parsefromurlusingrequests(self, page, request_overrides=None):
+                vf_seen["parent_env_http"] = os.environ.get("HTTP_PROXY")
+                vf_seen["parent_env_no_proxy"] = os.environ.get("NO_PROXY")
+                vf_seen["overrides"] = request_overrides
+                vf_seen["session_proxies"] = dict(self.session.proxies)
+                vf_seen["trust_env"] = self.session.trust_env
+                return []
+
+        videodl_mod = ModuleType("videodl")
+        modules_mod = ModuleType("videodl.modules")
+        sources_mod = ModuleType("videodl.modules.sources")
+        kuaishou_mod = ModuleType("videodl.modules.sources.kuaishou")
+        kuaishou_mod.KuaishouVideoClient = StubKuaishou
+        monkeypatch.setitem(sys.modules, "videodl", videodl_mod)
+        monkeypatch.setitem(sys.modules, "videodl.modules", modules_mod)
+        monkeypatch.setitem(sys.modules, "videodl.modules.sources", sources_mod)
+        monkeypatch.setitem(sys.modules, "videodl.modules.sources.kuaishou", kuaishou_mod)
+
+        videofetch_engine.VideofetchEngine().extract("https://www.kuaishou.com/short-video/3x1234567890")
+        assert vf_seen["parent_env_http"] == "http://poison.example:3128"
+        assert vf_seen["parent_env_no_proxy"] == "127.0.0.1,localhost,*"
+        assert vf_seen["overrides"]["proxies"] == {"http": proxy.proxy_url, "https": proxy.proxy_url}
+        assert vf_seen["session_proxies"] == {"http": proxy.proxy_url, "https": proxy.proxy_url}
+        assert vf_seen["trust_env"] is False
+
+        # _configure_session_proxies must fail closed on missing proxies or assignment errors.
+        with pytest.raises(RuntimeError):
+            videofetch_engine._configure_session_proxies(SimpleNamespace(session=object()), proxy.proxy_url)
+
+        class BrokenSession:
+            @property
+            def proxies(self):
+                return None
+
+            @proxies.setter
+            def proxies(self, _val):
+                raise PermissionError("read-only proxies")
+
+        with pytest.raises(PermissionError):
+            videofetch_engine._configure_session_proxies(SimpleNamespace(session=BrokenSession()), proxy.proxy_url)
+
+        vf_blocked = videofetch_engine.VideofetchEngine().extract(canary_url)
+        assert vf_blocked["ok"] is False
+        assert hits == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_egress_proxy_no_scoped_env_and_strips_socks_proxy():
+    from app import egress_proxy
+
+    assert not hasattr(egress_proxy, "scoped_proxy_env")
+    env = egress_proxy.proxy_subprocess_env(
+        "http://veproxy:tok@127.0.0.1:9999",
+        base_env={
+            "HTTP_PROXY": "http://bad:1",
+            "HTTPS_PROXY": "http://bad:2",
+            "ALL_PROXY": "socks5://bad:3",
+            "NO_PROXY": "127.0.0.1,localhost",
+            "FTP_PROXY": "http://bad:4",
+            "SOCKS_PROXY": "socks5://bad:5",
+            "socks_proxy": "socks5://bad:6",
+            "PATH": "/usr/bin",
+        },
+    )
+    assert env["HTTP_PROXY"] == "http://veproxy:tok@127.0.0.1:9999"
+    assert env["HTTPS_PROXY"] == "http://veproxy:tok@127.0.0.1:9999"
+    assert env["ALL_PROXY"] == "http://veproxy:tok@127.0.0.1:9999"
+    assert env["NO_PROXY"] == ""
+    assert env["no_proxy"] == ""
+    assert "FTP_PROXY" not in env
+    assert "SOCKS_PROXY" not in env
+    assert "socks_proxy" not in env
+    assert env["PATH"] == "/usr/bin"
+
+
+def test_egress_proxy_midstream_error_does_not_inject_502(monkeypatch):
+    import base64
+    import struct
+    import threading
+    from app import egress_proxy
+    from app.egress_proxy import ValidatingEgressProxy
+
+    orig_create_connection = socket.create_connection
+
+    # Local upstream server that sends HTTP 200 headers + partial body, then abruptly resets (RST).
+    upstream_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    upstream_srv.bind(("127.0.0.1", 0))
+    upstream_srv.listen(4)
+    upstream_port = upstream_srv.getsockname()[1]
+
+    def serve_partial_then_rst():
+        try:
+            conn, _ = upstream_srv.accept()
+            with conn:
+                conn.settimeout(2.0)
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nPARTIAL_PAYLOAD")
+                # Force TCP RST so proxy's upstream_sock.recv() raises ConnectionResetError (OSError).
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        except OSError:
+            pass
+
+    t = threading.Thread(target=serve_partial_then_rst, daemon=True)
+    t.start()
+
+    monkeypatch.setattr(egress_proxy, "validate_and_resolve_url", lambda url, require_resolution=True: ["93.184.216.34"])
+    monkeypatch.setattr(
+        egress_proxy,
+        "_connect_pinned_ip",
+        lambda ips, port, timeout: orig_create_connection(("127.0.0.1", upstream_port), timeout=timeout),
+    )
+
+    try:
+        with ValidatingEgressProxy() as proxy:
+            tok = base64.b64encode(f"{proxy.username}:{proxy.password}".encode()).decode("ascii")
+            with orig_create_connection((proxy.host, proxy.port), timeout=5.0) as sock:
+                sock.sendall(
+                    (
+                        "GET http://public.example/stream HTTP/1.1\r\n"
+                        "Host: public.example\r\n"
+                        f"Proxy-Authorization: Basic {tok}\r\n\r\n"
+                    ).encode()
+                )
+                chunks = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+            raw = b"".join(chunks)
+            assert raw.startswith(b"HTTP/1.1 200 OK\r\n")
+            assert b"PARTIAL_PAYLOAD" in raw
+            assert b"HTTP/1.1 502" not in raw
+    finally:
+        upstream_srv.close()
+        t.join(timeout=2.0)
+
+
+def test_egress_proxy_connect_leftover_and_http_parser_edge_cases(monkeypatch):
+    import base64
+    import threading
+    from app import egress_proxy
+    from app.egress_proxy import ValidatingEgressProxy
+
+    orig_create_connection = socket.create_connection
+
+    def raw_proxy_exchange(proxy_host: str, proxy_port: int, payload: bytes) -> bytes:
+        with orig_create_connection((proxy_host, proxy_port), timeout=5.0) as sock:
+            sock.sendall(payload)
+            chunks = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        return b"".join(chunks)
+
+    with ValidatingEgressProxy() as proxy:
+        tok = base64.b64encode(f"{proxy.username}:{proxy.password}".encode()).decode("ascii")
+
+        # 1. Invalid URL port returns 400 Bad Request (not 502).
+        for bad_target in ("http://93.184.216.34:99999/test", "http://93.184.216.34:abc/test"):
+            resp = raw_proxy_exchange(
+                proxy.host,
+                proxy.port,
+                (
+                    f"GET {bad_target} HTTP/1.1\r\n"
+                    "Host: 93.184.216.34\r\n"
+                    f"Proxy-Authorization: Basic {tok}\r\n\r\n"
+                ).encode("iso-8859-1"),
+            )
+            assert resp.startswith(b"HTTP/1.1 400 "), f"Expected 400 for {bad_target}, got {resp[:40]!r}"
+
+        # 2. Non-ASCII digit Content-Length returns 400.
+        resp_unicode_cl = raw_proxy_exchange(
+            proxy.host,
+            proxy.port,
+            (
+                "POST http://93.184.216.34/upload HTTP/1.1\r\n"
+                "Host: 93.184.216.34\r\n"
+                "Content-Length: \xb2\r\n"
+                f"Proxy-Authorization: Basic {tok}\r\n\r\n"
+            ).encode("iso-8859-1"),
+        )
+        assert resp_unicode_cl.startswith(b"HTTP/1.1 400 ")
+
+        # 3. Conflicting Content-Length + Transfer-Encoding returns 400.
+        resp_conflict_te = raw_proxy_exchange(
+            proxy.host,
+            proxy.port,
+            (
+                "POST http://93.184.216.34/upload HTTP/1.1\r\n"
+                "Host: 93.184.216.34\r\n"
+                "Content-Length: 5\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                f"Proxy-Authorization: Basic {tok}\r\n\r\n"
+            ).encode("iso-8859-1"),
+        )
+        assert resp_conflict_te.startswith(b"HTTP/1.1 400 ")
+
+        # 4. Duplicate conflicting Content-Length headers return 400.
+        resp_dup_cl = raw_proxy_exchange(
+            proxy.host,
+            proxy.port,
+            (
+                "POST http://93.184.216.34/upload HTTP/1.1\r\n"
+                "Host: 93.184.216.34\r\n"
+                "Content-Length: 5\r\n"
+                "Content-Length: 10\r\n"
+                f"Proxy-Authorization: Basic {tok}\r\n\r\n"
+            ).encode("iso-8859-1"),
+        )
+        assert resp_dup_cl.startswith(b"HTTP/1.1 400 ")
+
+        # 5. CONNECT forwards pipelined leftover bytes sent immediately after \r\n\r\n.
+        connect_received: list[bytes] = []
+        echo_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        echo_srv.bind(("127.0.0.1", 0))
+        echo_srv.listen(4)
+        echo_port = echo_srv.getsockname()[1]
+
+        def serve_connect_echo():
+            try:
+                conn, _ = echo_srv.accept()
+                with conn:
+                    conn.settimeout(2.0)
+                    data = conn.recv(4096)
+                    connect_received.append(data)
+                    conn.sendall(b"ECHO:" + data)
+            except OSError:
+                pass
+
+        t_conn = threading.Thread(target=serve_connect_echo, daemon=True)
+        t_conn.start()
+
+        monkeypatch.setattr(egress_proxy, "validate_and_resolve_url", lambda url, require_resolution=True: ["93.184.216.34"])
+        monkeypatch.setattr(
+            egress_proxy,
+            "_connect_pinned_ip",
+            lambda ips, port, timeout: orig_create_connection(("127.0.0.1", echo_port), timeout=timeout),
+        )
+        try:
+            pipelined = (
+                "CONNECT public.example:443 HTTP/1.1\r\n"
+                "Host: public.example:443\r\n"
+                f"Proxy-Authorization: Basic {tok}\r\n\r\n"
+                "PIPELINED_TLS_HELLO"
+            ).encode("ascii")
+            resp_connect = raw_proxy_exchange(proxy.host, proxy.port, pipelined)
+            assert resp_connect.startswith(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            assert b"ECHO:PIPELINED_TLS_HELLO" in resp_connect
+            assert connect_received == [b"PIPELINED_TLS_HELLO"]
+        finally:
+            echo_srv.close()
+            t_conn.join(timeout=2.0)
+
+        # 6. _forward_chunked_body waits for full \r\n\r\n trailer terminator across TCP packets.
+        chunked_received: list[bytes] = []
+        chunked_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        chunked_srv.bind(("127.0.0.1", 0))
+        chunked_srv.listen(4)
+        chunked_port = chunked_srv.getsockname()[1]
+
+        def serve_chunked_upstream():
+            try:
+                conn, _ = chunked_srv.accept()
+                with conn:
+                    conn.settimeout(2.0)
+                    buf = bytearray()
+                    while b"X-Trailer-2: two\r\n\r\n" not in buf:
+                        part = conn.recv(4096)
+                        if not part:
+                            break
+                        buf.extend(part)
+                    chunked_received.append(bytes(buf))
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+            except OSError:
+                pass
+
+        t_chunk = threading.Thread(target=serve_chunked_upstream, daemon=True)
+        t_chunk.start()
+        monkeypatch.setattr(
+            egress_proxy,
+            "_connect_pinned_ip",
+            lambda ips, port, timeout: orig_create_connection(("127.0.0.1", chunked_port), timeout=timeout),
+        )
+        try:
+            with orig_create_connection((proxy.host, proxy.port), timeout=5.0) as sock:
+                sock.sendall(
+                    (
+                        "POST http://public.example/chunked HTTP/1.1\r\n"
+                        "Host: public.example\r\n"
+                        "Transfer-Encoding: chunked\r\n"
+                        f"Proxy-Authorization: Basic {tok}\r\n\r\n"
+                        "5\r\nhello\r\n"
+                        "0\r\nX-Trailer-1: one\r\n"
+                    ).encode("ascii")
+                )
+                time.sleep(0.05)
+                sock.sendall(b"X-Trailer-2: two\r\n\r\n")
+                chunks = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+            resp_chunked = b"".join(chunks)
+            assert resp_chunked.endswith(b"\r\n\r\nOK")
+            assert len(chunked_received) == 1
+            assert b"5\r\nhello\r\n0\r\nX-Trailer-1: one\r\nX-Trailer-2: two\r\n\r\n" in chunked_received[0]
+        finally:
+            chunked_srv.close()
+            t_chunk.join(timeout=2.0)
+
+
+@pytest.mark.usefixtures("mock_public_dns")
+def test_ytdlp_fail_closed_handler_wiring_and_4xx_5xx_client_cleanup(monkeypatch):
+    from app.engines import ytdlp as ytdlp_mod
+    from app.engines.ytdlp import (
+        _MAX_ERROR_BODY_BYTES,
+        _PolicyHttpxRH,
+        _install_policy_request_handler,
+        _ydl_opts,
+    )
+    import yt_dlp
+    from yt_dlp.networking.exceptions import HTTPError
+
+    # 1. _install_policy_request_handler fails closed if build_request_director is missing or miswired.
+    with pytest.raises(RuntimeError, match="build_request_director"):
+        _install_policy_request_handler(SimpleNamespace())
+
+    with pytest.raises(RuntimeError, match="sole handler"):
+        _install_policy_request_handler(
+            SimpleNamespace(build_request_director=lambda *_a: SimpleNamespace(handlers={"other": object()}))
+        )
+
+    # 2. _PolicyHttpxRH._send eagerly buffers bounded 4xx/5xx bodies and closes both response and client.
+    events: list[str] = []
+
+    class TrackedStream(httpx.SyncByteStream):
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+
+        def __iter__(self):
+            yield self._payload
+
+        def close(self) -> None:
+            events.append("response_closed")
+
+    class TrackingClient(httpx.Client):
+        def close(self) -> None:
+            events.append("client_closed")
+            super().close()
+
+    oversized_err = b"E" * (_MAX_ERROR_BODY_BYTES + 1024)
+
+    def error_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, stream=TrackedStream(oversized_err))
+
+    monkeypatch.setattr(
+        ytdlp_mod,
+        "policy_client",
+        lambda **kwargs: TrackingClient(transport=httpx.MockTransport(error_handler), follow_redirects=True),
+    )
+
+    with yt_dlp.YoutubeDL(_ydl_opts("https://www.youtube.com/watch?v=dQw4w9WgXcQ")) as ydl:
+        _install_policy_request_handler(ydl)
+        with pytest.raises(HTTPError) as exc_info:
+            ydl.urlopen("https://cdn.example/missing.mp4")
+        assert "response_closed" in events
+        assert "client_closed" in events
+        err_resp = exc_info.value.response
+        assert err_resp.status == 404
+        body = err_resp.read()
+        assert len(body) == _MAX_ERROR_BODY_BYTES
+        assert body == b"E" * _MAX_ERROR_BODY_BYTES
+
+    # 3. Confirm hls_prefer_native=True keeps normal HLS downloads on yt-dlp's native HlsFD (not FFmpegFD).
+    from yt_dlp.downloader import get_suitable_downloader
+
+    with yt_dlp.YoutubeDL(_ydl_opts("https://www.youtube.com/watch?v=dQw4w9WgXcQ", download=True)) as ydl:
+        dl_cls = get_suitable_downloader({"url": "https://cdn.example/index.m3u8", "protocol": "m3u8_native"}, ydl.params)
+        assert dl_cls.__name__ == "HlsFD"
+
+
 def test_blocked_result_url_deduplicates_repeated_urls_and_preserves_field_order(monkeypatch):
     dns_hosts: list[str] = []
 

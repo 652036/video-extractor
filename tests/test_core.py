@@ -437,6 +437,9 @@ def test_ytdlp_extract_offline_preview_and_merge_classification(monkeypatch):
             def extract_info(self, _url, download=False):
                 return info
 
+            def build_request_director(self, *_args, **_kwargs):
+                return None
+
         monkeypatch.setattr("app.engines.ytdlp.yt_dlp.YoutubeDL", FakeYdl)
         return YtDlpEngine().extract("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
