@@ -17,6 +17,8 @@ import com.videoextractor.app.ui.PREVIEW_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
 import com.videoextractor.app.ui.PREVIEW_BUFFER_FOR_PLAYBACK_MS
 import com.videoextractor.app.ui.PREVIEW_MAX_BUFFER_MS
 import com.videoextractor.app.ui.PREVIEW_MIN_BUFFER_MS
+import com.videoextractor.app.ui.PREVIEW_TRACE_SECTION
+import com.videoextractor.app.ui.PreviewStartupTrace
 import com.videoextractor.app.ui.buildPreviewLoadControl
 import com.videoextractor.app.ui.toPreviewPlaybackKey
 import okhttp3.MediaType.Companion.toMediaType
@@ -35,6 +37,7 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.net.Proxy
 import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(UnstableApi::class)
@@ -91,6 +94,7 @@ class PreviewColdStartOptimizationTest {
         assertSame(HttpClients.default.connectionPool, playback.connectionPool)
         assertSame(HttpClients.default.dispatcher, playback.dispatcher)
         assertEquals(30_000, playback.readTimeoutMillis)
+        assertEquals(Proxy.NO_PROXY, playback.proxy)
         assertFalse(playback.followRedirects)
         assertFalse(playback.followSslRedirects)
 
@@ -292,6 +296,52 @@ class PreviewColdStartOptimizationTest {
             base.toPreviewPlaybackKey(),
             base.copy(headers = mapOf("Referer" to "https://other.example.com/")).toPreviewPlaybackKey(),
         )
+    }
+
+    @Test
+    fun benchmarkPlaybackClientIsRemovedFromHttpClients() {
+        val methodNames = HttpClients::class.java.declaredMethods.map { it.name }
+        val fieldNames = HttpClients::class.java.declaredFields.map { it.name }
+        assertFalse(
+            "Expected HttpClients.benchmarkPlayback getter to be removed",
+            methodNames.any { it.contains("benchmarkPlayback", ignoreCase = true) },
+        )
+        assertFalse(
+            "Expected HttpClients.benchmarkPlayback field to be removed",
+            fieldNames.any { it.contains("benchmarkPlayback", ignoreCase = true) },
+        )
+    }
+
+    @Test
+    fun previewStartupTraceBalancesFinishAndAbortExactlyOnce() {
+        val began = mutableListOf<Pair<String, Int>>()
+        val ended = mutableListOf<Pair<String, Int>>()
+
+        val finishedTrace = PreviewStartupTrace(
+            beginSection = { name, cookie -> began += name to cookie },
+            endSection = { name, cookie -> ended += name to cookie },
+        )
+        assertEquals(1, began.size)
+        assertEquals(PREVIEW_TRACE_SECTION, began[0].first)
+        finishedTrace.finish()
+        finishedTrace.finish()
+        finishedTrace.abort()
+        assertEquals(listOf(began[0]), ended)
+
+        began.clear()
+        ended.clear()
+
+        val abortedTrace = PreviewStartupTrace(
+            beginSection = { name, cookie -> began += name to cookie },
+            endSection = { name, cookie -> ended += name to cookie },
+        )
+        assertEquals(1, began.size)
+        assertEquals(PREVIEW_TRACE_SECTION, began[0].first)
+        abortedTrace.abort()
+        assertEquals(listOf(began[0]), ended)
+        abortedTrace.abort()
+        abortedTrace.finish()
+        assertEquals(listOf(began[0]), ended)
     }
 
     @Suppress("UNCHECKED_CAST")
