@@ -730,9 +730,16 @@ object MediaDownloader {
                     }
                     val publishContext = coroutineContext
                     publishContext.ensureActive()
-                    val published = publishIfAllowed {
-                        publishContext.ensureActive()
-                        engine.galleryStore.markComplete(target, mimeType)
+                    val published = try {
+                        publishIfAllowed {
+                            publishContext.ensureActive()
+                            engine.galleryStore.markComplete(target, mimeType)
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (e: Exception) {
+                        coroutineContext.ensureActive()
+                        return@withContext DownloadState.Failed("写入相册失败：${e.message ?: "未知错误"}")
                     }
                     if (!published) {
                         throw CancellationException("Download generation superseded before publish")
