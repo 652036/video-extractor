@@ -18,12 +18,16 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -43,6 +47,7 @@ import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
 import com.videoextractor.app.ui.ExtractorUiState
 import com.videoextractor.app.ui.ExtractorViewModel
+import com.videoextractor.app.ui.InteractiveWebViewDialogContent
 import com.videoextractor.app.ui.MainScreen
 import com.videoextractor.app.ui.VideoExtractorTheme
 import com.videoextractor.app.ui.VideoPlaybackDisplay
@@ -95,6 +100,7 @@ class MainScreenA11yTest {
     private fun sampleVideo(
         downloadRestriction: String? = null,
         ext: String = "mp4",
+        thumbnailUrl: String? = null,
     ): ExtractedVideo = ExtractedVideo(
         title = "离线无障碍测试示例视频",
         directUrl = "https://cdn.example.invalid/sample.$ext",
@@ -102,10 +108,18 @@ class MainScreenA11yTest {
         platform = "演示平台",
         engine = "fixture",
         ext = ext,
-        thumbnailUrl = null,
+        thumbnailUrl = thumbnailUrl,
         filesizeBytes = 4_200_000L,
         downloadRestriction = downloadRestriction,
     )
+
+    private fun hasHeading(): SemanticsMatcher =
+        SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
+
+    private fun hasNoLiveRegion(): SemanticsMatcher =
+        SemanticsMatcher("has no LiveRegion") { node ->
+            node.config.getOrNull(SemanticsProperties.LiveRegion) == null
+        }
 
     @Test
     fun flow1_parseInputProgressAndErrorStatesExposeAccessibleSemantics() {
@@ -277,7 +291,7 @@ class MainScreenA11yTest {
 
     @Test
     fun flow2_previewControlsAndPreviewOnlyRestrictionsExposeAccessibleLabels() {
-        val video = sampleVideo()
+        val video = sampleVideo(thumbnailUrl = "https://cdn.example.invalid/thumb.jpg")
         val vm = createViewModel(
             ExtractorUiState(
                 inputText = video.pageUrl,
@@ -297,6 +311,8 @@ class MainScreenA11yTest {
         composeRule.onNodeWithText("提取成功").assertIsDisplayed()
         composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
             .assert(hasContentDescription("提取成功，${video.platform}，${video.title}"))
+        composeRule.onAllNodesWithText(video.title).assertCountEquals(1)
+        composeRule.onAllNodesWithContentDescription(video.title).assertCountEquals(0)
         composeRule.onNodeWithText(video.title).assertIsDisplayed()
         composeRule.onNodeWithText("演示平台 · MP4", substring = true).assertIsDisplayed()
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在线播放", flowId = "android-flow2")
@@ -506,7 +522,13 @@ class MainScreenA11yTest {
 
         // Downloading state
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "取消下载", flowId = "android-flow3")
-        composeRule.onNodeWithText("下载中 45%", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("下载中 25%")
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
+        composeRule.onAllNodesWithText("下载中 25%")
+            .assertCountEquals(0)
+        composeRule.onNodeWithText("下载中 45%", substring = true)
+            .assertIsDisplayed()
+            .assert(hasNoLiveRegion())
         composeRule.onNodeWithText("已开启前台保活服务", substring = true).assertIsDisplayed()
         ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow3", stateName = "downloading")
 
@@ -523,9 +545,12 @@ class MainScreenA11yTest {
                 )
             )
         }
-        composeRule.onNodeWithText("已保存到相册 (Movies/VideoExtractor)").assertIsDisplayed()
+        composeRule.onNodeWithText("已保存到相册 (Movies/VideoExtractor)")
+            .assertIsDisplayed()
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
         composeRule.onNodeWithText("sample_accessible_video.mp4").assertIsDisplayed()
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "打开", flowId = "android-flow3")
+            .assert(hasNoLiveRegion())
         ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow3", stateName = "saved")
 
         // Download failure state
@@ -555,6 +580,87 @@ class MainScreenA11yTest {
             .assertIsDisplayed()
             .assert(hasLiveRegion(LiveRegionMode.Polite))
         ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow3", stateName = "download-cancelled")
+    }
+
+    @Test
+    fun flow2_downloadCurrentDisablingPreviewDoesNotStealFocusToPreviewButton() {
+        val video = sampleVideo()
+        val vm = createViewModel(
+            ExtractorUiState(
+                inputText = video.pageUrl,
+                result = ExtractResult.Success(video),
+                previewEnabled = false,
+            )
+        )
+
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreen(viewModel = vm)
+            }
+        }
+
+        // User explicitly opens inline preview.
+        composeRule.onNodeWithText("在线播放").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("关闭预览").assertIsDisplayed()
+
+        // Starting download disables preview programmatically; focus must NOT jump back to "在线播放".
+        composeRule.runOnIdle {
+            vm.downloadCurrent()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("在线播放")
+            .assertIsDisplayed()
+            .assertIsNotFocused()
+
+        // Explicitly opening and then closing preview via user taps still restores focus to "在线播放".
+        composeRule.onNodeWithText("在线播放").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("关闭预览").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("在线播放")
+            .assertIsDisplayed()
+            .assertIsFocused()
+
+        ComposeA11yTestHelper.recordFinding(
+            flowId = "android-flow2",
+            checkName = "downloadCurrent() disabling preview does not steal focus back to preview button",
+            wcagCriteria = listOf("SC 2.4.3"),
+            status = "passed",
+            details = "Verified one-shot preview focus transition ignores programmatic preview shutdown during download",
+        )
+    }
+
+    @Test
+    fun flow4_interactiveWebViewDialogExposesHeadingProgressAndPoliteCaptureBanner() {
+        val video = sampleVideo()
+        composeRule.setContent {
+            VideoExtractorTheme {
+                InteractiveWebViewDialogContent(
+                    currentTitle = "内置浏览器嗅探",
+                    loadProgress = 42,
+                    capturedVideo = video,
+                    onClose = {},
+                    onReload = {},
+                    onRetryExtract = {},
+                    onCaptured = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("内置浏览器嗅探")
+            .assertIsDisplayed()
+            .assert(hasHeading())
+        composeRule.onNodeWithContentDescription("网页加载进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("42%"))
+        composeRule.onNodeWithText("已捕获 ${video.platform} 视频候选，请预览确认")
+            .assertIsDisplayed()
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "立即提取", flowId = "android-flow4")
+            .assert(hasNoLiveRegion())
+        ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow4", stateName = "webview-captured")
+        ComposeA11yTestHelper.auditTraversalAndHeadings(composeRule, flowId = "android-flow4", stateName = "webview-captured")
     }
 
     companion object {
