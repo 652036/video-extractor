@@ -35,8 +35,11 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.ProtocolException
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
@@ -49,6 +52,12 @@ class MediaDownloaderEngineTest {
     private lateinit var tempDir: File
     private lateinit var galleryStore: FakeGalleryStore
     private lateinit var client: OkHttpClient
+
+    @Test
+    fun directParallelTargetsRequirePendingMediaStoreRows() {
+        for (sdk in 24..28) assertFalse(MediaDownloader.supportsPendingGalleryWrites(sdk))
+        assertTrue(MediaDownloader.supportsPendingGalleryWrites(29))
+    }
 
     @Before
     fun setUp() {
@@ -177,17 +186,197 @@ class MediaDownloaderEngineTest {
     fun parallelRangeCompleteMp4DownloadSavesExactBytesAndCleansTempFile() = runBlocking {
         val payload = fixtureMp4(1_600_000) // > 512 KB -> 4 parallel workers
         val rangeRequests = AtomicInteger(0)
+        val sawTempFileDuringTransfer = AtomicBoolean(false)
         server.dispatcher = rangeDispatcher(payload, rangeRequests)
 
-        val state = newEngine().downloadToGallery(videoFor()) {}
+        val state = newEngine().downloadToGallery(videoFor()) {
+            if (tempFiles().isNotEmpty()) {
+                sawTempFileDuringTransfer.set(true)
+            }
+        }
         assertTrue("Expected Saved, got $state", state is DownloadState.Saved)
         assertTrue("Expected multiple Range requests (probe + parallel segments), got ${rangeRequests.get()}", rangeRequests.get() >= 3)
+        assertEquals("Expected direct parallel write via openRandomAccess", 1, galleryStore.randomAccessOpenCount.get())
+        assertEquals("Expected zero sequential open() calls for direct parallel write", 0, galleryStore.streamOpenCount.get())
+        assertFalse("Expected zero ve_dl_* temp files during parallel transfer", sawTempFileDuringTransfer.get())
         assertEquals(1, galleryStore.entries.size)
         val entry = galleryStore.entries.single()
         assertTrue(entry.completed.get())
         assertFalse(entry.cleanedUp.get())
         assertArrayEquals(payload, entry.bytes())
         assertTrue("Expected zero leaked ve_dl_* temp files", tempFiles().isEmpty())
+    }
+
+    @Test
+    fun parallelModeStaysActiveWhenFreeSpaceIsTotalBytesPlus15Mb() = runBlocking {
+        val payload = fixtureMp4(1_600_000) // > 512 KB -> 4 parallel workers
+        val rangeRequests = AtomicInteger(0)
+        server.dispatcher = rangeDispatcher(payload, rangeRequests)
+
+        val tightButSufficientSpace = payload.size.toLong() + 15L * 1024L * 1024L
+        val state = newEngine(availableBytesProvider = { tightButSufficientSpace }).downloadToGallery(videoFor()) {}
+        assertTrue("Expected Saved, got $state", state is DownloadState.Saved)
+        assertEquals("Expected parallel mode via openRandomAccess at totalBytes + 15 MB", 1, galleryStore.randomAccessOpenCount.get())
+        assertEquals("Expected no fallback to single-stream", 0, galleryStore.streamOpenCount.get())
+        assertTrue("Expected multiple Range requests, got ${rangeRequests.get()}", rangeRequests.get() >= 3)
+        val entry = galleryStore.entries.single()
+        assertTrue(entry.completed.get())
+        assertFalse(entry.cleanedUp.get())
+        assertArrayEquals(payload, entry.bytes())
+        assertTrue(tempFiles().isEmpty())
+    }
+
+    @Test
+    fun truncatedParallelSegmentFailsAndCleansUpPendingTarget() = runBlocking {
+        val payload = fixtureMp4(700_000)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val range = request.getHeader("Range") ?: return MockResponse().setResponseCode(500)
+                if (range == "bytes=0-${MediaDownloader.MEDIA_PREFIX_BYTES - 1}") {
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .addHeader("Content-Type", "video/mp4")
+                        .addHeader("Content-Range", "bytes 0-${MediaDownloader.MEDIA_PREFIX_BYTES - 1}/${payload.size}")
+                        .addHeader("Content-Length", MediaDownloader.MEDIA_PREFIX_BYTES.toString())
+                        .setBody(Buffer().write(payload, 0, MediaDownloader.MEDIA_PREFIX_BYTES))
+                }
+                val match = Regex("""bytes=(\d+)-(\d+)""").matchEntire(range) ?: return MockResponse().setResponseCode(400)
+                val start = match.groupValues[1].toInt()
+                val end = match.groupValues[2].toInt().coerceAtMost(payload.size - 1)
+                val fullLen = end - start + 1
+                val truncatedLen = (fullLen / 2).coerceAtLeast(1)
+                return MockResponse()
+                    .setResponseCode(206)
+                    .addHeader("Content-Type", "video/mp4")
+                    .addHeader("Content-Range", "bytes $start-$end/${payload.size}")
+                    .addHeader("Content-Length", truncatedLen.toString())
+                    .setBody(Buffer().write(payload, start, truncatedLen))
+            }
+        }
+
+        val state = newEngine().downloadToGallery(videoFor()) {}
+        assertTrue("Expected Failed for truncated parallel segment, got $state", state is DownloadState.Failed)
+        assertEquals(1, galleryStore.randomAccessOpenCount.get())
+        assertEquals(0, galleryStore.streamOpenCount.get())
+        assertTrue(galleryStore.entries.isNotEmpty())
+        assertTrue(galleryStore.entries.none { it.completed.get() })
+        assertTrue(galleryStore.entries.all { it.cleanedUp.get() })
+        assertTrue(tempFiles().isEmpty())
+    }
+
+    @Test
+    fun initOnlyMp4ParallelDownloadFailsIsoBmffValidationAndCleansUp() = runBlocking {
+        val totalBytes = 700_000
+        // Valid ftyp + moov(trak) + free padding, but NO mdat box -> ISO-BMFF validation must reject.
+        val payload = ByteBuffer.allocate(totalBytes).order(ByteOrder.BIG_ENDIAN)
+            .putInt(24).put("ftypisom".toByteArray()).putInt(0).put("isommp42".toByteArray())
+            .putInt(16).put("moov".toByteArray()).putInt(8).put("trak".toByteArray())
+            .putInt(totalBytes - 40).put("free".toByteArray())
+            .array()
+        val rangeRequests = AtomicInteger(0)
+        server.dispatcher = rangeDispatcher(payload, rangeRequests)
+
+        val state = newEngine().downloadToGallery(videoFor()) {}
+        assertTrue("Expected Failed for init-only MP4, got $state", state is DownloadState.Failed)
+        assertEquals(1, galleryStore.randomAccessOpenCount.get())
+        assertEquals(0, galleryStore.streamOpenCount.get())
+        assertEquals(1, galleryStore.entries.size)
+        val entry = galleryStore.entries.single()
+        assertFalse("Init-only MP4 must never call markComplete", entry.completed.get())
+        assertTrue("Init-only MP4 must clean up pending target", entry.cleanedUp.get())
+        assertTrue(tempFiles().isEmpty())
+    }
+
+    @Test
+    fun parallelDownloadSupersededBeforePublishThrowsCancellationAndCleansUp() = runBlocking {
+        val payload = fixtureMp4(700_000)
+        val rangeRequests = AtomicInteger(0)
+        val sawValidatingStage = AtomicBoolean(false)
+        server.dispatcher = rangeDispatcher(payload, rangeRequests)
+
+        var threwCancel = false
+        try {
+            newEngine().downloadToGallery(
+                video = videoFor("/superseded_parallel.mp4"),
+                onProgress = { progress ->
+                    if (progress.stage.contains("校验")) {
+                        sawValidatingStage.set(true)
+                    }
+                },
+                publishIfAllowed = { false },
+            )
+        } catch (_: CancellationException) {
+            threwCancel = true
+        }
+
+        assertTrue("Expected CancellationException when publishIfAllowed returns false", threwCancel)
+        assertTrue("Expected validating progress update before publish", sawValidatingStage.get())
+        assertEquals(1, galleryStore.randomAccessOpenCount.get())
+        assertEquals(0, galleryStore.streamOpenCount.get())
+        assertEquals(1, galleryStore.entries.size)
+        val entry = galleryStore.entries.single()
+        assertFalse("Superseded parallel download must never call markComplete", entry.completed.get())
+        assertTrue("Superseded parallel download must clean up pending target", entry.cleanedUp.get())
+        assertTrue(tempFiles().isEmpty())
+    }
+
+    @Test
+    fun parallelMarkCompleteIoExceptionReturnsFailedWithoutSingleStreamFallback() = runBlocking {
+        val payload = fixtureMp4(700_000)
+        val rangeRequests = AtomicInteger(0)
+        val fullGetRequests = AtomicInteger(0)
+        val delegate = rangeDispatcher(payload, rangeRequests)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.getHeader("Range") == null) {
+                    fullGetRequests.incrementAndGet()
+                }
+                return delegate.dispatch(request)
+            }
+        }
+        val failingStore = FakeGalleryStore(
+            tempDir = tempDir,
+            markCompleteOverride = { _, _ -> throw IOException("MediaStore update returned 0") },
+        )
+
+        val state = newEngine(store = failingStore).downloadToGallery(videoFor("/parallel_publish_fail.mp4")) {}
+        assertTrue("Expected Failed when markComplete throws IOException, got $state", state is DownloadState.Failed)
+        val failureMessage = (state as DownloadState.Failed).error
+        assertTrue("Expected gallery write failure message, got: $failureMessage", failureMessage.contains("写入相册失败"))
+        assertTrue("Expected root cause in failure message, got: $failureMessage", failureMessage.contains("MediaStore update returned 0"))
+        assertEquals("Expected parallel write via openRandomAccess", 1, failingStore.randomAccessOpenCount.get())
+        assertEquals("markComplete IOException must not fall back to single-stream open()", 0, failingStore.streamOpenCount.get())
+        assertEquals("markComplete IOException must not issue single-stream GET request", 0, fullGetRequests.get())
+        assertEquals(1, failingStore.entries.size)
+        val entry = failingStore.entries.single()
+        assertFalse("Failed publish must not mark entry complete", entry.completed.get())
+        assertTrue("Failed publish must clean up pending target", entry.cleanedUp.get())
+        assertTrue(tempFiles().isEmpty())
+    }
+
+    @Test
+    fun openRandomAccessNullOrUnsupportedFallsBackToSingleStream() = runBlocking {
+        val payload = fixtureMp4(700_000)
+        val cases: List<(String, String) -> MediaDownloader.RandomAccessTarget?> = listOf(
+            { _, _ -> null },
+            { _, _ -> throw UnsupportedOperationException("rw descriptor unsupported") },
+        )
+
+        for ((idx, override) in cases.withIndex()) {
+            val fallbackStore = FakeGalleryStore(tempDir, openRandomAccessOverride = override)
+            val rangeRequests = AtomicInteger(0)
+            server.dispatcher = rangeDispatcher(payload, rangeRequests)
+
+            val state = newEngine(store = fallbackStore).downloadToGallery(videoFor("/fallback_$idx.mp4")) {}
+            assertTrue("Expected Saved via single-stream fallback #$idx, got $state", state is DownloadState.Saved)
+            assertEquals(1, fallbackStore.randomAccessOpenCount.get())
+            assertEquals(1, fallbackStore.streamOpenCount.get())
+            val entry = fallbackStore.entries.single()
+            assertTrue(entry.completed.get())
+            assertFalse(entry.cleanedUp.get())
+            assertArrayEquals(payload, entry.bytes())
+            assertTrue(tempFiles().isEmpty())
+        }
     }
 
     @Test
@@ -281,6 +470,7 @@ class MediaDownloaderEngineTest {
         val state = newEngine().downloadToGallery(videoFor()) {}
         assertTrue("Expected Failed, got $state", state is DownloadState.Failed)
         assertTrue(galleryStore.entries.none { it.completed.get() })
+        assertTrue(galleryStore.entries.all { it.cleanedUp.get() })
         assertTrue(tempFiles().isEmpty())
     }
 
@@ -365,6 +555,7 @@ class MediaDownloaderEngineTest {
         }
 
         assertTrue("Expected zero leaked ve_dl_* temp files after cancel, found: ${tempFiles()}", tempFiles().isEmpty())
+        assertTrue("Expected direct gallery entry to have been opened", galleryStore.entries.isNotEmpty())
         assertTrue("Expected no completed gallery entries after cancel", galleryStore.entries.none { it.completed.get() })
         assertTrue("Expected any opened gallery entries to be cleaned up", galleryStore.entries.all { it.cleanedUp.get() })
     }
@@ -925,12 +1116,20 @@ class MediaDownloaderEngineTest {
             }
         }
 
-    private class FakeGalleryStore(private val tempDir: File) : GalleryStore {
-        private val nextId = AtomicInteger(0)
+    private class FakeGalleryStore(
+        private val tempDir: File,
+        private val openRandomAccessOverride: ((String, String) -> MediaDownloader.RandomAccessTarget?)? = null,
+        private val markCompleteOverride: ((MediaDownloader.GalleryTarget, String) -> Unit)? = null,
+    ) : GalleryStore {
+        private val galleryDir = File(tempDir, "fake_gallery").apply { mkdirs() }
+        private val entrySeq = AtomicInteger(0)
         val entries = CopyOnWriteArrayList<FakeEntry>()
+        val streamOpenCount = AtomicInteger(0)
+        val randomAccessOpenCount = AtomicInteger(0)
 
         override fun open(displayName: String, mimeType: String): MediaDownloader.OutputTarget {
-            val entry = FakeEntry(displayName, nextId.incrementAndGet())
+            streamOpenCount.incrementAndGet()
+            val entry = FakeEntry(displayName, id = entrySeq.incrementAndGet())
             entries.add(entry)
             return MediaDownloader.OutputTarget(
                 stream = entry.stream,
@@ -940,11 +1139,40 @@ class MediaDownloaderEngineTest {
             )
         }
 
+        override fun openRandomAccess(displayName: String, mimeType: String): MediaDownloader.RandomAccessTarget? {
+            randomAccessOpenCount.incrementAndGet()
+            openRandomAccessOverride?.let { return it(displayName, mimeType) }
+            val id = entrySeq.incrementAndGet()
+            val backingFile = File(galleryDir, "${id}_$displayName")
+            val raf = RandomAccessFile(backingFile, "rw")
+            val entry = FakeEntry(displayName, id = id, backingFile = backingFile)
+            entries.add(entry)
+            val closeAction = {
+                runCatching { raf.close() }
+                Unit
+            }
+            return MediaDownloader.RandomAccessTarget(
+                channel = raf.channel,
+                uri = null,
+                uriString = entry.uriString,
+                legacyFile = backingFile,
+                closeAction = closeAction,
+                cleanup = {
+                    closeAction()
+                    runCatching { backingFile.delete() }
+                    entry.cleanedUp.set(true)
+                },
+            )
+        }
+
         override fun validateIsoBmff(
-            target: MediaDownloader.OutputTarget,
+            target: MediaDownloader.GalleryTarget,
             expectedLength: Long,
         ): IsoBmffValidator.ValidationResult {
-            val output = File.createTempFile("ve_gallery_test_", ".mp4", tempDir)
+            target.legacyFile?.let { file ->
+                return IsoBmffValidator.validate(file, expectedLength)
+            }
+            val output = File.createTempFile("ve_gallery_test_", ".mp4", galleryDir)
             return try {
                 output.writeBytes(entryFor(target).bytes())
                 IsoBmffValidator.validate(output, expectedLength)
@@ -953,20 +1181,30 @@ class MediaDownloaderEngineTest {
             }
         }
 
-        override fun markComplete(target: MediaDownloader.OutputTarget, mimeType: String) {
+        override fun markComplete(target: MediaDownloader.GalleryTarget, mimeType: String) {
+            markCompleteOverride?.let {
+                it(target, mimeType)
+                return
+            }
             entryFor(target).completed.set(true)
         }
 
-        private fun entryFor(target: MediaDownloader.OutputTarget) =
+        private fun entryFor(target: MediaDownloader.GalleryTarget) =
             entries.single { it.uriString == target.uriString }
 
-        class FakeEntry(displayName: String, id: Int) {
+        class FakeEntry(
+            displayName: String,
+            id: Int,
+            private val backingFile: File? = null,
+        ) {
             val stream = ByteArrayOutputStream()
             val completed = AtomicBoolean(false)
             val cleanedUp = AtomicBoolean(false)
-            val uriString = "content://fake.mediastore/video/$id/$displayName"
+            val uriString = "content://fake.mediastore/video/${id}_$displayName"
 
-            fun bytes(): ByteArray = stream.toByteArray()
+            fun bytes(): ByteArray =
+                backingFile?.let { if (it.exists()) it.readBytes() else byteArrayOf() }
+                    ?: stream.toByteArray()
         }
     }
 }
