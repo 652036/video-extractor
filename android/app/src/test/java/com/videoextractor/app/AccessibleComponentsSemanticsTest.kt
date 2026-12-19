@@ -10,12 +10,18 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import com.videoextractor.app.model.DownloadState
@@ -24,11 +30,14 @@ import com.videoextractor.app.model.ExtractedVideo
 import com.videoextractor.app.ui.AccessibleLinearProgress
 import com.videoextractor.app.ui.DownloadStatusSection
 import com.videoextractor.app.ui.ExtractorUiState
+import com.videoextractor.app.ui.InteractiveWebViewDialogContent
 import com.videoextractor.app.ui.MainScreenContent
+import com.videoextractor.app.ui.PREVIEW_FOCUS_REQUEST_TIMEOUT_MS
 import com.videoextractor.app.ui.StatusCard
 import com.videoextractor.app.ui.VideoExtractorTheme
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -47,6 +56,11 @@ class AccessibleComponentsSemanticsTest {
 
     private fun hasLiveRegion(mode: LiveRegionMode): SemanticsMatcher =
         SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, mode)
+
+    private fun hasNoLiveRegion(): SemanticsMatcher =
+        SemanticsMatcher("has no LiveRegion") { node ->
+            node.config.getOrNull(SemanticsProperties.LiveRegion) == null
+        }
 
     private fun hasStateDescription(expected: String): SemanticsMatcher =
         SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, expected)
@@ -324,6 +338,13 @@ class AccessibleComponentsSemanticsTest {
 
         composeRule.onNodeWithContentDescription("多线程下载中 50%")
             .assert(hasLiveRegion(LiveRegionMode.Polite))
+
+        composeRule.onAllNodesWithText("多线程下载中 50%")
+            .assertCountEquals(0)
+
+        composeRule.onNodeWithText("512.0 KB / 1.0 MB", substring = true)
+            .assertIsDisplayed()
+            .assert(hasNoLiveRegion())
     }
 
     @Test
@@ -361,10 +382,12 @@ class AccessibleComponentsSemanticsTest {
             }
         }
 
-        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+        composeRule.onNodeWithText("已保存到相册 (Movies/VideoExtractor)")
             .assertIsDisplayed()
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
         composeRule.onNodeWithText("打开")
             .assertIsDisplayed()
+            .assert(hasNoLiveRegion())
     }
 
     @Test
@@ -397,6 +420,164 @@ class AccessibleComponentsSemanticsTest {
         composeRule.onNodeWithText("已取消下载并清理临时文件")
             .assertIsDisplayed()
             .assert(hasLiveRegion(LiveRegionMode.Polite))
+    }
+
+    @Test
+    fun interactiveWebViewDialogContentExposesHeadingProgressAndIsolatedCaptureBanner() {
+        val video = sampleVideo()
+        composeRule.setContent {
+            VideoExtractorTheme {
+                InteractiveWebViewDialogContent(
+                    currentTitle = "抖音视频页面",
+                    loadProgress = 64,
+                    capturedVideo = video,
+                    onClose = {},
+                    onReload = {},
+                    onRetryExtract = {},
+                    onCaptured = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("抖音视频页面")
+            .assertIsDisplayed()
+            .assert(hasHeading())
+
+        composeRule.onNodeWithContentDescription("网页加载进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("64%"))
+
+        composeRule.onNodeWithText("已捕获 ${video.platform} 视频候选，请预览确认")
+            .assertIsDisplayed()
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
+
+        composeRule.onNodeWithText("立即提取")
+            .assertIsDisplayed()
+            .assert(hasNoLiveRegion())
+    }
+
+    @Test
+    fun previewToggleCallbackNotFlippingStateDoesNotLeaveStickyFocusRequest() {
+        val video = sampleVideo()
+        var uiState by mutableStateOf(
+            ExtractorUiState(
+                result = ExtractResult.Success(video),
+                previewEnabled = false,
+            )
+        )
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreenContent(
+                    state = uiState,
+                    onEnablePreview = {}, // Intentionally does not flip previewEnabled
+                    onDisablePreview = {}, // Intentionally does not flip previewEnabled
+                )
+            }
+        }
+
+        // Clicking "在线播放" when callback does not flip state must not leave a sticky focus move.
+        composeRule.onNodeWithText("在线播放").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(PREVIEW_FOCUS_REQUEST_TIMEOUT_MS + 50L)
+        composeRule.waitForIdle()
+
+        // Later unrelated transition to previewEnabled = true must not steal focus to "关闭预览".
+        composeRule.runOnIdle {
+            uiState = uiState.copy(previewEnabled = true)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("关闭预览")
+            .assertIsDisplayed()
+            .assertIsNotFocused()
+
+        // Clicking "关闭预览" when callback does not flip state must not leave a sticky focus move.
+        composeRule.onNodeWithText("关闭预览").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(PREVIEW_FOCUS_REQUEST_TIMEOUT_MS + 50L)
+        composeRule.waitForIdle()
+
+        // Later unrelated transition to previewEnabled = false must not steal focus to "在线播放".
+        composeRule.runOnIdle {
+            uiState = uiState.copy(previewEnabled = false)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("在线播放")
+            .assertIsDisplayed()
+            .assertIsNotFocused()
+    }
+
+    @Test
+    fun previewToggleAsyncStateFlipAfterClickStillMovesFocus() {
+        val video = sampleVideo()
+        var uiState by mutableStateOf(
+            ExtractorUiState(
+                result = ExtractResult.Success(video),
+                previewEnabled = false,
+            )
+        )
+        var enableRequests = 0
+        var disableRequests = 0
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreenContent(
+                    state = uiState,
+                    onEnablePreview = { enableRequests++ }, // Returns before previewEnabled flips
+                    onDisablePreview = { disableRequests++ }, // Returns before previewEnabled flips
+                )
+            }
+        }
+
+        // Tap "在线播放": callback returns without flipping previewEnabled synchronously.
+        composeRule.onNodeWithText("在线播放").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, enableRequests)
+
+        // Simulate async ViewModel/StateFlow emission one frame later (within bounded timeout).
+        composeRule.mainClock.advanceTimeBy(50L)
+        composeRule.runOnIdle {
+            uiState = uiState.copy(previewEnabled = true)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("关闭预览")
+            .assertIsDisplayed()
+            .assertIsFocused()
+
+        // Tap "关闭预览": callback returns without flipping previewEnabled synchronously.
+        composeRule.onNodeWithText("关闭预览").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, disableRequests)
+
+        // Simulate async ViewModel/StateFlow emission one frame later (within bounded timeout).
+        composeRule.mainClock.advanceTimeBy(50L)
+        composeRule.runOnIdle {
+            uiState = uiState.copy(previewEnabled = false)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("在线播放")
+            .assertIsDisplayed()
+            .assertIsFocused()
+    }
+
+    @Test
+    fun thumbnailImageDoesNotDuplicateVideoTitleInSemanticsTree() {
+        val video = sampleVideo().copy(thumbnailUrl = "https://cdn.example.invalid/thumb.jpg")
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreenContent(
+                    state = ExtractorUiState(
+                        result = ExtractResult.Success(video),
+                        previewEnabled = false,
+                    ),
+                )
+            }
+        }
+
+        composeRule.onAllNodesWithText(video.title).assertCountEquals(1)
+        composeRule.onAllNodesWithContentDescription(video.title).assertCountEquals(0)
+        // Ensure the root tree still exposes the heading node for the video title.
+        assertTrue(
+            composeRule.onRoot().fetchSemanticsNode().children.isNotEmpty(),
+        )
     }
 
     @Test

@@ -33,10 +33,15 @@ class VideoExtractorApp : Application(), ImageLoaderFactory {
     companion object {
         private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-        fun scheduleRecoveryAfter(context: Context, priorJob: Job? = null): Job {
+        fun scheduleRecoveryAfter(context: Context, priorJob: Job? = null): Job =
+            scheduleRecoveryAfter(context, listOfNotNull(priorJob))
+
+        fun scheduleRecoveryAfter(context: Context, priorJobs: List<Job>): Job {
             val appContext = context.applicationContext
             return recoveryScope.launch {
-                runCatching { priorJob?.join() }
+                for (job in priorJobs) {
+                    runCatching { job.join() }
+                }
                 MediaDownloader.recoverOrphanedArtifacts(appContext)
             }
         }

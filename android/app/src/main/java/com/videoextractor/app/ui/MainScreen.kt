@@ -65,10 +65,12 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -113,6 +115,8 @@ import com.videoextractor.app.download.DownloadService
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -121,21 +125,30 @@ internal const val PREVIEW_TRACE_SECTION = "preview_tap_to_first_frame"
 internal const val PREVIEW_PLAY_BUTTON_TAG = "preview_play_button"
 internal const val VIDEO_PREVIEW_PLAYER_TAG = "video_preview_player"
 internal const val PREVIEW_FIRST_FRAME_DESC = "preview_first_frame_rendered"
+internal const val PREVIEW_PLAYBACK_ERROR_DESC = "preview_playback_error"
 
 private val previewTraceCookieCounter = AtomicInteger(0)
 
-private class PreviewStartupTrace {
+internal class PreviewStartupTrace(
+    private val beginSection: (String, Int) -> Unit = Trace::beginAsyncSection,
+    private val endSection: (String, Int) -> Unit = Trace::endAsyncSection,
+) {
     private val cookie = previewTraceCookieCounter.incrementAndGet()
     private val closed = AtomicBoolean(false)
 
     init {
-        Trace.beginAsyncSection(PREVIEW_TRACE_SECTION, cookie)
+        beginSection(PREVIEW_TRACE_SECTION, cookie)
     }
 
     fun finish() {
         if (closed.compareAndSet(false, true)) {
-            Trace.endAsyncSection(PREVIEW_TRACE_SECTION, cookie)
+            endSection(PREVIEW_TRACE_SECTION, cookie)
         }
+    }
+
+    fun abort() {
+        // Always balance beginAsyncSection. The benchmark separately requires a rendered frame.
+        finish()
     }
 }
 
@@ -593,15 +606,28 @@ internal fun ResultSuccessCard(
     val fixture = video.isBenchmarkFixture()
     var previewTrace by remember(video.directUrl) { mutableStateOf<PreviewStartupTrace?>(null) }
     DisposableEffect(video.directUrl) {
-        onDispose { previewTrace?.finish() }
+        onDispose { previewTrace?.abort() }
     }
     val openPreviewFocusRequester = remember { FocusRequester() }
     val closePreviewFocusRequester = remember { FocusRequester() }
-    var hasToggledPreview by remember(video.directUrl) { mutableStateOf(false) }
+    var previewFocusRequestId by remember(video.directUrl) { mutableIntStateOf(0) }
+    var expectedPreviewEnabled by remember(video.directUrl) { mutableStateOf<Boolean?>(null) }
+    val currentPreviewEnabled by rememberUpdatedState(previewEnabled)
 
-    LaunchedEffect(previewEnabled) {
-        if (hasToggledPreview) {
-            if (previewEnabled) {
+    LaunchedEffect(video.directUrl, previewFocusRequestId) {
+        val requestId = previewFocusRequestId
+        val targetPreviewEnabled = expectedPreviewEnabled ?: return@LaunchedEffect
+        val matched = try {
+            withTimeoutOrNull(PREVIEW_FOCUS_REQUEST_TIMEOUT_MS) {
+                snapshotFlow { currentPreviewEnabled }.first { it == targetPreviewEnabled }
+            } != null
+        } finally {
+            if (previewFocusRequestId == requestId) {
+                expectedPreviewEnabled = null
+            }
+        }
+        if (matched) {
+            if (targetPreviewEnabled) {
                 runCatching { closePreviewFocusRequester.requestFocus() }
             } else {
                 runCatching { openPreviewFocusRequester.requestFocus() }
@@ -625,7 +651,8 @@ internal fun ResultSuccessCard(
             if (previewEnabled) {
                 TextButton(
                     onClick = {
-                        hasToggledPreview = true
+                        expectedPreviewEnabled = false
+                        previewFocusRequestId += 1
                         onDisablePreview()
                     },
                     modifier = Modifier.focusRequester(closePreviewFocusRequester),
@@ -661,9 +688,10 @@ internal fun ResultSuccessCard(
                 }
                 Button(
                     onClick = {
-                        hasToggledPreview = true
+                        expectedPreviewEnabled = true
+                        previewFocusRequestId += 1
                         if (fixture) {
-                            previewTrace?.finish()
+                            previewTrace?.abort()
                             previewTrace = PreviewStartupTrace()
                         }
                         onEnablePreview()
@@ -742,6 +770,7 @@ internal fun ResultSuccessCard(
     }
 }
 
+internal const val PREVIEW_FOCUS_REQUEST_TIMEOUT_MS = 500L
 internal const val PREVIEW_MIN_BUFFER_MS = 10_000
 internal const val PREVIEW_MAX_BUFFER_MS = 20_000
 internal const val PREVIEW_BUFFER_FOR_PLAYBACK_MS = 500
@@ -808,13 +837,9 @@ private fun VideoPreviewPlayer(
     }
 
     val player = remember(playbackKey, fixture, previewTrace) {
-        val playbackCallFactory: Call.Factory = if (fixture) {
-            Call.Factory { request -> HttpClients.benchmarkPlayback.newCall(request) }
-        } else {
-            HttpClients.playbackCallFactory(playbackKey.directUrl)
-        }
+        val playbackCallFactory: Call.Factory = HttpClients.playbackCallFactory(playbackKey.directUrl)
         val dataSourceFactory = OkHttpDataSource.Factory(playbackCallFactory)
-            .setDefaultRequestProperties(if (fixture) emptyMap() else playbackKey.headers)
+            .setDefaultRequestProperties(playbackKey.headers)
         ExoPlayer.Builder(context)
             .setLoadControl(buildPreviewLoadControl())
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
@@ -835,7 +860,7 @@ private fun VideoPreviewPlayer(
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
-                        previewTrace?.finish()
+                        previewTrace?.abort()
                         playbackError = "预览加载失败 (${error.errorCodeName})。" +
                             (latestDownloadUnavailableReason ?: "可以尝试重新解析或下载，结果以实际下载为准。")
                     }
@@ -860,7 +885,7 @@ private fun VideoPreviewPlayer(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            previewTrace?.finish()
+            previewTrace?.abort()
             lifecycleOwner.lifecycle.removeObserver(observer)
             player.release()
         }
@@ -868,7 +893,10 @@ private fun VideoPreviewPlayer(
 
     val fixtureSemantics = if (fixture) {
         Modifier.testTag(VIDEO_PREVIEW_PLAYER_TAG).semantics {
-            if (firstFrameRendered) contentDescription = PREVIEW_FIRST_FRAME_DESC
+            when {
+                playbackError != null -> contentDescription = "$PREVIEW_PLAYBACK_ERROR_DESC: $playbackError"
+                firstFrameRendered -> contentDescription = PREVIEW_FIRST_FRAME_DESC
+            }
         }
     } else {
         Modifier

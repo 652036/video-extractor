@@ -4,33 +4,56 @@ import android.app.Application
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.view.View
+import android.widget.Button
+import android.widget.ImageButton
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.hasContentDescription
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelProvider
+import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
+import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
+import com.videoextractor.app.MainActivity
+import com.videoextractor.app.R
 import com.videoextractor.app.core.AppUpdate
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
 import com.videoextractor.app.ui.ExtractorUiState
 import com.videoextractor.app.ui.ExtractorViewModel
+import com.videoextractor.app.ui.InteractiveWebViewDialogContent
 import com.videoextractor.app.ui.MainScreen
 import com.videoextractor.app.ui.VideoExtractorTheme
+import com.videoextractor.app.ui.VideoPlaybackDisplay
 import org.junit.AfterClass
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.BeforeClass
 import org.junit.Rule
@@ -48,7 +71,7 @@ import org.robolectric.annotation.Config
 class MainScreenA11yTest {
 
     @get:Rule
-    val composeRule = createComposeRule()
+    val composeRule = createAndroidComposeRule<ComponentActivity>()
 
     private fun createViewModel(state: ExtractorUiState): ExtractorViewModel {
         val app = ApplicationProvider.getApplicationContext<Application>()
@@ -77,6 +100,7 @@ class MainScreenA11yTest {
     private fun sampleVideo(
         downloadRestriction: String? = null,
         ext: String = "mp4",
+        thumbnailUrl: String? = null,
     ): ExtractedVideo = ExtractedVideo(
         title = "离线无障碍测试示例视频",
         directUrl = "https://cdn.example.invalid/sample.$ext",
@@ -84,10 +108,18 @@ class MainScreenA11yTest {
         platform = "演示平台",
         engine = "fixture",
         ext = ext,
-        thumbnailUrl = null,
+        thumbnailUrl = thumbnailUrl,
         filesizeBytes = 4_200_000L,
         downloadRestriction = downloadRestriction,
     )
+
+    private fun hasHeading(): SemanticsMatcher =
+        SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
+
+    private fun hasNoLiveRegion(): SemanticsMatcher =
+        SemanticsMatcher("has no LiveRegion") { node ->
+            node.config.getOrNull(SemanticsProperties.LiveRegion) == null
+        }
 
     @Test
     fun flow1_parseInputProgressAndErrorStatesExposeAccessibleSemantics() {
@@ -103,10 +135,20 @@ class MainScreenA11yTest {
         composeRule.onNodeWithText("视频提取").assertIsDisplayed()
         ComposeA11yTestHelper.assertEditableInputPresent(composeRule, flowId = "android-flow1")
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "粘贴", flowId = "android-flow1")
-        composeRule.onNodeWithContentDescription("清空").assertIsDisplayed().assertHasClickAction()
+        val clearBtn = composeRule.onNodeWithContentDescription("清空").assertIsDisplayed().assertHasClickAction()
+        ComposeA11yTestHelper.assertMinimumTouchTarget(clearBtn, label = "清空", flowId = "android-flow1")
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "提取视频", flowId = "android-flow1")
-        composeRule.onNodeWithContentDescription("更多操作").assertIsDisplayed()
+        val moreBtn = composeRule.onNodeWithContentDescription("更多操作").assertIsDisplayed().assertHasClickAction()
+        ComposeA11yTestHelper.assertMinimumTouchTarget(moreBtn, label = "更多操作", flowId = "android-flow1")
         ComposeA11yTestHelper.auditTraversalAndHeadings(composeRule, flowId = "android-flow1", stateName = "initial")
+        composeRule.runOnIdle {
+            ComposeA11yTestHelper.auditViewHierarchyWithAtf(
+                rootView = composeRule.activity.window.decorView,
+                flowId = "android-flow1",
+                stateName = "initial",
+                allowlist = setOf("SpeakableTextPresentCheck" to "AndroidComposeView"),
+            )
+        }
 
         // Parsing in-progress state
         composeRule.runOnIdle {
@@ -249,7 +291,7 @@ class MainScreenA11yTest {
 
     @Test
     fun flow2_previewControlsAndPreviewOnlyRestrictionsExposeAccessibleLabels() {
-        val video = sampleVideo()
+        val video = sampleVideo(thumbnailUrl = "https://cdn.example.invalid/thumb.jpg")
         val vm = createViewModel(
             ExtractorUiState(
                 inputText = video.pageUrl,
@@ -269,6 +311,8 @@ class MainScreenA11yTest {
         composeRule.onNodeWithText("提取成功").assertIsDisplayed()
         composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
             .assert(hasContentDescription("提取成功，${video.platform}，${video.title}"))
+        composeRule.onAllNodesWithText(video.title).assertCountEquals(1)
+        composeRule.onAllNodesWithContentDescription(video.title).assertCountEquals(0)
         composeRule.onNodeWithText(video.title).assertIsDisplayed()
         composeRule.onNodeWithText("演示平台 · MP4", substring = true).assertIsDisplayed()
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "在线播放", flowId = "android-flow2")
@@ -295,6 +339,157 @@ class MainScreenA11yTest {
             wcagCriteria = listOf("SC 4.1.2"),
             status = "passed",
             details = "Verified disabled '当前资源仅供预览' button and HLS explanation text",
+        )
+    }
+
+    @Test
+    fun flow2_previewEnabledInflatesVideoPlaybackDisplayWithAccessibleControls() {
+        val offlineVideo = sampleVideo().copy(
+            directUrl = "file:///nonexistent/offline_a11y_fixture.mp4",
+        )
+        val vm = createViewModel(
+            ExtractorUiState(
+                inputText = offlineVideo.pageUrl,
+                elapsedSeconds = 0.6,
+                result = ExtractResult.Success(offlineVideo),
+                previewEnabled = true,
+            )
+        )
+
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreen(viewModel = vm)
+            }
+        }
+
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "关闭预览", flowId = "android-flow2-preview")
+
+        composeRule.runOnIdle {
+            val playerView = composeRule.activity.findViewById<PlayerView>(R.id.video_player)
+            assertNotNull("Expected PlayerView to be inflated when previewEnabled = true", playerView)
+            playerView.showController()
+
+            val speedButton = playerView.findViewById<Button>(R.id.playback_speed)
+            val fullscreenButton = playerView.findViewById<ImageButton>(R.id.playback_fullscreen)
+            assertNotNull("Expected playback_speed button in video_playback_controls.xml", speedButton)
+            assertNotNull("Expected playback_fullscreen button in video_playback_controls.xml", fullscreenButton)
+
+            assertEquals("播放速度 1×", speedButton.contentDescription?.toString())
+            assertEquals("全屏", fullscreenButton.contentDescription?.toString())
+            ComposeA11yTestHelper.recordFinding(
+                flowId = "android-flow2-preview",
+                checkName = "VideoPlaybackDisplay playback_speed and playback_fullscreen expose content descriptions",
+                wcagCriteria = listOf("SC 4.1.2"),
+                status = "passed",
+                details = "Verified playback_speed='播放速度 1×' and playback_fullscreen='全屏'",
+            )
+
+            ComposeA11yTestHelper.assertViewMinimumTouchTarget(
+                view = speedButton,
+                label = "playback_speed",
+                flowId = "android-flow2-preview",
+            )
+            ComposeA11yTestHelper.assertViewMinimumTouchTarget(
+                view = fullscreenButton,
+                label = "playback_fullscreen",
+                flowId = "android-flow2-preview",
+            )
+
+            // Media3 internal timebar/seek controls populate labels dynamically or via AccessibilityNodeInfo.
+            ComposeA11yTestHelper.auditViewHierarchyWithAtf(
+                rootView = playerView,
+                flowId = "android-flow2-preview",
+                stateName = "video-playback-controls",
+                allowlist = setOf(
+                    "SpeakableTextPresentCheck" to "exo_progress",
+                    "SpeakableTextPresentCheck" to "exo_rew_with_amount",
+                    "SpeakableTextPresentCheck" to "exo_ffwd_with_amount",
+                ),
+            )
+        }
+    }
+
+    @Test
+    fun flow2_playbackErrorExposesAssertiveLiveRegionAndHidesPlayerFromA11y() {
+        val player = composeRule.runOnIdle { ExoPlayer.Builder(composeRule.activity).build() }
+        val errorMessage = "预览加载失败 (ERROR_CODE_IO_UNSPECIFIED)。离线无障碍测试错误"
+
+        composeRule.setContent {
+            DisposableEffect(player) { onDispose { player.release() } }
+            VideoExtractorTheme {
+                VideoPlaybackDisplay(
+                    player = player,
+                    videoSize = VideoSize.UNKNOWN,
+                    speed = 1f,
+                    isFullscreen = false,
+                    isTouchExplorationEnabled = true,
+                    playbackError = errorMessage,
+                    onSpeedChange = {},
+                    onFullscreenChange = {},
+                    modifier = Modifier.size(360.dp, 202.dp),
+                )
+            }
+        }
+
+        composeRule.onNodeWithText(errorMessage).assertIsDisplayed()
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Assertive)).assertIsDisplayed()
+        ComposeA11yTestHelper.auditLiveRegions(
+            rule = composeRule,
+            flowId = "android-flow2-preview",
+            stateName = "playback-error",
+        )
+        composeRule.runOnIdle {
+            val playerView = composeRule.activity.findViewById<PlayerView>(R.id.video_player)
+            assertNotNull("Expected PlayerView to remain attached under error overlay", playerView)
+            assertEquals(
+                View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS,
+                playerView.importantForAccessibility,
+            )
+            ComposeA11yTestHelper.recordFinding(
+                flowId = "android-flow2-preview",
+                checkName = "Playback error exposes assertive live region and hides underlying PlayerView",
+                wcagCriteria = listOf("SC 4.1.3", "SC 4.1.2"),
+                status = "passed",
+                details = "Verified LiveRegionMode.Assertive and IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS",
+            )
+        }
+    }
+
+    @Test
+    fun flow1_shareIntentPopulatesInputAndPreservesAccessibleSemantics() {
+        val sharedUrl = "https://example.invalid/shared/video/42"
+        val context = ApplicationProvider.getApplicationContext<Application>()
+        val shareIntent = Intent(context, MainActivity::class.java).apply {
+            action = Intent.ACTION_SEND
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, "  $sharedUrl  ")
+        }
+
+        ActivityScenario.launch<MainActivity>(shareIntent).use { scenario ->
+            scenario.onActivity { activity ->
+                val vm = ViewModelProvider(activity)[ExtractorViewModel::class.java]
+                assertEquals(sharedUrl, vm.state.value.inputText)
+                assertNull("Expected MainActivity to consume ACTION_SEND intent action", activity.intent.action)
+                ComposeA11yTestHelper.auditViewHierarchyWithAtf(
+                    rootView = activity.window.decorView,
+                    flowId = "android-share-intent",
+                    stateName = "action-send-launch",
+                    allowlist = setOf("SpeakableTextPresentCheck" to "AndroidComposeView"),
+                )
+            }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText(sharedUrl).assertIsDisplayed()
+            ComposeA11yTestHelper.assertEditableInputPresent(composeRule, flowId = "android-share-intent")
+            val clearBtn = composeRule.onNodeWithContentDescription("清空").assertIsDisplayed().assertHasClickAction()
+            ComposeA11yTestHelper.assertMinimumTouchTarget(clearBtn, label = "清空", flowId = "android-share-intent")
+            ComposeA11yTestHelper.assertAccessibleButton(composeRule, "提取视频", flowId = "android-share-intent")
+        }
+        ComposeA11yTestHelper.recordFinding(
+            flowId = "android-share-intent",
+            checkName = "Intent.ACTION_SEND (text/plain) populates input and preserves accessible controls",
+            wcagCriteria = listOf("SC 4.1.2"),
+            status = "passed",
+            details = "Launched MainActivity with ACTION_SEND and verified populated URL and controls",
         )
     }
 
@@ -327,7 +522,13 @@ class MainScreenA11yTest {
 
         // Downloading state
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "取消下载", flowId = "android-flow3")
-        composeRule.onNodeWithText("下载中 45%", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("下载中 25%")
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
+        composeRule.onAllNodesWithText("下载中 25%")
+            .assertCountEquals(0)
+        composeRule.onNodeWithText("下载中 45%", substring = true)
+            .assertIsDisplayed()
+            .assert(hasNoLiveRegion())
         composeRule.onNodeWithText("已开启前台保活服务", substring = true).assertIsDisplayed()
         ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow3", stateName = "downloading")
 
@@ -344,9 +545,12 @@ class MainScreenA11yTest {
                 )
             )
         }
-        composeRule.onNodeWithText("已保存到相册 (Movies/VideoExtractor)").assertIsDisplayed()
+        composeRule.onNodeWithText("已保存到相册 (Movies/VideoExtractor)")
+            .assertIsDisplayed()
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
         composeRule.onNodeWithText("sample_accessible_video.mp4").assertIsDisplayed()
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "打开", flowId = "android-flow3")
+            .assert(hasNoLiveRegion())
         ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow3", stateName = "saved")
 
         // Download failure state
@@ -361,6 +565,102 @@ class MainScreenA11yTest {
         }
         composeRule.onNodeWithText("离线模拟下载失败").assertIsDisplayed()
         ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow3", stateName = "download-failed")
+
+        // Download cancelled state (polite live region, WCAG 2.2 SC 4.1.3 / ARIA22)
+        composeRule.runOnIdle {
+            vm.setStateForTesting(
+                ExtractorUiState(
+                    inputText = video.pageUrl,
+                    result = ExtractResult.Success(video),
+                    downloadState = DownloadState.Cancelled(),
+                )
+            )
+        }
+        composeRule.onNodeWithText("已取消下载并清理临时文件")
+            .assertIsDisplayed()
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
+        ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow3", stateName = "download-cancelled")
+    }
+
+    @Test
+    fun flow2_downloadCurrentDisablingPreviewDoesNotStealFocusToPreviewButton() {
+        val video = sampleVideo()
+        val vm = createViewModel(
+            ExtractorUiState(
+                inputText = video.pageUrl,
+                result = ExtractResult.Success(video),
+                previewEnabled = false,
+            )
+        )
+
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreen(viewModel = vm)
+            }
+        }
+
+        // User explicitly opens inline preview.
+        composeRule.onNodeWithText("在线播放").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("关闭预览").assertIsDisplayed()
+
+        // Starting download disables preview programmatically; focus must NOT jump back to "在线播放".
+        composeRule.runOnIdle {
+            vm.downloadCurrent()
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("在线播放")
+            .assertIsDisplayed()
+            .assertIsNotFocused()
+
+        // Explicitly opening and then closing preview via user taps still restores focus to "在线播放".
+        composeRule.onNodeWithText("在线播放").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("关闭预览").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("在线播放")
+            .assertIsDisplayed()
+            .assertIsFocused()
+
+        ComposeA11yTestHelper.recordFinding(
+            flowId = "android-flow2",
+            checkName = "downloadCurrent() disabling preview does not steal focus back to preview button",
+            wcagCriteria = listOf("SC 2.4.3"),
+            status = "passed",
+            details = "Verified one-shot preview focus transition ignores programmatic preview shutdown during download",
+        )
+    }
+
+    @Test
+    fun flow4_interactiveWebViewDialogExposesHeadingProgressAndPoliteCaptureBanner() {
+        val video = sampleVideo()
+        composeRule.setContent {
+            VideoExtractorTheme {
+                InteractiveWebViewDialogContent(
+                    currentTitle = "内置浏览器嗅探",
+                    loadProgress = 42,
+                    capturedVideo = video,
+                    onClose = {},
+                    onReload = {},
+                    onRetryExtract = {},
+                    onCaptured = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("内置浏览器嗅探")
+            .assertIsDisplayed()
+            .assert(hasHeading())
+        composeRule.onNodeWithContentDescription("网页加载进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("42%"))
+        composeRule.onNodeWithText("已捕获 ${video.platform} 视频候选，请预览确认")
+            .assertIsDisplayed()
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
+        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "立即提取", flowId = "android-flow4")
+            .assert(hasNoLiveRegion())
+        ComposeA11yTestHelper.auditLiveRegions(composeRule, flowId = "android-flow4", stateName = "webview-captured")
+        ComposeA11yTestHelper.auditTraversalAndHeadings(composeRule, flowId = "android-flow4", stateName = "webview-captured")
     }
 
     companion object {
