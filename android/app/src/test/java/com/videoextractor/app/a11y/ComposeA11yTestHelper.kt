@@ -1,5 +1,6 @@
 package com.videoextractor.app.a11y
 
+import android.view.View
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -13,11 +14,19 @@ import androidx.compose.ui.test.junit4.ComposeContentTestRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import com.google.android.apps.common.testing.accessibility.framework.AccessibilityCheckPreset
+import com.google.android.apps.common.testing.accessibility.framework.AccessibilityCheckResult.AccessibilityCheckResultType.ERROR
+import com.google.android.apps.common.testing.accessibility.framework.Parameters
+import com.google.android.apps.common.testing.accessibility.framework.uielement.AccessibilityHierarchyAndroid
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertTrue
 import java.io.File
 import java.time.Instant
+import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Shared Compose semantics assertion and audit reporting helper for JVM Robolectric tests.
@@ -85,7 +94,132 @@ object ComposeA11yTestHelper {
             status = "passed",
             details = "Verified displayed, clickable, and Role.Button on '$text'",
         )
+        assertMinimumTouchTarget(interaction = interaction, label = text, flowId = flowId)
         return interaction
+    }
+
+    /**
+     * Assert that an interactive Compose node meets the minimum touch target size (48dp x 48dp)
+     * and record WCAG 2.2 SC 2.5.8 results in the report.
+     */
+    fun assertMinimumTouchTarget(
+        interaction: SemanticsNodeInteraction,
+        label: String,
+        flowId: String,
+        minSize: Dp = 48.dp,
+    ): SemanticsNodeInteraction {
+        runCatching { interaction.performScrollTo() }
+        val node = interaction.fetchSemanticsNode()
+        val touchBounds = node.touchBoundsInRoot
+        val (width, height, minSizePx) = with(node.layoutInfo.density) {
+            Triple(touchBounds.width.toDp(), touchBounds.height.toDp(), minSize.roundToPx())
+        }
+        val widthPx = touchBounds.width.roundToInt()
+        val heightPx = touchBounds.height.roundToInt()
+        val passed = widthPx >= minSizePx && heightPx >= minSizePx
+        val measured = "${"%.1f".format(Locale.US, width.value)}dp x ${"%.1f".format(Locale.US, height.value)}dp (${widthPx}px x ${heightPx}px)"
+        val required = "${minSize.value.toInt()}dp x ${minSize.value.toInt()}dp (${minSizePx}px)"
+        recordFinding(
+            flowId = flowId,
+            checkName = "Touch target '$label' meets ${minSize.value.toInt()}dp minimum",
+            wcagCriteria = listOf("SC 2.5.8"),
+            status = if (passed) "passed" else "failed",
+            details = "Measured $measured (minimum $required)",
+        )
+        assertTrue(
+            "Expected touch target '$label' to be at least $required, but was $measured",
+            passed,
+        )
+        return interaction
+    }
+
+    /**
+     * Assert that an inflated Android View meets the minimum touch target size (48dp x 48dp)
+     * and record WCAG 2.2 SC 2.5.8 results in the report.
+     */
+    fun assertViewMinimumTouchTarget(
+        view: View,
+        label: String,
+        flowId: String,
+        minSizeDp: Float = 48f,
+    ) {
+        val density = view.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+        val minSizePx = (minSizeDp * density).roundToInt()
+        val widthDp = view.width / density
+        val heightDp = view.height / density
+        val passed = view.width >= minSizePx && view.height >= minSizePx
+        val measured = "${"%.1f".format(Locale.US, widthDp)}dp x ${"%.1f".format(Locale.US, heightDp)}dp (${view.width}px x ${view.height}px)"
+        val required = "${minSizeDp.toInt()}dp x ${minSizeDp.toInt()}dp (${minSizePx}px)"
+        recordFinding(
+            flowId = flowId,
+            checkName = "View touch target '$label' meets ${minSizeDp.toInt()}dp minimum",
+            wcagCriteria = listOf("SC 2.5.8"),
+            status = if (passed) "passed" else "failed",
+            details = "Measured $measured (minimum $required)",
+        )
+        assertTrue(
+            "Expected View touch target '$label' to be at least $required, but was $measured",
+            passed,
+        )
+    }
+
+    /**
+     * Run lightweight Robolectric ATF checks on an inflated Android View hierarchy to catch
+     * View-level speakable-text and touch-target regressions without requiring an emulator.
+     */
+    fun auditViewHierarchyWithAtf(
+        rootView: View,
+        flowId: String,
+        stateName: String,
+        allowlist: Set<Pair<String, String>> = emptySet(),
+    ) {
+        val hierarchy = AccessibilityHierarchyAndroid.newBuilder(rootView).build()
+        val parameters = Parameters()
+        val allErrors = AccessibilityCheckPreset.getAccessibilityHierarchyChecksForPreset(AccessibilityCheckPreset.LATEST)
+            .flatMap { check -> check.runCheckOnHierarchy(hierarchy, null, parameters) }
+            .filter { it.type == ERROR }
+
+        val (allowlisted, unexpected) = allErrors.partition { result ->
+            val checkName = result.sourceCheckClass.simpleName
+            val resName = result.element?.resourceName.orEmpty()
+            val className = result.element?.className?.toString().orEmpty()
+            allowlist.any { (allowedCheck, allowedTarget) ->
+                checkName == allowedCheck &&
+                    (
+                        resName == allowedTarget ||
+                            resName.endsWith(":id/$allowedTarget") ||
+                            className == allowedTarget ||
+                            className.endsWith(".$allowedTarget")
+                        )
+            }
+        }
+
+        val allowlistSummary = if (allowlisted.isEmpty()) {
+            ""
+        } else {
+            val items = allowlisted.joinToString("; ") {
+                val target = it.element?.resourceName ?: it.element?.className?.toString() ?: "unknown"
+                "${it.sourceCheckClass.simpleName}($target)"
+            }
+            " (allowlisted: $items)"
+        }
+        val details = if (unexpected.isEmpty()) {
+            "0 unexpected Robolectric ATF errors$allowlistSummary"
+        } else {
+            unexpected.joinToString(" | ") {
+                val id = it.element?.resourceName ?: it.element?.className?.toString() ?: "no-id"
+                "${it.sourceCheckClass.simpleName}[$id]: ${it.getMessage(Locale.US)}"
+            }
+        }
+
+        recordFinding(
+            flowId = flowId,
+            checkName = "Robolectric ATF View hierarchy audit in '$stateName'",
+            wcagCriteria = listOf("SC 2.5.8", "SC 4.1.2"),
+            status = if (unexpected.isEmpty()) "passed" else "failed",
+            details = details,
+        )
+        assertTrue("Unexpected Robolectric ATF errors in '$stateName': $details", unexpected.isEmpty())
     }
 
     /**

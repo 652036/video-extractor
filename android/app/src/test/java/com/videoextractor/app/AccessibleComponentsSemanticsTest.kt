@@ -99,8 +99,28 @@ class AccessibleComponentsSemanticsTest {
             .assertIsDisplayed()
             .assert(hasHeading())
 
-        composeRule.onNodeWithContentDescription("视频链接或分享口令")
+        composeRule.onNodeWithContentDescription("视频、图片链接或分享口令")
             .assertIsDisplayed()
+    }
+
+    @Test
+    fun imageActionDoesNotStartVideoExtraction() {
+        var images = 0
+        var videos = 0
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreenContent(
+                    state = ExtractorUiState(inputText = "https://example.org/image.png"),
+                    onExtractImages = { images++ },
+                    onStartExtract = { videos++ },
+                )
+            }
+        }
+        composeRule.onNodeWithContentDescription("提取图片").performClick()
+        composeRule.runOnIdle {
+            assertEquals(1, images)
+            assertEquals(0, videos)
+        }
     }
 
     @Test

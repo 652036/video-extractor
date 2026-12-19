@@ -122,21 +122,30 @@ internal const val PREVIEW_TRACE_SECTION = "preview_tap_to_first_frame"
 internal const val PREVIEW_PLAY_BUTTON_TAG = "preview_play_button"
 internal const val VIDEO_PREVIEW_PLAYER_TAG = "video_preview_player"
 internal const val PREVIEW_FIRST_FRAME_DESC = "preview_first_frame_rendered"
+internal const val PREVIEW_PLAYBACK_ERROR_DESC = "preview_playback_error"
 
 private val previewTraceCookieCounter = AtomicInteger(0)
 
-private class PreviewStartupTrace {
+internal class PreviewStartupTrace(
+    private val beginSection: (String, Int) -> Unit = Trace::beginAsyncSection,
+    private val endSection: (String, Int) -> Unit = Trace::endAsyncSection,
+) {
     private val cookie = previewTraceCookieCounter.incrementAndGet()
     private val closed = AtomicBoolean(false)
 
     init {
-        Trace.beginAsyncSection(PREVIEW_TRACE_SECTION, cookie)
+        beginSection(PREVIEW_TRACE_SECTION, cookie)
     }
 
     fun finish() {
         if (closed.compareAndSet(false, true)) {
-            Trace.endAsyncSection(PREVIEW_TRACE_SECTION, cookie)
+            endSection(PREVIEW_TRACE_SECTION, cookie)
         }
+    }
+
+    fun abort() {
+        // Always balance beginAsyncSection. The benchmark separately requires a rendered frame.
+        finish()
     }
 }
 
@@ -245,8 +254,17 @@ fun MainScreen(viewModel: ExtractorViewModel) {
         },
     )
 
+    var imageInput by remember(state.inputText) { mutableStateOf<String?>(null) }
+    imageInput?.let { input ->
+        ImageDialog(input, onDismiss = { imageInput = null }, onCopy = { copyToClipboard(context, it) })
+    }
+
     MainScreenContent(
         state = state,
+        onExtractImages = {
+            viewModel.disablePreview()
+            imageInput = state.inputText
+        },
         snackbarHostState = snackbarHostState,
         onClearLocalCookies = { viewModel.clearLocalCookies() },
         onCheckForUpdates = viewModel::checkForUpdates,
@@ -314,6 +332,7 @@ internal fun MainScreenContent(
     onPasteFromClipboard: () -> Unit = {},
     onClearInput: () -> Unit = {},
     onStartExtract: () -> Unit = {},
+    onExtractImages: () -> Unit = {},
     onEnablePreview: () -> Unit = {},
     onDisablePreview: () -> Unit = {},
     onDownload: () -> Unit = {},
@@ -393,8 +412,8 @@ internal fun MainScreenContent(
             LabeledOutlinedTextField(
                 value = state.inputText,
                 onValueChange = onInputChanged,
-                label = "视频链接或分享口令",
-                placeholder = "粘贴分享口令或视频链接",
+                label = "视频、图片链接或分享口令",
+                placeholder = "粘贴分享口令或链接",
                 modifier = Modifier.fillMaxWidth(),
                 maxLines = 4,
                 leadingIcon = {
@@ -425,6 +444,12 @@ internal fun MainScreenContent(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("粘贴")
                 }
+                LoadingActionButton(
+                    text = "提取图片",
+                    isLoading = false,
+                    enabled = !state.isParsing,
+                    onClick = onExtractImages,
+                )
                 LoadingActionButton(
                     text = "提取视频",
                     isLoading = state.isParsing,
@@ -578,7 +603,7 @@ internal fun ResultSuccessCard(
     val fixture = video.isBenchmarkFixture()
     var previewTrace by remember(video.directUrl) { mutableStateOf<PreviewStartupTrace?>(null) }
     DisposableEffect(video.directUrl) {
-        onDispose { previewTrace?.finish() }
+        onDispose { previewTrace?.abort() }
     }
     val openPreviewFocusRequester = remember { FocusRequester() }
     val closePreviewFocusRequester = remember { FocusRequester() }
@@ -653,7 +678,7 @@ internal fun ResultSuccessCard(
                         expectedPreviewEnabled = true
                         previewFocusRequestId += 1
                         if (fixture) {
-                            previewTrace?.finish()
+                            previewTrace?.abort()
                             previewTrace = PreviewStartupTrace()
                         }
                         onEnablePreview()
@@ -798,13 +823,9 @@ private fun VideoPreviewPlayer(
     }
 
     val player = remember(playbackKey, fixture, previewTrace) {
-        val playbackCallFactory: Call.Factory = if (fixture) {
-            Call.Factory { request -> HttpClients.benchmarkPlayback.newCall(request) }
-        } else {
-            HttpClients.playbackCallFactory(playbackKey.directUrl)
-        }
+        val playbackCallFactory: Call.Factory = HttpClients.playbackCallFactory(playbackKey.directUrl)
         val dataSourceFactory = OkHttpDataSource.Factory(playbackCallFactory)
-            .setDefaultRequestProperties(if (fixture) emptyMap() else playbackKey.headers)
+            .setDefaultRequestProperties(playbackKey.headers)
         ExoPlayer.Builder(context)
             .setLoadControl(buildPreviewLoadControl())
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
@@ -825,7 +846,7 @@ private fun VideoPreviewPlayer(
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
-                        previewTrace?.finish()
+                        previewTrace?.abort()
                         playbackError = "预览加载失败 (${error.errorCodeName})。" +
                             (latestDownloadUnavailableReason ?: "可以尝试重新解析或下载，结果以实际下载为准。")
                     }
@@ -850,7 +871,7 @@ private fun VideoPreviewPlayer(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            previewTrace?.finish()
+            previewTrace?.abort()
             lifecycleOwner.lifecycle.removeObserver(observer)
             player.release()
         }
@@ -858,7 +879,10 @@ private fun VideoPreviewPlayer(
 
     val fixtureSemantics = if (fixture) {
         Modifier.testTag(VIDEO_PREVIEW_PLAYER_TAG).semantics {
-            if (firstFrameRendered) contentDescription = PREVIEW_FIRST_FRAME_DESC
+            when {
+                playbackError != null -> contentDescription = "$PREVIEW_PLAYBACK_ERROR_DESC: $playbackError"
+                firstFrameRendered -> contentDescription = PREVIEW_FIRST_FRAME_DESC
+            }
         }
     } else {
         Modifier

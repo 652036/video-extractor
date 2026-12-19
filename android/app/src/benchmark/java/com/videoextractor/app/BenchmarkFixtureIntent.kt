@@ -26,6 +26,11 @@ internal object BenchmarkFixtureIntent {
             platform = "Benchmark",
             engine = "local-fixture",
             ext = ext,
+            headers = mapOf(
+                "User-Agent" to HttpClients.MOBILE_UA,
+                "Referer" to url,
+                "Accept" to "*/*",
+            ),
             downloadRestriction = "基准测试视频仅用于预览",
         )
     }

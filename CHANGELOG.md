@@ -4,6 +4,17 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)规范。
 
+## [1.4.0] - 2026-12-17
+
+### Android
+
+- 新增公开图片提取，支持 HTTPS 图片直链、静态正文图片和页面分享图，可逐张预览并保存至 `Pictures/VideoExtractor`。
+
+### Web / API
+
+- 新增「提取图片」和 `/api/images` 接口，支持 JPEG、PNG、WebP、GIF。按顺序浏览并下载当前图片，不重新编码。
+- 可识别部分公开页面中与作品 ID 匹配的图集和正文图片。只有分享图时会提示可能是封面。图片模式不执行页面脚本，也不读取本机 Cookie。
+
 ## [1.3.2] - 2026-12-14
 
 ### Android
