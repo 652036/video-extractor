@@ -321,6 +321,40 @@ class MediaDownloaderEngineTest {
     }
 
     @Test
+    fun parallelMarkCompleteIoExceptionReturnsFailedWithoutSingleStreamFallback() = runBlocking {
+        val payload = fixtureMp4(700_000)
+        val rangeRequests = AtomicInteger(0)
+        val fullGetRequests = AtomicInteger(0)
+        val delegate = rangeDispatcher(payload, rangeRequests)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.getHeader("Range") == null) {
+                    fullGetRequests.incrementAndGet()
+                }
+                return delegate.dispatch(request)
+            }
+        }
+        val failingStore = FakeGalleryStore(
+            tempDir = tempDir,
+            markCompleteOverride = { _, _ -> throw IOException("MediaStore update returned 0") },
+        )
+
+        val state = newEngine(store = failingStore).downloadToGallery(videoFor("/parallel_publish_fail.mp4")) {}
+        assertTrue("Expected Failed when markComplete throws IOException, got $state", state is DownloadState.Failed)
+        val failureMessage = (state as DownloadState.Failed).error
+        assertTrue("Expected gallery write failure message, got: $failureMessage", failureMessage.contains("写入相册失败"))
+        assertTrue("Expected root cause in failure message, got: $failureMessage", failureMessage.contains("MediaStore update returned 0"))
+        assertEquals("Expected parallel write via openRandomAccess", 1, failingStore.randomAccessOpenCount.get())
+        assertEquals("markComplete IOException must not fall back to single-stream open()", 0, failingStore.streamOpenCount.get())
+        assertEquals("markComplete IOException must not issue single-stream GET request", 0, fullGetRequests.get())
+        assertEquals(1, failingStore.entries.size)
+        val entry = failingStore.entries.single()
+        assertFalse("Failed publish must not mark entry complete", entry.completed.get())
+        assertTrue("Failed publish must clean up pending target", entry.cleanedUp.get())
+        assertTrue(tempFiles().isEmpty())
+    }
+
+    @Test
     fun openRandomAccessNullOrUnsupportedFallsBackToSingleStream() = runBlocking {
         val payload = fixtureMp4(700_000)
         val cases: List<(String, String) -> MediaDownloader.RandomAccessTarget?> = listOf(
@@ -1085,6 +1119,7 @@ class MediaDownloaderEngineTest {
     private class FakeGalleryStore(
         private val tempDir: File,
         private val openRandomAccessOverride: ((String, String) -> MediaDownloader.RandomAccessTarget?)? = null,
+        private val markCompleteOverride: ((MediaDownloader.GalleryTarget, String) -> Unit)? = null,
     ) : GalleryStore {
         private val galleryDir = File(tempDir, "fake_gallery").apply { mkdirs() }
         private val entrySeq = AtomicInteger(0)
@@ -1147,6 +1182,10 @@ class MediaDownloaderEngineTest {
         }
 
         override fun markComplete(target: MediaDownloader.GalleryTarget, mimeType: String) {
+            markCompleteOverride?.let {
+                it(target, mimeType)
+                return
+            }
             entryFor(target).completed.set(true)
         }
 
