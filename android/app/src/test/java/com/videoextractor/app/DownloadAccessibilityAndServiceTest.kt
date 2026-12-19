@@ -115,10 +115,11 @@ class DownloadAccessibilityAndServiceTest {
         DownloadService.pendingQueue[initialGen] = video
         DownloadBus.setActive(video, DownloadState.Downloading(0.4f, 400L, 1000L))
 
-        val cancelledTitle = DownloadService.cancelSynchronously(emitCancelledState = true)
+        val cancelResult = DownloadService.cancelSynchronously(emitCancelledState = true)
 
-        assertEquals(video.title, cancelledTitle)
-        assertTrue(DownloadBus.currentGen.get() > initialGen)
+        assertEquals(video.title, cancelResult.cancelledTitle)
+        assertEquals(DownloadBus.currentGen.get(), cancelResult.generation)
+        assertTrue(cancelResult.generation > initialGen)
         assertTrue(DownloadService.pendingQueue.isEmpty())
         assertTrue(DownloadBus.state.value is DownloadState.Cancelled)
         assertEquals(video, DownloadBus.activeVideo.value)

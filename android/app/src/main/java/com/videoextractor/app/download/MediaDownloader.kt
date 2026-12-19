@@ -87,6 +87,12 @@ internal class MediaDownloaderEngine(
         video: ExtractedVideo,
         onProgress: (DownloadState.Downloading) -> Unit,
     ): DownloadState = MediaDownloader.downloadToGallery(this, video, onProgress)
+
+    suspend fun downloadToGallery(
+        video: ExtractedVideo,
+        onProgress: (DownloadState.Downloading) -> Unit,
+        publishIfAllowed: (() -> Unit) -> Boolean,
+    ): DownloadState = MediaDownloader.downloadToGallery(this, video, onProgress, publishIfAllowed)
 }
 
 object MediaDownloader {
@@ -487,6 +493,10 @@ object MediaDownloader {
         context: Context,
         video: ExtractedVideo,
         onProgress: (DownloadState.Downloading) -> Unit,
+        publishIfAllowed: (() -> Unit) -> Boolean = { publish ->
+            publish()
+            true
+        },
     ): DownloadState = MediaDownloaderEngine(
         httpClient = HttpClients.downloadH1,
         singleStreamClient = HttpClients.download,
@@ -494,12 +504,16 @@ object MediaDownloader {
         availableBytesProvider = ::availableBytesAt,
         tempDirProvider = { context.cacheDir },
         galleryStore = AndroidMediaStoreGalleryStore(context),
-    ).downloadToGallery(video, onProgress)
+    ).downloadToGallery(video, onProgress, publishIfAllowed)
 
     internal suspend fun downloadToGallery(
         engine: MediaDownloaderEngine,
         video: ExtractedVideo,
         onProgress: (DownloadState.Downloading) -> Unit,
+        publishIfAllowed: (() -> Unit) -> Boolean = { publish ->
+            publish()
+            true
+        },
     ): DownloadState = withContext(Dispatchers.IO) {
         video.downloadUnavailableReason?.let { reason ->
             return@withContext DownloadState.Failed(reason)
@@ -597,6 +611,7 @@ object MediaDownloader {
                     expectedTotalBytes = probeInfo.totalBytes,
                     openOutput = { engine.galleryStore.open(displayName, mimeType) },
                     markComplete = { engine.galleryStore.markComplete(it, mimeType) },
+                    publishIfAllowed = publishIfAllowed,
                 )
             } catch (ce: CancellationException) {
                 throw ce
@@ -637,6 +652,7 @@ object MediaDownloader {
             validateIsoBmff = engine.galleryStore::validateIsoBmff,
             markComplete = { engine.galleryStore.markComplete(it, mimeType) },
             onProgress = onProgress,
+            publishIfAllowed = publishIfAllowed,
             retryDelayMs = engine.retryDelayMs,
         )
     }
@@ -808,6 +824,10 @@ object MediaDownloader {
         validateIsoBmff: (OutputTarget, Long) -> IsoBmffValidator.ValidationResult,
         markComplete: (OutputTarget) -> Unit,
         onProgress: (DownloadState.Downloading) -> Unit,
+        publishIfAllowed: (() -> Unit) -> Boolean = { publish ->
+            publish()
+            true
+        },
         retryDelayMs: (Int) -> Long = { attempt -> 300L * attempt },
     ): DownloadState = withContext(Dispatchers.IO) {
         var lastFailure = DownloadState.Failed("网络下载失败：未知错误")
@@ -921,13 +941,19 @@ object MediaDownloader {
                         }
                     }
                     coroutineContext.ensureActive()
-                    try {
-                        markComplete(outTarget)
+                    val published = try {
+                        publishIfAllowed {
+                            coroutineContext.ensureActive()
+                            markComplete(outTarget)
+                        }
                     } catch (ce: CancellationException) {
                         throw ce
                     } catch (e: Exception) {
                         coroutineContext.ensureActive()
                         return@executeCancellable DownloadState.Failed("网络下载失败：${e.message ?: "未知错误"}")
+                    }
+                    if (!published) {
+                        throw CancellationException("Download generation superseded before publish")
                     }
                     completed = true
                     DownloadState.Saved(displayName = displayName, uriString = outTarget.uriString)
@@ -1005,6 +1031,10 @@ object MediaDownloader {
         openOutput: () -> OutputTarget?,
         markComplete: (OutputTarget) -> Unit,
         openSourceStream: (File) -> InputStream = ::FileInputStream,
+        publishIfAllowed: (() -> Unit) -> Boolean = { publish ->
+            publish()
+            true
+        },
     ): DownloadState {
         var target: OutputTarget? = null
         var completed = false
@@ -1060,8 +1090,15 @@ object MediaDownloader {
             if (copiedBytes != srcLength) {
                 return DownloadState.Failed("写入系统相册不完整（已写入 $copiedBytes / $srcLength 字节），已自动清理残余文件")
             }
-            coroutineContext.ensureActive()
-            markComplete(outTarget)
+            val publishContext = coroutineContext
+            publishContext.ensureActive()
+            val published = publishIfAllowed {
+                publishContext.ensureActive()
+                markComplete(outTarget)
+            }
+            if (!published) {
+                throw CancellationException("Download generation superseded before publish")
+            }
             completed = true
             DownloadState.Saved(displayName = displayName, uriString = outTarget.uriString)
         } catch (ce: CancellationException) {
