@@ -1,6 +1,7 @@
 package com.videoextractor.app.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -9,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -51,7 +53,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -81,7 +82,6 @@ import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -105,14 +105,15 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.tracing.Trace
-import coil.ImageLoader
 import coil.compose.AsyncImage
 import com.videoextractor.app.BuildConfig
 import com.videoextractor.app.R
 import com.videoextractor.app.core.HttpClients
+import com.videoextractor.app.download.DownloadService
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
+import okhttp3.Call
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -147,11 +148,29 @@ fun MainScreen(viewModel: ExtractorViewModel) {
     val state by viewModel.state.collectAsState()
     val appUpdateState by viewModel.appUpdateState.collectAsState()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
+
+    DisposableEffect(lifecycleOwner, context, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.setDownloadNotificationsEnabled(
+                    DownloadService.areDownloadNotificationsEnabled(context),
+                )
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
-    ) { _ ->
+    ) { granted ->
+        viewModel.setDownloadNotificationsEnabled(
+            granted && DownloadService.areDownloadNotificationsEnabled(context),
+        )
         // Start download regardless; Foreground Service still runs even if notification is denied.
         viewModel.downloadCurrent()
     }
@@ -160,6 +179,9 @@ fun MainScreen(viewModel: ExtractorViewModel) {
         contract = ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
+            viewModel.setDownloadNotificationsEnabled(
+                DownloadService.areDownloadNotificationsEnabled(context),
+            )
             viewModel.downloadCurrent()
         } else {
             viewModel.showToast("需要存储权限才能保存视频到相册")
@@ -187,6 +209,9 @@ fun MainScreen(viewModel: ExtractorViewModel) {
                 return
             }
         }
+        viewModel.setDownloadNotificationsEnabled(
+            DownloadService.areDownloadNotificationsEnabled(context),
+        )
         viewModel.downloadCurrent()
     }
 
@@ -219,8 +244,17 @@ fun MainScreen(viewModel: ExtractorViewModel) {
         },
     )
 
+    var imageInput by remember(state.inputText) { mutableStateOf<String?>(null) }
+    imageInput?.let { input ->
+        ImageDialog(input, onDismiss = { imageInput = null }, onCopy = { copyToClipboard(context, it) })
+    }
+
     MainScreenContent(
         state = state,
+        onExtractImages = {
+            viewModel.disablePreview()
+            imageInput = state.inputText
+        },
         snackbarHostState = snackbarHostState,
         onClearLocalCookies = { viewModel.clearLocalCookies() },
         onCheckForUpdates = viewModel::checkForUpdates,
@@ -237,6 +271,7 @@ fun MainScreen(viewModel: ExtractorViewModel) {
             }.getOrNull()
             if (!clip.isNullOrBlank()) {
                 viewModel.onInputChanged(clip)
+                viewModel.showToast("已粘贴剪贴板内容")
             } else {
                 viewModel.showToast("剪贴板为空")
             }
@@ -247,6 +282,11 @@ fun MainScreen(viewModel: ExtractorViewModel) {
         onDisablePreview = { viewModel.disablePreview() },
         onDownload = { requestDownloadWithPermissions() },
         onCancelDownload = { viewModel.cancelDownload() },
+        onOpenNotificationSettings = {
+            if (!openAppNotificationSettings(context)) {
+                viewModel.showToast("无法打开通知设置，请在系统设置中开启通知权限")
+            }
+        },
         onCopyDirect = { directUrl ->
             copyToClipboard(context, directUrl)
             viewModel.showToast("已复制视频直链")
@@ -282,10 +322,12 @@ internal fun MainScreenContent(
     onPasteFromClipboard: () -> Unit = {},
     onClearInput: () -> Unit = {},
     onStartExtract: () -> Unit = {},
+    onExtractImages: () -> Unit = {},
     onEnablePreview: () -> Unit = {},
     onDisablePreview: () -> Unit = {},
     onDownload: () -> Unit = {},
     onCancelDownload: () -> Unit = {},
+    onOpenNotificationSettings: () -> Unit = {},
     onCopyDirect: (String) -> Unit = {},
     onOpenSaved: (String) -> Unit = {},
     onOpenInteractiveBrowser: (String) -> Unit = {},
@@ -360,8 +402,8 @@ internal fun MainScreenContent(
             LabeledOutlinedTextField(
                 value = state.inputText,
                 onValueChange = onInputChanged,
-                label = "视频链接或分享口令",
-                placeholder = "粘贴分享口令或视频链接",
+                label = "视频、图片链接或分享口令",
+                placeholder = "粘贴分享口令或链接",
                 modifier = Modifier.fillMaxWidth(),
                 maxLines = 4,
                 leadingIcon = {
@@ -393,6 +435,12 @@ internal fun MainScreenContent(
                     Text("粘贴")
                 }
                 LoadingActionButton(
+                    text = "提取图片",
+                    isLoading = false,
+                    enabled = !state.isParsing,
+                    onClick = onExtractImages,
+                )
+                LoadingActionButton(
                     text = "提取视频",
                     isLoading = state.isParsing,
                     loadingStateDescription = "正在解析视频链接",
@@ -406,17 +454,48 @@ internal fun MainScreenContent(
                 )
             }
 
+            val politeAnnouncement = when {
+                state.isParsing && state.stageMessage.isNotBlank() -> state.stageMessage
+                else -> when (val res = state.result) {
+                    is ExtractResult.Success -> "提取成功，${res.video.platform}，${res.video.title}"
+                    is ExtractResult.NeedsAuth -> "${res.platform} 需要登录或风控验证，${res.message}"
+                    is ExtractResult.NoVideo -> "未发现视频内容，${res.message}"
+                    else -> ""
+                }
+            }
+            val assertiveAnnouncement = if (!state.isParsing) {
+                when (val res = state.result) {
+                    is ExtractResult.Blocked -> "不支持该平台，${res.message}"
+                    is ExtractResult.Failure -> "解析未成功，${res.message}"
+                    else -> ""
+                }
+            } else {
+                ""
+            }
+
+            // Keep polite and assertive announcers persistently mounted so TalkBack announces
+            // parsing stage changes and extraction outcomes without moving focus.
+            MountedLiveAnnouncer(
+                announcement = politeAnnouncement,
+                liveRegionMode = LiveRegionMode.Polite,
+            )
+            MountedLiveAnnouncer(
+                announcement = assertiveAnnouncement,
+                liveRegionMode = LiveRegionMode.Assertive,
+            )
+
             if (state.isParsing && state.stageMessage.isNotBlank()) {
                 Spacer(modifier = Modifier.height(10.dp))
-                LinearProgressIndicator(
+                AccessibleLinearProgress(
+                    contentDescription = "视频解析进度",
+                    stateDescription = state.stageMessage,
                     modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)),
                     color = colors.primary,
                     trackColor = colors.surfaceVariant,
                 )
                 Spacer(modifier = Modifier.height(6.dp))
-                AccessibleStatusText(
+                Text(
                     text = state.stageMessage,
-                    liveRegionMode = LiveRegionMode.Polite,
                     color = colors.primary,
                     fontSize = 13.sp,
                 )
@@ -428,7 +507,7 @@ internal fun MainScreenContent(
                 Spacer(modifier = Modifier.height(16.dp))
             }
 
-            // Keep the result container wrapper mounted so TalkBack reliably announces live-region transitions.
+            // Keep the result container wrapper mounted alongside the persistent announcers.
             Box(modifier = Modifier.fillMaxWidth()) {
                 when (val res = state.result) {
                     is ExtractResult.Success -> {
@@ -436,10 +515,12 @@ internal fun MainScreenContent(
                             video = res.video,
                             previewEnabled = state.previewEnabled,
                             downloadState = state.downloadState,
+                            downloadNotificationsEnabled = state.downloadNotificationsEnabled,
                             onEnablePreview = onEnablePreview,
                             onDisablePreview = onDisablePreview,
                             onDownload = onDownload,
                             onCancelDownload = onCancelDownload,
+                            onOpenNotificationSettings = onOpenNotificationSettings,
                             onCopyDirect = { onCopyDirect(res.video.directUrl) },
                             onOpenSaved = onOpenSaved,
                         )
@@ -450,7 +531,7 @@ internal fun MainScreenContent(
                             title = "${res.platform} 需要登录或风控验证",
                             message = res.message,
                             accentColor = colors.tertiary,
-                            liveRegionMode = LiveRegionMode.Polite,
+                            liveRegionMode = null,
                             actionLabel = "在内置浏览器打开",
                             onAction = { onOpenInteractiveBrowser(res.pageUrl) },
                         )
@@ -461,7 +542,7 @@ internal fun MainScreenContent(
                             title = "未发现视频内容",
                             message = res.message,
                             accentColor = colors.tertiary,
-                            liveRegionMode = LiveRegionMode.Polite,
+                            liveRegionMode = null,
                         )
                     }
 
@@ -470,7 +551,7 @@ internal fun MainScreenContent(
                             title = "不支持该平台",
                             message = res.message,
                             accentColor = colors.error,
-                            liveRegionMode = LiveRegionMode.Assertive,
+                            liveRegionMode = null,
                         )
                     }
 
@@ -479,7 +560,7 @@ internal fun MainScreenContent(
                             title = "解析未成功",
                             message = res.message,
                             accentColor = colors.error,
-                            liveRegionMode = LiveRegionMode.Assertive,
+                            liveRegionMode = null,
                             actionLabel = if (res.allowBrowserFallback && !res.pageUrl.isNullOrBlank()) "在内置浏览器打开嗅探" else null,
                             onAction = res.pageUrl?.takeIf { res.allowBrowserFallback }?.let { target -> { onOpenInteractiveBrowser(target) } },
                         )
@@ -499,27 +580,20 @@ internal fun ResultSuccessCard(
     video: ExtractedVideo,
     previewEnabled: Boolean,
     downloadState: DownloadState,
+    downloadNotificationsEnabled: Boolean = true,
     onEnablePreview: () -> Unit,
     onDisablePreview: () -> Unit,
     onDownload: () -> Unit,
     onCancelDownload: () -> Unit,
+    onOpenNotificationSettings: () -> Unit = {},
     onCopyDirect: () -> Unit,
     onOpenSaved: (String) -> Unit,
 ) {
-    val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     val fixture = video.isBenchmarkFixture()
     var previewTrace by remember(video.directUrl) { mutableStateOf<PreviewStartupTrace?>(null) }
     DisposableEffect(video.directUrl) {
         onDispose { previewTrace?.finish() }
-    }
-    val imageLoader = remember(context) {
-        ImageLoader.Builder(context)
-            .okHttpClient(HttpClients.default)
-            .build()
-    }
-    DisposableEffect(imageLoader) {
-        onDispose { imageLoader.shutdown() }
     }
     val openPreviewFocusRequester = remember { FocusRequester() }
     val closePreviewFocusRequester = remember { FocusRequester() }
@@ -540,17 +614,13 @@ internal fun ResultSuccessCard(
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            LiveStatusRegion(
-                liveRegionMode = LiveRegionMode.Polite,
+            Row(
                 modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Icon(Icons.Default.CheckCircle, contentDescription = null, tint = colors.primary)
-                    SectionHeading(text = "提取成功", color = colors.onBackground, fontSize = 18.sp)
-                }
+                Icon(Icons.Default.CheckCircle, contentDescription = null, tint = colors.primary)
+                SectionHeading(text = "提取成功", color = colors.onBackground, fontSize = 18.sp)
             }
             if (previewEnabled) {
                 TextButton(
@@ -585,7 +655,6 @@ internal fun ResultSuccessCard(
                     AsyncImage(
                         model = video.thumbnailUrl,
                         contentDescription = null,
-                        imageLoader = imageLoader,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize(),
                     )
@@ -655,7 +724,12 @@ internal fun ResultSuccessCard(
             }
         }
 
-        DownloadStatusSection(downloadState = downloadState, onOpenSaved = onOpenSaved)
+        DownloadStatusSection(
+            downloadState = downloadState,
+            onOpenSaved = onOpenSaved,
+            notificationsEnabled = downloadNotificationsEnabled,
+            onOpenNotificationSettings = onOpenNotificationSettings,
+        )
         TextButton(
             onClick = onCopyDirect,
             modifier = Modifier.fillMaxWidth(),
@@ -734,8 +808,12 @@ private fun VideoPreviewPlayer(
     }
 
     val player = remember(playbackKey, fixture, previewTrace) {
-        val playbackClient = if (fixture) HttpClients.benchmarkPlayback else HttpClients.playback(playbackKey.directUrl)
-        val dataSourceFactory = OkHttpDataSource.Factory(playbackClient)
+        val playbackCallFactory: Call.Factory = if (fixture) {
+            Call.Factory { request -> HttpClients.benchmarkPlayback.newCall(request) }
+        } else {
+            HttpClients.playbackCallFactory(playbackKey.directUrl)
+        }
+        val dataSourceFactory = OkHttpDataSource.Factory(playbackCallFactory)
             .setDefaultRequestProperties(if (fixture) emptyMap() else playbackKey.headers)
         ExoPlayer.Builder(context)
             .setLoadControl(buildPreviewLoadControl())
@@ -811,4 +889,24 @@ private fun VideoPreviewPlayer(
 private fun copyToClipboard(context: Context, text: String) {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     cm.setPrimaryClip(ClipData.newPlainText("video_url", text))
+}
+
+internal fun openAppNotificationSettings(context: Context): Boolean {
+    val extraFlags = if (context !is Activity) Intent.FLAG_ACTIVITY_NEW_TASK else 0
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        val notifIntent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            addFlags(extraFlags)
+        }
+        if (runCatching { context.startActivity(notifIntent) }.isSuccess) {
+            return true
+        }
+    }
+    val detailsIntent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.fromParts("package", context.packageName, null),
+    ).apply {
+        addFlags(extraFlags)
+    }
+    return runCatching { context.startActivity(detailsIntent) }.isSuccess
 }

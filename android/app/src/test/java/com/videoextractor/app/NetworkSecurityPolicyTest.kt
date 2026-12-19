@@ -107,6 +107,25 @@ class NetworkSecurityPolicyTest {
     }
 
     @Test
+    fun singleStreamDownloadClientKeepsLongTimeoutAndSecurityPolicies() {
+        val downloadClient = HttpClients.download
+        assertEquals(120_000, downloadClient.readTimeoutMillis)
+        assertEquals(java.net.Proxy.NO_PROXY, downloadClient.proxy)
+        assertTrue(downloadClient.dns is PublicOnlyDns)
+        assertTrue(downloadClient.interceptors.any { it is PolicyRedirectInterceptor })
+        assertFalse(downloadClient.followRedirects)
+        assertFalse(downloadClient.followSslRedirects)
+        assertTrue(downloadClient.protocols.contains(Protocol.HTTP_2))
+
+        val parallelClient = HttpClients.downloadH1
+        assertEquals(25_000, parallelClient.readTimeoutMillis)
+        assertEquals(listOf(Protocol.HTTP_1_1), parallelClient.protocols)
+        assertEquals(java.net.Proxy.NO_PROXY, parallelClient.proxy)
+        assertTrue(parallelClient.dns is PublicOnlyDns)
+        assertTrue(parallelClient.interceptors.any { it is PolicyRedirectInterceptor })
+    }
+
+    @Test
     fun publicOnlyDnsRejectsNonPublicAndMixedDualStackResponses() {
         val publicV4 = InetAddress.getByAddress("public.example", byteArrayOf(93, 184.toByte(), 216.toByte(), 34))
         val publicV6 = InetAddress.getByAddress(
@@ -294,10 +313,13 @@ class NetworkSecurityPolicyTest {
         assertNull("Stale result should be cleared on new share intent", state.result)
         assertFalse("Share intent should not auto-start parsing", state.isParsing)
         assertFalse("engine.extract must not be invoked on ACTION_SEND", extractInvoked)
+        assertEquals("已接收分享链接", state.snackbarMessage)
 
-        // Blank shared text should be ignored
+        // Blank shared text should be ignored without emitting a snackbar
+        vm.clearSnackbar()
         vm.onSharedTextReceived("   ")
         assertEquals("https://www.bilibili.com/video/BV1xx411c7mD", vm.state.value.inputText)
+        assertNull(vm.state.value.snackbarMessage)
         assertFalse(extractInvoked)
     }
 }
