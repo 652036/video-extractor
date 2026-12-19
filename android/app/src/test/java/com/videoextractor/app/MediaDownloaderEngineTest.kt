@@ -10,6 +10,7 @@ import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractedVideo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
@@ -491,7 +492,7 @@ class MediaDownloaderEngineTest {
             }
             .build()
 
-        // 1. Parallel Range download uses httpClient (probe + parallel segments) and never singleStreamClient
+        // 1. Parallel Range download probes on singleStreamClient and runs parallel segments on httpClient
         val parallelPayload = fixtureMp4(1_200_000)
         val rangeCounter = AtomicInteger(0)
         server.dispatcher = rangeDispatcher(parallelPayload, rangeCounter)
@@ -500,10 +501,32 @@ class MediaDownloaderEngineTest {
             singleStreamClient = longTimeoutSingleClient,
         ).downloadToGallery(videoFor("/parallel.mp4")) {}
         assertTrue("Expected Saved for parallel download, got $parallelState", parallelState is DownloadState.Saved)
-        assertTrue("Expected httpClient to handle probe + parallel segments", h1Calls.get() >= 3)
-        assertEquals("Expected singleStreamClient not to be used for parallel download", 0, singleStreamCalls.get())
+        assertTrue("Expected httpClient to handle parallel segments", h1Calls.get() >= 2)
+        assertEquals("Expected only probe on singleStreamClient for parallel download", 1, singleStreamCalls.get())
 
-        // 2. Single-stream download uses singleStreamClient and survives a slow response exceeding h1Client timeout
+        // 2. Reused 200 OK probe streams on singleStreamClient and survives slow body exceeding h1Client timeout
+        h1Calls.set(0)
+        singleStreamCalls.set(0)
+        val reusedPayload = fixtureMp4(64 * 1024)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return MockResponse()
+                    .setResponseCode(200)
+                    .addHeader("Content-Type", "video/mp4")
+                    .addHeader("Content-Length", reusedPayload.size.toString())
+                    .setBodyDelay(350, TimeUnit.MILLISECONDS)
+                    .setBody(Buffer().write(reusedPayload))
+            }
+        }
+        val reusedState = newEngine(
+            httpClient = h1Client,
+            singleStreamClient = longTimeoutSingleClient,
+        ).downloadToGallery(videoFor("/reused_single.mp4")) {}
+        assertTrue("Expected Saved for slow reused 200 OK download, got $reusedState", reusedState is DownloadState.Saved)
+        assertEquals("Expected httpClient not to be used for reused 200 OK download", 0, h1Calls.get())
+        assertEquals("Expected single reused 200 OK request on singleStreamClient", 1, singleStreamCalls.get())
+
+        // 3. Fallback single-stream download (after small 206 probe) also uses singleStreamClient
         h1Calls.set(0)
         singleStreamCalls.set(0)
         val singlePayload = fixtureMp4(64 * 1024)
@@ -527,8 +550,72 @@ class MediaDownloaderEngineTest {
             singleStreamClient = longTimeoutSingleClient,
         ).downloadToGallery(videoFor("/single.mp4")) {}
         assertTrue("Expected Saved for slow single-stream download, got $singleState", singleState is DownloadState.Saved)
-        assertEquals("Expected only probe on httpClient", 1, h1Calls.get())
-        assertEquals("Expected single-stream GET on singleStreamClient", 1, singleStreamCalls.get())
+        assertEquals("Expected httpClient not to be used for single-stream fallback", 0, h1Calls.get())
+        assertEquals("Expected probe + single-stream GET on singleStreamClient", 2, singleStreamCalls.get())
+    }
+
+    @Test
+    fun reusedProbeDisposableHandleIsDisposedBeforeRetryBackoff() = runBlocking {
+        val payload = fixtureMp4(64 * 1024)
+        val truncated = payload.copyOf(payload.size / 2)
+        val requests = AtomicInteger(0)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return if (requests.incrementAndGet() == 1) {
+                    MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "video/mp4")
+                        .setBody(Buffer().write(truncated))
+                        .setHeader("Content-Length", payload.size.toString())
+                        .setSocketPolicy(SocketPolicy.DISCONNECT_AT_END)
+                } else {
+                    MockResponse()
+                        .setResponseCode(200)
+                        .addHeader("Content-Type", "video/mp4")
+                        .addHeader("Content-Length", payload.size.toString())
+                        .setBody(Buffer().write(payload))
+                }
+            }
+        }
+
+        val url = server.url("/retry_handle_dispose.mp4").toString()
+        val initialRawResponse = client.newCall(Request.Builder().url(url).get().build()).execute()
+        val disposed = AtomicBoolean(false)
+        val disposedBeforeBackoff = AtomicBoolean(false)
+        val firstCancellable = MediaDownloader.CancellableResponse(
+            response = initialRawResponse,
+            cancellationHandle = DisposableHandle { disposed.set(true) },
+        )
+
+        val state = MediaDownloader.downloadSingleStreamWithTarget(
+            targetUrl = url,
+            headers = emptyMap(),
+            cookieHeader = null,
+            displayName = "retry_handle_dispose.mp4",
+            expectedTotalBytes = payload.size.toLong(),
+            client = client,
+            openOutput = { galleryStore.open("retry_handle_dispose.mp4", "video/mp4") },
+            validateIsoBmff = galleryStore::validateIsoBmff,
+            markComplete = { galleryStore.markComplete(it, "video/mp4") },
+            onProgress = {},
+            retryDelayMs = { attempt ->
+                if (attempt == 1) {
+                    disposedBeforeBackoff.set(disposed.get())
+                }
+                0L
+            },
+            firstResponse = firstCancellable,
+        )
+
+        assertTrue("Expected Saved on retry attempt 1, got $state", state is DownloadState.Saved)
+        assertTrue("Attempt 0 DisposableHandle must be disposed before retry backoff", disposedBeforeBackoff.get())
+        assertTrue("Attempt 0 DisposableHandle must be disposed", disposed.get())
+        assertEquals(2, server.requestCount)
+        assertEquals(2, galleryStore.entries.size)
+        assertTrue(galleryStore.entries[0].cleanedUp.get())
+        assertFalse(galleryStore.entries[0].completed.get())
+        assertTrue(galleryStore.entries[1].completed.get())
+        assertArrayEquals(payload, galleryStore.entries[1].bytes())
     }
 
     @Test
