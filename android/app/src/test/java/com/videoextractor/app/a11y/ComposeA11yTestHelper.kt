@@ -26,6 +26,7 @@ import org.junit.Assert.assertTrue
 import java.io.File
 import java.time.Instant
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /**
  * Shared Compose semantics assertion and audit reporting helper for JVM Robolectric tests.
@@ -110,12 +111,14 @@ object ComposeA11yTestHelper {
         runCatching { interaction.performScrollTo() }
         val node = interaction.fetchSemanticsNode()
         val touchBounds = node.touchBoundsInRoot
-        val (width, height) = with(node.layoutInfo.density) {
-            touchBounds.width.toDp() to touchBounds.height.toDp()
+        val (width, height, minSizePx) = with(node.layoutInfo.density) {
+            Triple(touchBounds.width.toDp(), touchBounds.height.toDp(), minSize.roundToPx())
         }
-        val passed = width >= minSize && height >= minSize
-        val measured = "${"%.1f".format(Locale.US, width.value)}dp x ${"%.1f".format(Locale.US, height.value)}dp"
-        val required = "${minSize.value.toInt()}dp x ${minSize.value.toInt()}dp"
+        val widthPx = touchBounds.width.roundToInt()
+        val heightPx = touchBounds.height.roundToInt()
+        val passed = widthPx >= minSizePx && heightPx >= minSizePx
+        val measured = "${"%.1f".format(Locale.US, width.value)}dp x ${"%.1f".format(Locale.US, height.value)}dp (${widthPx}px x ${heightPx}px)"
+        val required = "${minSize.value.toInt()}dp x ${minSize.value.toInt()}dp (${minSizePx}px)"
         recordFinding(
             flowId = flowId,
             checkName = "Touch target '$label' meets ${minSize.value.toInt()}dp minimum",
@@ -140,12 +143,13 @@ object ComposeA11yTestHelper {
         flowId: String,
         minSizeDp: Float = 48f,
     ) {
-        val density = view.resources.displayMetrics.density.coerceAtLeast(1f)
+        val density = view.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+        val minSizePx = (minSizeDp * density).roundToInt()
         val widthDp = view.width / density
         val heightDp = view.height / density
-        val passed = widthDp >= minSizeDp && heightDp >= minSizeDp
-        val measured = "${"%.1f".format(Locale.US, widthDp)}dp x ${"%.1f".format(Locale.US, heightDp)}dp"
-        val required = "${minSizeDp.toInt()}dp x ${minSizeDp.toInt()}dp"
+        val passed = view.width >= minSizePx && view.height >= minSizePx
+        val measured = "${"%.1f".format(Locale.US, widthDp)}dp x ${"%.1f".format(Locale.US, heightDp)}dp (${view.width}px x ${view.height}px)"
+        val required = "${minSizeDp.toInt()}dp x ${minSizeDp.toInt()}dp (${minSizePx}px)"
         recordFinding(
             flowId = flowId,
             checkName = "View touch target '$label' meets ${minSizeDp.toInt()}dp minimum",

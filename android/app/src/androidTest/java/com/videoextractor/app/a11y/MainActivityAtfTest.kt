@@ -75,13 +75,17 @@ class MainActivityAtfTest {
         val context = instrumentation.targetContext
         // Compose controls are virtual accessibility nodes, not child Android Views.
         // Wait for the accessibility service to observe this state before running ATF.
+        var matchedRoot: AccessibilityNodeInfo? = null
         composeRule.waitUntil(timeoutMillis = 5_000) {
-            val root = automation.rootInActiveWindow
-            root?.packageName == context.packageName &&
-                root.containsLabel(expectedText)
+            val candidate = automation.rootInActiveWindow
+            if (candidate?.packageName == context.packageName && candidate.containsLabel(expectedText)) {
+                matchedRoot = candidate
+                true
+            } else {
+                false
+            }
         }
-        val root = requireNotNull(automation.rootInActiveWindow)
-        check(root.packageName == context.packageName)
+        val root = requireNotNull(matchedRoot)
         val hierarchy = AccessibilityHierarchyAndroid.newBuilder(root, context)
             .setObtainCharacterLocations(true)
             .build()

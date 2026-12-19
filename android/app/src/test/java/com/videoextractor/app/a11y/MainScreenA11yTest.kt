@@ -449,12 +449,10 @@ class MainScreenA11yTest {
             putExtra(Intent.EXTRA_TEXT, "  $sharedUrl  ")
         }
 
-        lateinit var populatedInput: String
         ActivityScenario.launch<MainActivity>(shareIntent).use { scenario ->
             scenario.onActivity { activity ->
                 val vm = ViewModelProvider(activity)[ExtractorViewModel::class.java]
-                populatedInput = vm.state.value.inputText
-                assertEquals(sharedUrl, populatedInput)
+                assertEquals(sharedUrl, vm.state.value.inputText)
                 assertNull("Expected MainActivity to consume ACTION_SEND intent action", activity.intent.action)
                 ComposeA11yTestHelper.auditViewHierarchyWithAtf(
                     rootView = activity.window.decorView,
@@ -463,19 +461,13 @@ class MainScreenA11yTest {
                     allowlist = setOf("SpeakableTextPresentCheck" to "AndroidComposeView"),
                 )
             }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText(sharedUrl).assertIsDisplayed()
+            ComposeA11yTestHelper.assertEditableInputPresent(composeRule, flowId = "android-share-intent")
+            val clearBtn = composeRule.onNodeWithContentDescription("清空").assertIsDisplayed().assertHasClickAction()
+            ComposeA11yTestHelper.assertMinimumTouchTarget(clearBtn, label = "清空", flowId = "android-share-intent")
+            ComposeA11yTestHelper.assertAccessibleButton(composeRule, "提取视频", flowId = "android-share-intent")
         }
-
-        val vm = createViewModel(ExtractorUiState(inputText = populatedInput))
-        composeRule.setContent {
-            VideoExtractorTheme {
-                MainScreen(viewModel = vm)
-            }
-        }
-        composeRule.onNodeWithText(sharedUrl).assertIsDisplayed()
-        ComposeA11yTestHelper.assertEditableInputPresent(composeRule, flowId = "android-share-intent")
-        val clearBtn = composeRule.onNodeWithContentDescription("清空").assertIsDisplayed().assertHasClickAction()
-        ComposeA11yTestHelper.assertMinimumTouchTarget(clearBtn, label = "清空", flowId = "android-share-intent")
-        ComposeA11yTestHelper.assertAccessibleButton(composeRule, "提取视频", flowId = "android-share-intent")
         ComposeA11yTestHelper.recordFinding(
             flowId = "android-share-intent",
             checkName = "Intent.ACTION_SEND (text/plain) populates input and preserves accessible controls",
