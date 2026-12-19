@@ -12,6 +12,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.hasContentDescription
@@ -31,6 +32,7 @@ import com.videoextractor.app.ui.DownloadStatusSection
 import com.videoextractor.app.ui.ExtractorUiState
 import com.videoextractor.app.ui.InteractiveWebViewDialogContent
 import com.videoextractor.app.ui.MainScreenContent
+import com.videoextractor.app.ui.PREVIEW_FOCUS_REQUEST_TIMEOUT_MS
 import com.videoextractor.app.ui.StatusCard
 import com.videoextractor.app.ui.VideoExtractorTheme
 import org.junit.Assert.assertEquals
@@ -476,6 +478,8 @@ class AccessibleComponentsSemanticsTest {
         // Clicking "在线播放" when callback does not flip state must not leave a sticky focus move.
         composeRule.onNodeWithText("在线播放").performScrollTo().performClick()
         composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(PREVIEW_FOCUS_REQUEST_TIMEOUT_MS + 50L)
+        composeRule.waitForIdle()
 
         // Later unrelated transition to previewEnabled = true must not steal focus to "关闭预览".
         composeRule.runOnIdle {
@@ -489,6 +493,8 @@ class AccessibleComponentsSemanticsTest {
         // Clicking "关闭预览" when callback does not flip state must not leave a sticky focus move.
         composeRule.onNodeWithText("关闭预览").performScrollTo().performClick()
         composeRule.waitForIdle()
+        composeRule.mainClock.advanceTimeBy(PREVIEW_FOCUS_REQUEST_TIMEOUT_MS + 50L)
+        composeRule.waitForIdle()
 
         // Later unrelated transition to previewEnabled = false must not steal focus to "在线播放".
         composeRule.runOnIdle {
@@ -498,6 +504,58 @@ class AccessibleComponentsSemanticsTest {
         composeRule.onNodeWithText("在线播放")
             .assertIsDisplayed()
             .assertIsNotFocused()
+    }
+
+    @Test
+    fun previewToggleAsyncStateFlipAfterClickStillMovesFocus() {
+        val video = sampleVideo()
+        var uiState by mutableStateOf(
+            ExtractorUiState(
+                result = ExtractResult.Success(video),
+                previewEnabled = false,
+            )
+        )
+        var enableRequests = 0
+        var disableRequests = 0
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreenContent(
+                    state = uiState,
+                    onEnablePreview = { enableRequests++ }, // Returns before previewEnabled flips
+                    onDisablePreview = { disableRequests++ }, // Returns before previewEnabled flips
+                )
+            }
+        }
+
+        // Tap "在线播放": callback returns without flipping previewEnabled synchronously.
+        composeRule.onNodeWithText("在线播放").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, enableRequests)
+
+        // Simulate async ViewModel/StateFlow emission one frame later (within bounded timeout).
+        composeRule.mainClock.advanceTimeBy(50L)
+        composeRule.runOnIdle {
+            uiState = uiState.copy(previewEnabled = true)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("关闭预览")
+            .assertIsDisplayed()
+            .assertIsFocused()
+
+        // Tap "关闭预览": callback returns without flipping previewEnabled synchronously.
+        composeRule.onNodeWithText("关闭预览").performScrollTo().performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, disableRequests)
+
+        // Simulate async ViewModel/StateFlow emission one frame later (within bounded timeout).
+        composeRule.mainClock.advanceTimeBy(50L)
+        composeRule.runOnIdle {
+            uiState = uiState.copy(previewEnabled = false)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("在线播放")
+            .assertIsDisplayed()
+            .assertIsFocused()
     }
 
     @Test
