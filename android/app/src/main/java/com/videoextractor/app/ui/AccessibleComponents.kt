@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -320,6 +321,37 @@ fun AccessibleLinearProgress(
 }
 
 @Composable
+fun AccessibleActionBanner(
+    containerColor: Color,
+    modifier: Modifier = Modifier,
+    shape: Shape? = null,
+    liveRegionMode: LiveRegionMode = LiveRegionMode.Polite,
+    messageContent: @Composable ColumnScope.() -> Unit,
+    actionContent: @Composable () -> Unit,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .then(if (shape != null) Modifier.clip(shape) else Modifier)
+            .background(containerColor)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        LiveStatusRegion(
+            liveRegionMode = liveRegionMode,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 8.dp)
+                .semantics(mergeDescendants = true) {},
+        ) {
+            Column(content = messageContent)
+        }
+        actionContent()
+    }
+}
+
+@Composable
 fun StatusCard(
     title: String,
     message: String,
@@ -472,19 +504,11 @@ fun DownloadStatusSection(
 
             is DownloadState.Saved -> {
                 Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(colors.surfaceVariant)
-                        .padding(horizontal = 12.dp, vertical = 8.dp)
-                        .semantics {
-                            liveRegion = LiveRegionMode.Polite
-                        },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                AccessibleActionBanner(
+                    containerColor = colors.surfaceVariant,
+                    shape = RoundedCornerShape(10.dp),
+                    liveRegionMode = LiveRegionMode.Polite,
+                    messageContent = {
                         Text(
                             "已保存到相册 (Movies/VideoExtractor)",
                             color = colors.primary,
@@ -498,12 +522,14 @@ fun DownloadStatusSection(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                    }
-                    TextButton(onClick = { onOpenSaved(downloadState.uriString) }) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = colors.primary, modifier = Modifier.size(16.dp))
-                        Text("打开", color = colors.primary)
-                    }
-                }
+                    },
+                    actionContent = {
+                        TextButton(onClick = { onOpenSaved(downloadState.uriString) }) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = null, tint = colors.primary, modifier = Modifier.size(16.dp))
+                            Text("打开", color = colors.primary)
+                        }
+                    },
+                )
             }
 
             is DownloadState.Failed -> {
