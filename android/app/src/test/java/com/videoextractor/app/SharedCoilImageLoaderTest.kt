@@ -58,23 +58,20 @@ class SharedCoilImageLoaderTest {
     private lateinit var connectivityManager: ConnectivityManager
     private lateinit var shadowConnectivity: ShadowConnectivityManager
     private var originalNetworkInfo: NetworkInfo? = null
-    private var activeVpnNetwork: Network? = null
 
     @Before
     fun setUp() {
         Coil.reset()
         app = ApplicationProvider.getApplicationContext()
+        HttpClients.initializeNetworkSelection(app)
         connectivityManager = app.getSystemService(ConnectivityManager::class.java)
         shadowConnectivity = Shadow.extract(connectivityManager)
         originalNetworkInfo = connectivityManager.activeNetworkInfo
-        activeVpnNetwork = null
-        HttpClients.initializeNetworkSelection(app)
     }
 
     @After
     fun tearDown() {
-        deactivateVpnNetwork(activeVpnNetwork)
-        clearCachedVpnClients()
+        shadowConnectivity.setActiveNetworkInfo(originalNetworkInfo)
         HttpClients.initializeNetworkSelection(app)
         Coil.reset()
     }
@@ -129,7 +126,8 @@ class SharedCoilImageLoaderTest {
         assertSame(vpnClient, clientForCall(callFactory.newCall(request)))
         assertSame(vpn.socketFactory, clientForCall(callFactory.newCall(request)).socketFactory)
 
-        deactivateVpnNetwork(vpn)
+        shadowConnectivity.networkCallbacks.forEach { it.onLost(vpn) }
+        shadowConnectivity.setActiveNetworkInfo(originalNetworkInfo)
         assertSame(directClient, HttpClients.default)
         assertSame(directClient, clientForCall(callFactory.newCall(request)))
     }
@@ -207,25 +205,9 @@ class SharedCoilImageLoaderTest {
         assertTrue("Expected a registered network callback", callbacks.isNotEmpty())
         callbacks.forEach { it.onAvailable(vpn) }
         callbacks.forEach { it.onCapabilitiesChanged(vpn, caps) }
-        activeVpnNetwork = vpn
         return vpn
     }
 
-    private fun deactivateVpnNetwork(vpn: Network?) {
-        if (vpn != null) {
-            shadowConnectivity.networkCallbacks.forEach { it.onLost(vpn) }
-        }
-        shadowConnectivity.setActiveNetworkInfo(originalNetworkInfo)
-        if (activeVpnNetwork == vpn) {
-            activeVpnNetwork = null
-        }
-    }
-
-    private fun clearCachedVpnClients() {
-        val field = HttpClients::class.java.getDeclaredField("vpnClients")
-        field.isAccessible = true
-        field.set(HttpClients, null)
-    }
     private fun currentBoundVpnNetwork(): Network? {
         val field = HttpClients::class.java.getDeclaredField("vpnClients")
         field.isAccessible = true

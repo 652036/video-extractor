@@ -85,12 +85,14 @@ internal class MediaDownloaderEngine(
 ) {
     suspend fun downloadToGallery(
         video: ExtractedVideo,
-        publishIfAllowed: (() -> Unit) -> Boolean = { publish ->
-            publish()
-            true
-        },
         onProgress: (DownloadState.Downloading) -> Unit,
-    ): DownloadState = MediaDownloader.downloadToGallery(this, video, publishIfAllowed, onProgress)
+    ): DownloadState = MediaDownloader.downloadToGallery(this, video, onProgress)
+
+    suspend fun downloadToGallery(
+        video: ExtractedVideo,
+        onProgress: (DownloadState.Downloading) -> Unit,
+        publishIfAllowed: (() -> Unit) -> Boolean,
+    ): DownloadState = MediaDownloader.downloadToGallery(this, video, onProgress, publishIfAllowed)
 }
 
 object MediaDownloader {
@@ -490,11 +492,11 @@ object MediaDownloader {
     suspend fun downloadToGallery(
         context: Context,
         video: ExtractedVideo,
+        onProgress: (DownloadState.Downloading) -> Unit,
         publishIfAllowed: (() -> Unit) -> Boolean = { publish ->
             publish()
             true
         },
-        onProgress: (DownloadState.Downloading) -> Unit,
     ): DownloadState = MediaDownloaderEngine(
         httpClient = HttpClients.downloadH1,
         singleStreamClient = HttpClients.download,
@@ -502,16 +504,16 @@ object MediaDownloader {
         availableBytesProvider = ::availableBytesAt,
         tempDirProvider = { context.cacheDir },
         galleryStore = AndroidMediaStoreGalleryStore(context),
-    ).downloadToGallery(video, publishIfAllowed, onProgress)
+    ).downloadToGallery(video, onProgress, publishIfAllowed)
 
     internal suspend fun downloadToGallery(
         engine: MediaDownloaderEngine,
         video: ExtractedVideo,
+        onProgress: (DownloadState.Downloading) -> Unit,
         publishIfAllowed: (() -> Unit) -> Boolean = { publish ->
             publish()
             true
         },
-        onProgress: (DownloadState.Downloading) -> Unit,
     ): DownloadState = withContext(Dispatchers.IO) {
         video.downloadUnavailableReason?.let { reason ->
             return@withContext DownloadState.Failed(reason)
