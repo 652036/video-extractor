@@ -38,6 +38,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -60,10 +61,12 @@ import com.videoextractor.app.engine.ScopedWebViewBridge
 import com.videoextractor.app.engine.SniffHelper
 import com.videoextractor.app.engine.WebViewInterceptResult
 import com.videoextractor.app.engine.WebViewRequestProxy
+import com.videoextractor.app.engine.WebViewSessionCoordinator
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
 import org.json.JSONObject
 import org.json.JSONTokener
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Interactive local WebView modal:
@@ -83,6 +86,15 @@ fun InteractiveWebViewDialog(
     var capturedVideo by remember { mutableStateOf<ExtractedVideo?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var scopedBridgeRef by remember { mutableStateOf<ScopedWebViewBridge?>(null) }
+    var coordinatorRef by remember { mutableStateOf<WebViewSessionCoordinator?>(null) }
+    val latestTitleRef = remember { AtomicReference("内置浏览器嗅探") }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            coordinatorRef?.cancel()
+            coordinatorRef = null
+        }
+    }
 
     Dialog(
         onDismissRequest = {
@@ -113,6 +125,7 @@ fun InteractiveWebViewDialog(
             },
             onReload = {
                 capturedVideo = null
+                coordinatorRef?.advanceGeneration()
                 webViewRef?.reload()
             },
             onRetryExtract = { onDismiss(true) },
@@ -145,13 +158,19 @@ fun InteractiveWebViewDialog(
                                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
 
                                 val platform = UrlUtils.platformOf(initialUrl)
+                                val coordinator = WebViewSessionCoordinator()
+                                coordinatorRef = coordinator
 
-                                fun updateCaptured(video: ExtractedVideo, isStructured: Boolean) {
+                                suspend fun updateCaptured(
+                                    video: ExtractedVideo,
+                                    isStructured: Boolean,
+                                    expectedGeneration: Long,
+                                ) {
                                     if (!UrlUtils.isHttpsUrl(video.directUrl)) return
                                     val checked = ExtractionUrlPolicy.enforce(ExtractResult.Success(video))
                                     if (checked !is ExtractResult.Success) return
                                     val safeVideo = checked.video
-                                    post {
+                                    coordinator.runOnMainIfActive(expectedGeneration) {
                                         if (SniffHelper.shouldReplaceCapturedVideo(capturedVideo, safeVideo, isStructured)) {
                                             capturedVideo = safeVideo
                                         }
@@ -164,46 +183,63 @@ fun InteractiveWebViewDialog(
                                     titleOverride: String? = null,
                                     thumb: String? = null,
                                     refererOverride: String? = null,
+                                    expectedGeneration: Long = coordinator.currentGeneration(),
                                 ) {
+                                    if (!coordinator.isGenerationActive(expectedGeneration)) return
                                     if (SniffHelper.requiresStructuredTarget(initialUrl) &&
                                         engineTag in setOf("browser-dom", "browser-sniff")
                                     ) return
                                     val clean = if (UrlUtils.isDouyin(initialUrl)) DouyinExtractor.dewatermark(rawUrl) else rawUrl
                                     if (!UrlUtils.isHttpsUrl(clean) || SniffHelper.checkWebViewUrlBlocked(clean) != null) return
-                                    val headers = linkedMapOf("User-Agent" to uaString)
-                                    if (!UrlUtils.isDouyin(initialUrl)) {
-                                        headers["Referer"] = refererOverride?.takeIf { it.isNotBlank() }
-                                            ?: SniffHelper.defaultRefererFor(initialUrl)
+                                    val resolvedTitle = (titleOverride ?: latestTitleRef.get())
+                                        .trim()
+                                        .ifBlank { "${platform}视频" }
+                                        .take(120)
+                                    coordinator.launchIo(expectedGeneration = expectedGeneration) {
+                                        val headers = linkedMapOf("User-Agent" to uaString)
+                                        if (!UrlUtils.isDouyin(initialUrl)) {
+                                            headers["Referer"] = refererOverride?.takeIf { it.isNotBlank() }
+                                                ?: SniffHelper.defaultRefererFor(initialUrl)
+                                        }
+                                        val cookies = HttpClients.webViewCookiesFor(clean)
+                                        if (!cookies.isNullOrBlank()) {
+                                            headers["Cookie"] = cookies
+                                        }
+                                        val vid = ExtractedVideo(
+                                            title = resolvedTitle,
+                                            directUrl = clean,
+                                            pageUrl = initialUrl,
+                                            platform = platform,
+                                            engine = engineTag,
+                                            thumbnailUrl = thumb,
+                                            headers = headers,
+                                        )
+                                        updateCaptured(
+                                            video = vid,
+                                            isStructured = engineTag.endsWith("mtop") || engineTag.endsWith("router"),
+                                            expectedGeneration = expectedGeneration,
+                                        )
                                     }
-                                    val cookies = HttpClients.webViewCookiesFor(clean)
-                                    if (!cookies.isNullOrBlank()) {
-                                        headers["Cookie"] = cookies
-                                    }
-                                    val vid = ExtractedVideo(
-                                        title = (titleOverride ?: currentTitle).trim().ifBlank { "${platform}视频" }.take(120),
-                                        directUrl = clean,
-                                        pageUrl = initialUrl,
-                                        platform = platform,
-                                        engine = engineTag,
-                                        thumbnailUrl = thumb,
-                                        headers = headers,
-                                    )
-                                    updateCaptured(vid, isStructured = engineTag.endsWith("mtop") || engineTag.endsWith("router"))
                                 }
 
-                                val scopedBridge = ScopedWebViewBridge(initialUrl) { type, value ->
+                                val scopedBridge = ScopedWebViewBridge(initialUrl, coordinator) { type, value, observedUrl, generation ->
+                                    if (!coordinator.isGenerationActive(generation)) return@ScopedWebViewBridge
                                     when (type) {
                                         "douyin_router" -> {
-                                            val parsed = SniffHelper.parseDouyinRouter(value, initialUrl, this.url)
+                                            val parsed = SniffHelper.parseDouyinRouter(value, initialUrl, observedUrl)
                                             if (parsed is ExtractResult.Success) {
-                                                updateCaptured(parsed.video.copy(engine = "browser-router"), isStructured = true)
+                                                updateCaptured(
+                                                    video = parsed.video.copy(engine = "browser-router"),
+                                                    isStructured = true,
+                                                    expectedGeneration = generation,
+                                                )
                                             }
                                         }
                                         "video" -> {
                                             if (!SniffHelper.requiresStructuredTarget(initialUrl) &&
                                                 SniffHelper.looksLikeMediaUrl(value)
                                             ) {
-                                                recordVideo(value, "browser-dom")
+                                                recordVideo(value, "browser-dom", expectedGeneration = generation)
                                             }
                                         }
                                         "mtop" -> {
@@ -212,7 +248,11 @@ fun InteractiveWebViewDialog(
                                                 val json = JSONObject(value)
                                                 val res = SniffHelper.parseXianyuDetailForTarget(json, initialUrl)
                                                 if (res is ExtractResult.Success && UrlUtils.isHttpsUrl(res.video.directUrl)) {
-                                                    updateCaptured(res.video.copy(engine = "browser-mtop"), isStructured = true)
+                                                    updateCaptured(
+                                                        video = res.video.copy(engine = "browser-mtop"),
+                                                        isStructured = true,
+                                                        expectedGeneration = generation,
+                                                    )
                                                 }
                                             } catch (_: Exception) {
                                                 // ignore
@@ -229,7 +269,10 @@ fun InteractiveWebViewDialog(
                                     }
 
                                     override fun onReceivedTitle(view: WebView?, title: String?) {
-                                        if (!title.isNullOrBlank()) currentTitle = title
+                                        if (!title.isNullOrBlank()) {
+                                            latestTitleRef.set(title)
+                                            currentTitle = title
+                                        }
                                     }
                                 }
 
@@ -250,6 +293,7 @@ fun InteractiveWebViewDialog(
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                         super.onPageStarted(view, url, favicon)
                                         canGoBack = view?.canGoBack() == true
+                                        coordinator.advanceGeneration()
                                         scopedBridge.onNavigationStarted()
                                         if (!UrlUtils.isHttpsUrl(url) || SniffHelper.checkWebViewUrlBlocked(url) != null) {
                                             view?.stopLoading()
@@ -262,25 +306,42 @@ fun InteractiveWebViewDialog(
                                         super.onPageFinished(view, url)
                                         canGoBack = view?.canGoBack() == true
                                         if (!UrlUtils.isHttpsUrl(url) || SniffHelper.checkWebViewUrlBlocked(url) != null) return
-                                        runCatching { CookieManager.getInstance().flush() }
+                                        coordinator.launchLatestIo(WebViewSessionCoordinator.LANE_COOKIE_FLUSH) {
+                                            runCatching { CookieManager.getInstance().flush() }
+                                        }
+                                        val generation = coordinator.currentGeneration()
                                         scopedBridge.injectIfTrusted(view, url)
                                         if (UrlUtils.isDouyin(initialUrl) &&
                                             SniffHelper.isTrustedBridgeOrigin(initialUrl, url)
                                         ) {
+                                            val currentUrl = url
                                             view?.evaluateJavascript(
                                                 "(function(){try{return window._ROUTER_DATA?JSON.stringify(window._ROUTER_DATA):'';}catch(e){return '';}})()",
                                             ) { raw ->
-                                                if (view.url != url || raw.isNullOrBlank() || raw == "null" || raw == "\"\"") {
+                                                if (!coordinator.isGenerationActive(generation) ||
+                                                    view.url != currentUrl || raw.isNullOrBlank() ||
+                                                    raw == "null" || raw == "\"\""
+                                                ) {
                                                     return@evaluateJavascript
                                                 }
-                                                try {
-                                                    val unescaped = JSONTokener(raw).nextValue() as? String ?: return@evaluateJavascript
-                                                    val parsed = SniffHelper.parseDouyinRouter(unescaped, initialUrl, url)
-                                                    if (parsed is ExtractResult.Success) {
-                                                        updateCaptured(parsed.video.copy(engine = "browser-router"), isStructured = true)
+                                                coordinator.launchLatest(
+                                                    lane = WebViewSessionCoordinator.LANE_DOUYIN_ROUTER,
+                                                    expectedGeneration = generation,
+                                                ) {
+                                                    try {
+                                                        val unescaped = JSONTokener(raw).nextValue() as? String
+                                                            ?: return@launchLatest
+                                                        val parsed = SniffHelper.parseDouyinRouter(unescaped, initialUrl, currentUrl)
+                                                        if (parsed is ExtractResult.Success) {
+                                                            updateCaptured(
+                                                                video = parsed.video.copy(engine = "browser-router"),
+                                                                isStructured = true,
+                                                                expectedGeneration = generation,
+                                                            )
+                                                        }
+                                                    } catch (_: Exception) {
+                                                        // ignore
                                                     }
-                                                } catch (_: Exception) {
-                                                    // ignore
                                                 }
                                             }
                                         }
@@ -338,6 +399,8 @@ fun InteractiveWebViewDialog(
                             }
                         },
                         onRelease = { wv ->
+                            coordinatorRef?.cancel()
+                            coordinatorRef = null
                             scopedBridgeRef?.detach(wv)
                             scopedBridgeRef = null
                             wv.stopLoading()
