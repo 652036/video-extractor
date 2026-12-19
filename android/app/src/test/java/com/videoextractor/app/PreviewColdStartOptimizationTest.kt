@@ -37,6 +37,7 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.net.Proxy
 import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(UnstableApi::class)
@@ -93,6 +94,7 @@ class PreviewColdStartOptimizationTest {
         assertSame(HttpClients.default.connectionPool, playback.connectionPool)
         assertSame(HttpClients.default.dispatcher, playback.dispatcher)
         assertEquals(30_000, playback.readTimeoutMillis)
+        assertEquals(Proxy.NO_PROXY, playback.proxy)
         assertFalse(playback.followRedirects)
         assertFalse(playback.followSslRedirects)
 

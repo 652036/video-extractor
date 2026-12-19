@@ -291,6 +291,7 @@ object HttpClients {
     internal fun playback(mediaUrl: String): OkHttpClient = default.newBuilder().apply {
         interceptors().add(0, PlaybackCookieInterceptor(mediaUrl))
         if (BuildConfig.ALLOW_LOOPBACK_FIXTURES && isBenchmarkFixtureUrl(mediaUrl)) {
+            proxy(Proxy.NO_PROXY)
             dns(PublicOnlyDns(allowLoopbackFixture = true))
         }
     }
