@@ -7,6 +7,7 @@ from collections import deque
 import multiprocessing
 import os
 import signal
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from fastapi.testclient import TestClient
 import pytest
 
 from app.cookies import CookieOpts, current as current_cookies
+from app.egress_proxy import get_egress_proxy, known_background_threads
 from app.extract import _expand_share
 from app.jobs import STORE
 from app.main import app as fastapi_app
@@ -76,6 +78,41 @@ def _return_with_lingering_thread():
     if not started.wait(1):
         raise RuntimeError("synthetic slow peer did not start")
     return {"ok": True, "worker_pid": os.getpid()}
+
+
+_LINGERING_PROXY_SOCKETS: list[socket.socket] = []
+
+
+def _egress_proxy_worker_pid():
+    proxy = get_egress_proxy()
+    return os.getpid(), proxy.port
+
+
+def _egress_proxy_with_extra_thread(thread_name: str):
+    get_egress_proxy()
+    started = threading.Event()
+
+    def slow_peer():
+        started.set()
+        time.sleep(30)
+
+    threading.Thread(target=slow_peer, name=thread_name, daemon=True).start()
+    if not started.wait(1):
+        raise RuntimeError("synthetic lingering thread did not start")
+    return os.getpid()
+
+
+def _egress_proxy_with_lingering_client_thread():
+    proxy = get_egress_proxy()
+    sock = socket.create_connection((proxy.host, proxy.port), timeout=2)
+    sock.sendall(b"GET http://example.com/ HTTP/1.1\r\n")
+    _LINGERING_PROXY_SOCKETS.append(sock)
+    deadline = time.monotonic() + 1.0
+    while threading.active_count() < 3 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    if threading.active_count() < 3:
+        raise RuntimeError("egress proxy did not spawn client handler thread")
+    return os.getpid()
 
 
 @pytest.mark.parametrize("value", [{"ok": True}, None, False])
@@ -202,6 +239,103 @@ def test_dirty_worker_is_recycled_and_next_call_gets_fresh_pid():
     asyncio.run(scenario())
     assert worker._limiter.active == 0
     assert {child.pid for child in multiprocessing.active_children()} <= existing_children
+
+
+def test_warm_worker_reuses_pid_with_egress_proxy_and_avoids_resource_busy():
+    worker = ProcessWork(1)
+    existing_children = {child.pid for child in multiprocessing.active_children()}
+
+    async def scenario():
+        try:
+            pid1, port1 = await worker.run(_egress_proxy_worker_pid, timeout=10)
+            assert pid1 != os.getpid()
+            assert len(worker._idle) == 1
+            assert worker._limiter.active == 0
+
+            # Immediate back-to-back calls must reuse the warm worker without ResourceBusy.
+            pid2, port2 = await worker.run(_egress_proxy_worker_pid, timeout=10)
+            assert (pid2, port2) == (pid1, port1)
+            assert len(worker._idle) == 1
+            assert worker._limiter.active == 0
+
+            pid3, port3 = await worker.run(_egress_proxy_worker_pid, timeout=10)
+            assert (pid3, port3) == (pid1, port1)
+            assert len(worker._idle) == 1
+        finally:
+            await worker.close()
+
+    asyncio.run(scenario())
+    assert worker._limiter.active == 0
+    assert {child.pid for child in multiprocessing.active_children()} <= existing_children
+
+
+@pytest.mark.parametrize("thread_name", ["lingering-extra", "egress-proxy-fake"])
+def test_egress_proxy_worker_with_lingering_or_fake_named_thread_is_reaped(thread_name):
+    worker = ProcessWork(1)
+    existing_children = {child.pid for child in multiprocessing.active_children()}
+
+    async def scenario():
+        try:
+            pid1, _ = await worker.run(_egress_proxy_worker_pid, timeout=10)
+            assert len(worker._idle) == 1
+
+            dirty_pid = await worker.run(_egress_proxy_with_extra_thread, thread_name, timeout=10)
+            assert dirty_pid == pid1
+            assert len(worker._idle) == 0
+            await worker.wait_reaped()
+            assert {child.pid for child in multiprocessing.active_children()} <= existing_children
+
+            pid2, _ = await worker.run(_egress_proxy_worker_pid, timeout=10)
+            assert pid2 != pid1
+            assert len(worker._idle) == 1
+        finally:
+            await worker.close()
+
+    asyncio.run(scenario())
+    assert worker._limiter.active == 0
+    assert {child.pid for child in multiprocessing.active_children()} <= existing_children
+
+
+def test_egress_proxy_worker_with_lingering_client_handler_is_reaped():
+    worker = ProcessWork(1)
+    existing_children = {child.pid for child in multiprocessing.active_children()}
+
+    async def scenario():
+        try:
+            pid1, _ = await worker.run(_egress_proxy_worker_pid, timeout=10)
+            assert len(worker._idle) == 1
+
+            dirty_pid = await worker.run(_egress_proxy_with_lingering_client_thread, timeout=10)
+            assert dirty_pid == pid1
+            assert len(worker._idle) == 0
+            await worker.wait_reaped()
+            assert {child.pid for child in multiprocessing.active_children()} <= existing_children
+
+            pid2, _ = await worker.run(_egress_proxy_worker_pid, timeout=10)
+            assert pid2 != pid1
+            assert len(worker._idle) == 1
+        finally:
+            await worker.close()
+
+    asyncio.run(scenario())
+    assert worker._limiter.active == 0
+    assert {child.pid for child in multiprocessing.active_children()} <= existing_children
+
+
+def test_known_background_threads_reflects_egress_proxy_lifecycle(monkeypatch):
+    import app.egress_proxy as egress_proxy
+
+    monkeypatch.setattr(egress_proxy, "_PROXY_SINGLETON", None)
+    assert known_background_threads() == ()
+    assert egress_proxy._PROXY_SINGLETON is None
+
+    proxy = get_egress_proxy()
+    try:
+        assert known_background_threads() == (proxy._accept_thread,)
+    finally:
+        proxy.close()
+
+    assert known_background_threads() == ()
 
 
 def test_warm_worker_isolates_cookie_scope_across_calls(tmp_path):

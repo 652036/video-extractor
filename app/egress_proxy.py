@@ -517,6 +517,18 @@ def get_egress_proxy() -> ValidatingEgressProxy:
         return _PROXY_SINGLETON
 
 
+def known_background_threads() -> tuple[threading.Thread, ...]:
+    """Return live persistent background threads owned by this module."""
+    with _PROXY_SINGLETON_LOCK:
+        proxy = _PROXY_SINGLETON
+    if proxy is None or proxy._closed.is_set():
+        return ()
+    accept_thread = proxy._accept_thread
+    if not accept_thread.is_alive():
+        return ()
+    return (accept_thread,)
+
+
 def _shutdown_egress_proxy() -> None:
     global _PROXY_SINGLETON
     with _PROXY_SINGLETON_LOCK:
