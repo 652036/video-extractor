@@ -123,8 +123,29 @@ def _is_mp4(status: int, content_type: str, body: bytes) -> bool:
     return status in (200, 206) and media_kind(body or b"", content_type) in {"mp4", "webm"}
 
 
-def _browser_installed() -> bool:
-    """Do not advertise a usable browser just because the Python package imports."""
+_BROWSER_PROBE_TTL = 30.0
+_BROWSER_PROBE_LOCK = threading.Lock()
+_BROWSER_PROBE_CACHE: tuple[tuple[str, ...], float, bool] | None = None
+
+
+def clear_browser_installed_cache() -> None:
+    """Clear the cached browser availability probe (intended for tests)."""
+    global _BROWSER_PROBE_CACHE
+    with _BROWSER_PROBE_LOCK:
+        _BROWSER_PROBE_CACHE = None
+
+
+def _browser_env_key() -> tuple[str, ...]:
+    return (
+        os.environ.get("PATH", ""),
+        os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""),
+        os.environ.get("LOCALAPPDATA", ""),
+        os.environ.get("PROGRAMFILES", ""),
+        os.environ.get("PROGRAMFILES(X86)", ""),
+    )
+
+
+def _probe_browser_installed() -> bool:
     if any(shutil.which(name) for name in ("google-chrome", "google-chrome-stable")):
         return True
     chrome_paths = [Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")]
@@ -152,6 +173,21 @@ def _browser_installed() -> bool:
         "chromium_headless_shell-*/chrome-headless-shell-win*/chrome-headless-shell.exe",
     )
     return any(path.is_file() for root in roots for pattern in patterns for path in root.glob(pattern))
+
+
+def _browser_installed() -> bool:
+    """Do not advertise a usable browser just because the Python package imports."""
+    global _BROWSER_PROBE_CACHE
+    key = _browser_env_key()
+    now = time.monotonic()
+    with _BROWSER_PROBE_LOCK:
+        cached = _BROWSER_PROBE_CACHE
+        if cached is not None and cached[0] == key and (now - cached[1]) < _BROWSER_PROBE_TTL:
+            return cached[2]
+    installed = _probe_browser_installed()
+    with _BROWSER_PROBE_LOCK:
+        _BROWSER_PROBE_CACHE = (key, time.monotonic(), installed)
+    return installed
 
 
 _MAX_VERIFY_REDIRECTS = 5

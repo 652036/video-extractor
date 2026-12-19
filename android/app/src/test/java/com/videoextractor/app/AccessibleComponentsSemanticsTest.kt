@@ -1,11 +1,18 @@
 package com.videoextractor.app
 
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -14,11 +21,14 @@ import androidx.compose.ui.test.performScrollTo
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
+import com.videoextractor.app.ui.AccessibleLinearProgress
 import com.videoextractor.app.ui.DownloadStatusSection
 import com.videoextractor.app.ui.ExtractorUiState
 import com.videoextractor.app.ui.MainScreenContent
+import com.videoextractor.app.ui.StatusCard
 import com.videoextractor.app.ui.VideoExtractorTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -40,6 +50,17 @@ class AccessibleComponentsSemanticsTest {
 
     private fun hasStateDescription(expected: String): SemanticsMatcher =
         SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, expected)
+
+    private fun assertNotInsideLiveRegion(node: SemanticsNode) {
+        var current: SemanticsNode? = node
+        while (current != null) {
+            assertNull(
+                "Interactive node should not be inside a liveRegion semantics ancestor",
+                current.config.getOrNull(SemanticsProperties.LiveRegion),
+            )
+            current = current.parent
+        }
+    }
 
     private fun sampleVideo() = ExtractedVideo(
         title = "示例公开视频",
@@ -66,21 +87,42 @@ class AccessibleComponentsSemanticsTest {
             .assertIsDisplayed()
             .assert(hasHeading())
 
-        composeRule.onNodeWithContentDescription("视频链接或分享口令")
+        composeRule.onNodeWithContentDescription("视频、图片链接或分享口令")
             .assertIsDisplayed()
     }
 
     @Test
-    fun parsingStateExposesBusyButtonSemanticsAndPoliteStageLiveRegion() {
+    fun imageActionDoesNotStartVideoExtraction() {
+        var images = 0
+        var videos = 0
         composeRule.setContent {
             VideoExtractorTheme {
                 MainScreenContent(
-                    state = ExtractorUiState(
-                        inputText = "https://example.invalid/watch/1",
-                        isParsing = true,
-                        stageMessage = "正在识别链接…",
-                    ),
+                    state = ExtractorUiState(inputText = "https://example.org/image.png"),
+                    onExtractImages = { images++ },
+                    onStartExtract = { videos++ },
                 )
+            }
+        }
+        composeRule.onNodeWithContentDescription("提取图片").performClick()
+        composeRule.runOnIdle {
+            assertEquals(1, images)
+            assertEquals(0, videos)
+        }
+    }
+
+    @Test
+    fun parsingStateExposesBusyButtonSemanticsAndPoliteStageLiveRegion() {
+        var uiState by mutableStateOf(
+            ExtractorUiState(
+                inputText = "https://example.invalid/watch/1",
+                isParsing = true,
+                stageMessage = "正在识别链接…",
+            )
+        )
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreenContent(state = uiState)
             }
         }
 
@@ -89,9 +131,28 @@ class AccessibleComponentsSemanticsTest {
             .assertIsNotEnabled()
             .assert(hasStateDescription("正在解析视频链接"))
 
+        composeRule.onNodeWithContentDescription("视频解析进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("正在识别链接…"))
+
         composeRule.onNodeWithText("正在识别链接…")
             .assertIsDisplayed()
-            .assert(hasLiveRegion(LiveRegionMode.Polite))
+
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+            .assertIsDisplayed()
+            .assert(hasContentDescription("正在识别链接…"))
+
+        composeRule.runOnIdle {
+            uiState = uiState.copy(stageMessage = "正在解析页面媒体…")
+        }
+
+        composeRule.onNodeWithContentDescription("视频解析进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("正在解析页面媒体…"))
+
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
+            .assertIsDisplayed()
+            .assert(hasContentDescription("正在解析页面媒体…"))
     }
 
     @Test
@@ -110,12 +171,17 @@ class AccessibleComponentsSemanticsTest {
             }
         }
 
+        composeRule.onNodeWithText("提取成功")
+            .assertIsDisplayed()
+            .assert(hasHeading())
+
         composeRule.onNodeWithText(video.title)
             .assertIsDisplayed()
             .assert(hasHeading())
 
         composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
             .assertIsDisplayed()
+            .assert(hasContentDescription("提取成功，${video.platform}，${video.title}"))
 
         composeRule.onNodeWithText("在线播放").performClick()
         composeRule.runOnIdle { assertEquals(1, playbackRequests) }
@@ -143,6 +209,13 @@ class AccessibleComponentsSemanticsTest {
 
         composeRule.onNode(hasLiveRegion(LiveRegionMode.Assertive))
             .assertIsDisplayed()
+            .assert(hasContentDescription("解析未成功，解析遇到网络错误"))
+
+        val fallbackButton = composeRule.onNodeWithText("在内置浏览器打开嗅探")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .fetchSemanticsNode()
+        assertNotInsideLiveRegion(fallbackButton)
     }
 
     @Test
@@ -168,6 +241,64 @@ class AccessibleComponentsSemanticsTest {
 
         composeRule.onNode(hasLiveRegion(LiveRegionMode.Polite))
             .assertIsDisplayed()
+            .assert(hasContentDescription("抖音 需要登录或风控验证，需要完成登录验证"))
+
+        val fallbackButton = composeRule.onNodeWithText("在内置浏览器打开")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .fetchSemanticsNode()
+        assertNotInsideLiveRegion(fallbackButton)
+    }
+
+    @Test
+    fun statusCardKeepsInteractiveFallbackButtonOutsideLiveRegion() {
+        composeRule.setContent {
+            VideoExtractorTheme {
+                StatusCard(
+                    title = "解析未成功",
+                    message = "需要手动嗅探",
+                    accentColor = MaterialTheme.colorScheme.error,
+                    liveRegionMode = LiveRegionMode.Assertive,
+                    actionLabel = "在内置浏览器打开嗅探",
+                    onAction = {},
+                )
+            }
+        }
+
+        composeRule.onNode(hasLiveRegion(LiveRegionMode.Assertive))
+            .assertIsDisplayed()
+
+        val buttonNode = composeRule.onNodeWithText("在内置浏览器打开嗅探")
+            .assertIsDisplayed()
+            .fetchSemanticsNode()
+        assertNotInsideLiveRegion(buttonNode)
+    }
+
+    @Test
+    fun accessibleLinearProgressExposesDeterminateAndIndeterminateSemantics() {
+        composeRule.setContent {
+            VideoExtractorTheme {
+                androidx.compose.foundation.layout.Column {
+                    AccessibleLinearProgress(
+                        progress = { 0.65f },
+                        contentDescription = "视频下载进度",
+                        stateDescription = "65%",
+                    )
+                    AccessibleLinearProgress(
+                        contentDescription = "视频解析进度",
+                        stateDescription = "正在提取元数据",
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithContentDescription("视频下载进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("65%"))
+
+        composeRule.onNodeWithContentDescription("视频解析进度")
+            .assertIsDisplayed()
+            .assert(hasStateDescription("正在提取元数据"))
     }
 
     @Test
@@ -266,5 +397,122 @@ class AccessibleComponentsSemanticsTest {
         composeRule.onNodeWithText("已取消下载并清理临时文件")
             .assertIsDisplayed()
             .assert(hasLiveRegion(LiveRegionMode.Polite))
+    }
+
+    @Test
+    fun downloadStatusSectionShowsForegroundCopyWhenNotificationsEnabled() {
+        composeRule.setContent {
+            VideoExtractorTheme {
+                DownloadStatusSection(
+                    downloadState = DownloadState.Downloading(
+                        progress = 0.4f,
+                        bytesRead = 400L * 1024L,
+                        totalBytes = 1000L * 1024L,
+                        speedBytesPerSec = 200L * 1024L,
+                        stage = "多线程下载中",
+                    ),
+                    onOpenSaved = {},
+                    notificationsEnabled = true,
+                    onOpenNotificationSettings = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("已开启前台保活服务：切到后台或锁屏仍会继续下载，通知栏可随时查看或取消")
+            .assertIsDisplayed()
+        composeRule.onNodeWithText("部分或全部下载通知已关闭，请在本页面查看进度、结果或取消下载")
+            .assertDoesNotExist()
+        composeRule.onNodeWithText("去开启通知")
+            .assertDoesNotExist()
+    }
+
+    @Test
+    fun downloadStatusSectionShowsPoliteWarningAndSettingsActionWhenNotificationsDisabled() {
+        var openSettingsClicks = 0
+        composeRule.setContent {
+            VideoExtractorTheme {
+                DownloadStatusSection(
+                    downloadState = DownloadState.Downloading(
+                        progress = 0.48f,
+                        bytesRead = 480L * 1024L,
+                        totalBytes = 1000L * 1024L,
+                        speedBytesPerSec = 256L * 1024L,
+                        stage = "多线程下载中",
+                    ),
+                    onOpenSaved = {},
+                    notificationsEnabled = false,
+                    onOpenNotificationSettings = { openSettingsClicks++ },
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("已开启前台保活服务：切到后台或锁屏仍会继续下载，通知栏可随时查看或取消")
+            .assertDoesNotExist()
+        composeRule.onNodeWithText("部分或全部下载通知已关闭，请在本页面查看进度、结果或取消下载")
+            .assertIsDisplayed()
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
+        composeRule.onNodeWithText("去开启通知")
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.runOnIdle { assertEquals(1, openSettingsClicks) }
+    }
+
+    @Test
+    fun downloadStatusSectionOmitsSettingsButtonWhenCallbackIsNull() {
+        composeRule.setContent {
+            VideoExtractorTheme {
+                DownloadStatusSection(
+                    downloadState = DownloadState.Downloading(
+                        progress = 0.25f,
+                        bytesRead = 250L * 1024L,
+                        totalBytes = 1000L * 1024L,
+                        stage = "多线程下载中",
+                    ),
+                    onOpenSaved = {},
+                    notificationsEnabled = false,
+                    onOpenNotificationSettings = null,
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("部分或全部下载通知已关闭，请在本页面查看进度、结果或取消下载")
+            .assertIsDisplayed()
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
+        composeRule.onNodeWithText("去开启通知")
+            .assertDoesNotExist()
+    }
+
+    @Test
+    fun mainScreenContentWiresDisabledNotificationWarningAndSettingsCallback() {
+        val video = sampleVideo()
+        var openSettingsClicks = 0
+        composeRule.setContent {
+            VideoExtractorTheme {
+                MainScreenContent(
+                    state = ExtractorUiState(
+                        result = ExtractResult.Success(video),
+                        downloadState = DownloadState.Downloading(
+                            progress = 0.5f,
+                            bytesRead = 1024L * 1024L,
+                            totalBytes = 2L * 1024L * 1024L,
+                            speedBytesPerSec = 512L * 1024L,
+                            stage = "多线程下载中",
+                        ),
+                        downloadNotificationsEnabled = false,
+                    ),
+                    onOpenNotificationSettings = { openSettingsClicks++ },
+                )
+            }
+        }
+
+        composeRule.onNodeWithText("部分或全部下载通知已关闭，请在本页面查看进度、结果或取消下载")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .assert(hasLiveRegion(LiveRegionMode.Polite))
+        composeRule.onNodeWithText("去开启通知")
+            .performScrollTo()
+            .assertIsDisplayed()
+            .performClick()
+        composeRule.runOnIdle { assertEquals(1, openSettingsClicks) }
     }
 }

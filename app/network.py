@@ -77,14 +77,8 @@ def _is_public_ip(raw: str) -> bool:
     )
 
 
-def resolve_allowed_ips(host: str, port: int, *, require_resolution: bool = False) -> list[str]:
-    """Resolve *host* and ensure every address is globally routable.
-
-    When *require_resolution* is False (pre-flight URL validation), DNS lookup
-    failures return an empty list so offline synthetic-domain tests with mock
-    transports keep working; actual TCP connections always pass
-    ``require_resolution=True``.
-    """
+def _validate_static_host(host: str) -> tuple[str, str | None]:
+    """Validate hostname/IP literal without DNS resolution; return (normalized_host, ip_literal_or_none)."""
     normalized = (host or "").strip().lower().rstrip(".")
     if normalized.startswith("[") and normalized.endswith("]"):
         normalized = normalized[1:-1]
@@ -99,7 +93,21 @@ def resolve_allowed_ips(host: str, port: int, *, require_resolution: bool = Fals
     if ip_literal is not None:
         if not _is_public_ip(normalized):
             raise BlockedUrlError(f"不允许访问内网或保留地址：{host}")
-        return [str(ip_literal)]
+        return normalized, str(ip_literal)
+    return normalized, None
+
+
+def resolve_allowed_ips(host: str, port: int, *, require_resolution: bool = False) -> list[str]:
+    """Resolve *host* and ensure every address is globally routable.
+
+    When *require_resolution* is False (pre-flight URL validation), DNS lookup
+    failures return an empty list so offline synthetic-domain tests with mock
+    transports keep working; actual TCP connections always pass
+    ``require_resolution=True``.
+    """
+    normalized, ip_literal = _validate_static_host(host)
+    if ip_literal is not None:
+        return [ip_literal]
 
     try:
         infos = socket.getaddrinfo(normalized, port, type=socket.SOCK_STREAM)
@@ -124,8 +132,8 @@ def resolve_allowed_ips(host: str, port: int, *, require_resolution: bool = Fals
     return resolved
 
 
-def validate_and_resolve_url(url: str, *, require_resolution: bool = False) -> list[str]:
-    """Validate URL scheme, authority, blocklist, and resolved IPs; return resolved public IPs."""
+def _validate_url_static(url: str) -> tuple[str, int, str | None]:
+    """Validate URL scheme, credentials, host, blocklist, localhost, and IP literals without DNS."""
     if not isinstance(url, str) or not url.strip():
         raise BlockedUrlError("无效的链接")
     candidate = url.strip()
@@ -148,7 +156,21 @@ def validate_and_resolve_url(url: str, *, require_resolution: bool = False) -> l
     if blocked:
         raise BlockedUrlError(f"不支持会员/DRM 平台：{blocked}")
 
+    normalized, ip_literal = _validate_static_host(hostname)
     effective_port = port if port is not None else (443 if scheme == "https" else 80)
+    return normalized, effective_port, ip_literal
+
+
+def ensure_allowed_url_static(url: str) -> None:
+    """Validate URL policy checks that do not require DNS resolution."""
+    _validate_url_static(url)
+
+
+def validate_and_resolve_url(url: str, *, require_resolution: bool = False) -> list[str]:
+    """Validate URL scheme, authority, blocklist, and resolved IPs; return resolved public IPs."""
+    hostname, effective_port, ip_literal = _validate_url_static(url)
+    if ip_literal is not None:
+        return [ip_literal]
     try:
         return resolve_allowed_ips(hostname, effective_port, require_resolution=require_resolution)
     except OSError as exc:
@@ -277,6 +299,10 @@ async def _check_async_request(request: httpx.Request) -> None:
     await anyio.to_thread.run_sync(ensure_allowed_url, str(request.url))
 
 
+async def _check_async_request_static(request: httpx.Request) -> None:
+    ensure_allowed_url_static(str(request.url))
+
+
 def policy_client(**kwargs: Any) -> httpx.Client:
     """Build a client that checks the initial request and every redirect before sending."""
     hooks = dict(kwargs.pop("event_hooks", {}) or {})
@@ -292,12 +318,17 @@ def policy_client(**kwargs: Any) -> httpx.Client:
 def policy_async_client(**kwargs: Any) -> httpx.AsyncClient:
     """Async equivalent of :func:`policy_client`."""
     hooks = dict(kwargs.pop("event_hooks", {}) or {})
-    hooks["request"] = [*hooks.get("request", []), _check_async_request]
     if kwargs.get("mounts") or kwargs.get("proxy"):
         raise ValueError("Outbound policy clients do not support proxy or transport mounts")
     if "transport" not in kwargs:
         transport_kwargs = {k: kwargs.pop(k) for k in _TRANSPORT_KWARGS if k in kwargs}
         kwargs["transport"] = _PolicyAsyncHTTPTransport(**transport_kwargs)
+    check_hook = (
+        _check_async_request_static
+        if isinstance(kwargs["transport"], _PolicyAsyncHTTPTransport)
+        else _check_async_request
+    )
+    hooks["request"] = [*hooks.get("request", []), check_hook]
     return httpx.AsyncClient(event_hooks=hooks, **kwargs)
 
 
