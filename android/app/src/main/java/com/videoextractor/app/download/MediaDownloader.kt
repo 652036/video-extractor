@@ -29,6 +29,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.OkHttpClient
@@ -46,6 +47,7 @@ import java.io.RandomAccessFile
 import java.net.ProtocolException
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.coroutineContext
@@ -382,11 +384,14 @@ object MediaDownloader {
         return builder
     }
 
-    private class CancellableResponse(
+    internal class CancellableResponse(
         val response: Response,
         private val cancellationHandle: DisposableHandle?,
     ) : Closeable {
+        private val closed = AtomicBoolean(false)
+
         override fun close() {
+            if (!closed.compareAndSet(false, true)) return
             try {
                 response.close()
             } finally {
@@ -588,10 +593,11 @@ object MediaDownloader {
 
         // Resolve local storage before acquiring a live response.
         val cacheDir = engine.tempDirProvider()
-        val probeResult = probe(engine.httpClient, video, originCookie)
+        val probeResult = probe(engine.singleStreamClient, video, originCookie)
         val probeInfo = probeResult.info
         val availCache: Long
-        probeResult.openResponse.use { liveProbeResponse ->
+        var liveProbeResponse = probeResult.openResponse
+        try {
             coroutineContext.ensureActive()
 
             if (probeInfo.invalidContentType != null) {
@@ -615,21 +621,30 @@ object MediaDownloader {
             }
 
             if (liveProbeResponse != null) {
-                return@withContext downloadSingleStreamWithTarget(
-                    targetUrl = video.directUrl,
-                    headers = video.headers,
-                    cookieHeader = originCookie,
-                    client = engine.singleStreamClient,
-                    retryDelayMs = engine.retryDelayMs,
-                    firstResponse = liveProbeResponse.response,
-                    displayName = displayName,
-                    expectedTotalBytes = probeInfo.totalBytes,
-                    openOutput = { engine.galleryStore.open(displayName, mimeType) },
-                    validateIsoBmff = engine.galleryStore::validateIsoBmff,
-                    markComplete = { engine.galleryStore.markComplete(it, mimeType) },
-                    onProgress = onProgress,
-                )
+                val initialResponse = liveProbeResponse
+                liveProbeResponse = null
+                return@withContext try {
+                    downloadSingleStreamWithTarget(
+                        targetUrl = video.directUrl,
+                        headers = video.headers,
+                        cookieHeader = originCookie,
+                        client = engine.singleStreamClient,
+                        retryDelayMs = engine.retryDelayMs,
+                        firstResponse = initialResponse,
+                        displayName = displayName,
+                        expectedTotalBytes = probeInfo.totalBytes,
+                        openOutput = { engine.galleryStore.open(displayName, mimeType) },
+                        validateIsoBmff = engine.galleryStore::validateIsoBmff,
+                        markComplete = { engine.galleryStore.markComplete(it, mimeType) },
+                        onProgress = onProgress,
+                    )
+                } catch (t: Throwable) {
+                    initialResponse.close()
+                    throw t
+                }
             }
+        } finally {
+            liveProbeResponse?.close()
         }
 
         val effectiveUrl = probeInfo.resolvedUrl
@@ -886,13 +901,18 @@ object MediaDownloader {
         return false
     }
 
-    // First use an already-open 200 body. A retry always uses a fresh single-stream call.
+    // First use an already-open 200 body (closing it and disposing its cancellation handle
+    // as soon as attempt 0 finishes). A retry always uses a fresh single-stream call.
     private suspend inline fun <T> singleAttempt(
-        response: Response?,
+        response: CancellableResponse?,
         client: OkHttpClient,
         request: Request,
         block: (Response) -> T,
-    ): T = if (response != null) response.use(block) else executeCancellable(client, request, block)
+    ): T = if (response != null) {
+        response.use { block(it.response) }
+    } else {
+        executeCancellable(client, request, block)
+    }
 
     internal suspend fun downloadSingleStreamWithTarget(
         targetUrl: String,
@@ -906,11 +926,15 @@ object MediaDownloader {
         markComplete: (OutputTarget) -> Unit,
         onProgress: (DownloadState.Downloading) -> Unit,
         retryDelayMs: (Int) -> Long = { attempt -> 300L * attempt },
-        firstResponse: Response? = null,
+        firstResponse: CancellableResponse? = null,
     ): DownloadState = withContext(Dispatchers.IO) {
+        var pendingFirstResponse = firstResponse
         var lastFailure = DownloadState.Failed("网络下载失败：未知错误")
         for (attempt in 0..MAX_SINGLE_STREAM_RETRIES) {
-            coroutineContext.ensureActive()
+            if (!coroutineContext.isActive) {
+                pendingFirstResponse?.close()
+                coroutineContext.ensureActive()
+            }
             var target: OutputTarget? = null
             var completed = false
             var retryFailure: DownloadState.Failed? = null
@@ -918,9 +942,16 @@ object MediaDownloader {
             // Writes, flushes, closes and local validation can all throw IOException.
             var networkIo = true
             try {
-                val req = baseRequestBuilder(targetUrl, headers, cookieHeader).get().build()
+                val initialResponse = pendingFirstResponse
+                pendingFirstResponse = null
+                val req = try {
+                    baseRequestBuilder(targetUrl, headers, cookieHeader).get().build()
+                } catch (t: Throwable) {
+                    initialResponse?.close()
+                    throw t
+                }
                 val attemptResult: DownloadState? = singleAttempt(
-                    if (attempt == 0) firstResponse else null, client, req,
+                    initialResponse, client, req,
                 ) executeCancellable@{ resp ->
                     if (!resp.isSuccessful) {
                         val failed = DownloadState.Failed("下载失败（HTTP ${resp.code}）")
