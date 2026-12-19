@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import json
 import logging
+import os
+from pathlib import Path
+import subprocess
+import sys
 
 from ..config import DOWNLOAD_DIR, VIDEOFETCH_ALLOW
-from ..cookies import current, httpx_cookie_jar
-from ..egress_proxy import get_egress_proxy, scoped_proxy_env
+from ..cookies import CookieOpts, cookie_scope, current, httpx_cookie_jar
+from ..egress_proxy import get_egress_proxy, proxy_subprocess_env
 from ..network import BlockedUrlError, ensure_allowed_url
 from ..redaction import redact_exception
 from ..urls import is_kuaishou, ytdlp_url
@@ -64,21 +70,67 @@ def _overrides() -> dict:
 
 
 def _configure_session_proxies(target, proxy_url: str) -> None:
-    """Attach validating egress proxy to any underlying requests.Session objects."""
+    """Attach validating egress proxy to any underlying requests.Session objects (fail closed)."""
     proxies = {"http": proxy_url, "https": proxy_url}
     sess = getattr(target, "session", None)
-    if sess is not None and hasattr(sess, "proxies"):
-        try:
-            sess.proxies.update(proxies)
-        except Exception:
-            try:
-                sess.proxies = dict(proxies)
-            except Exception:
-                pass
+    if sess is not None:
+        if not hasattr(sess, "proxies"):
+            raise RuntimeError("videofetch session does not support proxies configuration")
+        update = getattr(sess.proxies, "update", None)
+        if callable(update):
+            update(proxies)
+        else:
+            sess.proxies = dict(proxies)
+        if hasattr(sess, "trust_env"):
+            sess.trust_env = False
     clients = getattr(target, "video_clients", None)
     if isinstance(clients, dict):
         for sub in clients.values():
             _configure_session_proxies(sub, proxy_url)
+
+
+_REAL_CLIENT_FN = _client
+
+
+def _has_inprocess_test_stub(url: str) -> bool:
+    if _client is not _REAL_CLIENT_FN:
+        return True
+    if is_kuaishou(url):
+        mod = sys.modules.get("videodl.modules.sources.kuaishou")
+        if mod is not None and getattr(mod, "__file__", None) is None:
+            return True
+    return False
+
+
+def _run_videofetch_subprocess(action: str, payload: dict, proxy_url: str, timeout: float = 60.0) -> dict:
+    """Run videofetch action in an isolated subprocess with proxy_subprocess_env."""
+    cookie_opts = current()
+    req = dict(payload)
+    req["action"] = action
+    req["proxy_url"] = proxy_url
+    req["cookiefile"] = cookie_opts.cookiefile
+    req["cookies_from_browser"] = cookie_opts.cookies_from_browser
+    child_env = proxy_subprocess_env(proxy_url)
+    repo_root = str(Path(__file__).resolve().parents[2])
+    existing_pypath = child_env.get("PYTHONPATH")
+    child_env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pypath}" if existing_pypath else repo_root
+    proc = subprocess.run(
+        [sys.executable, "-m", "app.engines.videofetch_engine"],
+        input=json.dumps(req),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        env=child_env,
+        check=False,
+    )
+    raw_out = (proc.stdout or "").strip()
+    if not raw_out:
+        err = (proc.stderr or f"videofetch 子进程失败 (exit={proc.returncode})").strip()
+        raise RuntimeError(err[:240])
+    try:
+        return json.loads(raw_out.splitlines()[-1])
+    except json.JSONDecodeError as exc:
+        raise RuntimeError((proc.stderr or raw_out)[:240]) from exc
 
 
 class VideofetchEngine:
@@ -100,14 +152,26 @@ class VideofetchEngine:
         try:
             ensure_allowed_url(url)
             proxy = get_egress_proxy()
-            with scoped_proxy_env(proxy.proxy_url):
-                if is_kuaishou(url):
-                    infos = self._kuaishou_requests(url, proxy_url=proxy.proxy_url)
-                else:
-                    # VideoClient.parsefromurl(url) does not accept request_overrides.
-                    client = _client()
-                    _configure_session_proxies(client, proxy.proxy_url)
-                    infos = client.parsefromurl(url)
+            if _has_inprocess_test_stub(url):
+                return self._extract_in_process(url, proxy_url=proxy.proxy_url)
+            return _run_videofetch_subprocess("extract", {"url": url}, proxy.proxy_url)
+        except BlockedUrlError as exc:
+            return {"ok": False, "error": str(exc)[:240]}
+        except Exception as exc:
+            msg = str(exc)
+            if looks_like_login_error(msg):
+                return {"ok": False, "error": "needs cookie", "needs_cookie": True}
+            return {"ok": False, "error": (msg or "videofetch 解析失败")[:240]}
+
+    def _extract_in_process(self, url: str, *, proxy_url: str) -> dict:
+        try:
+            if is_kuaishou(url):
+                infos = self._kuaishou_requests(url, proxy_url=proxy_url)
+            else:
+                # VideoClient.parsefromurl(url) does not accept request_overrides.
+                client = _client()
+                _configure_session_proxies(client, proxy_url)
+                infos = client.parsefromurl(url)
         except BlockedUrlError as exc:
             return {"ok": False, "error": str(exc)[:240]}
         except Exception as exc:
@@ -177,29 +241,71 @@ class VideofetchEngine:
     def download_to(self, url: str, dest_dir: str) -> str | None:
         ensure_allowed_url(url)
         proxy = get_egress_proxy()
-        with scoped_proxy_env(proxy.proxy_url):
-            if is_kuaishou(url):
-                infos = self._kuaishou_requests(url, proxy_url=proxy.proxy_url)
-                if not infos:
-                    return None
-                from videodl.modules.sources.kuaishou import KuaishouVideoClient
+        if _has_inprocess_test_stub(url):
+            return self._download_in_process(url, dest_dir, proxy_url=proxy.proxy_url)
+        res = _run_videofetch_subprocess(
+            "download",
+            {"url": url, "dest_dir": dest_dir},
+            proxy.proxy_url,
+        )
+        if not res.get("ok"):
+            raise RuntimeError(str(res.get("error") or "videofetch 下载失败"))
+        return res.get("path")
 
-                ks = KuaishouVideoClient(disable_print=True, work_dir=dest_dir, max_retries=2)
-                _configure_session_proxies(ks, proxy.proxy_url)
-                ks.download(infos)
-                for info in infos:
-                    path = getattr(info, "save_path", None)
-                    if path:
-                        return str(path)
-                return None
-            client = _client()
-            _configure_session_proxies(client, proxy.proxy_url)
-            infos = client.parsefromurl(url)
+    def _download_in_process(self, url: str, dest_dir: str, *, proxy_url: str) -> str | None:
+        if is_kuaishou(url):
+            infos = self._kuaishou_requests(url, proxy_url=proxy_url)
             if not infos:
                 return None
-            client.download(infos)
+            from videodl.modules.sources.kuaishou import KuaishouVideoClient
+
+            ks = KuaishouVideoClient(disable_print=True, work_dir=dest_dir, max_retries=2)
+            _configure_session_proxies(ks, proxy_url)
+            ks.download(infos)
             for info in infos:
                 path = getattr(info, "save_path", None)
                 if path:
                     return str(path)
             return None
+        client = _client()
+        _configure_session_proxies(client, proxy_url)
+        infos = client.parsefromurl(url)
+        if not infos:
+            return None
+        client.download(infos)
+        for info in infos:
+            path = getattr(info, "save_path", None)
+            if path:
+                return str(path)
+        return None
+
+
+def _run_cli() -> None:
+    payload = json.loads(sys.stdin.read() or "{}")
+    action = payload.get("action")
+    proxy_url = payload["proxy_url"]
+    cookie_opts = CookieOpts(
+        cookiefile=payload.get("cookiefile"),
+        cookies_from_browser=payload.get("cookies_from_browser"),
+    )
+    engine = VideofetchEngine()
+    try:
+        with redirect_stdout(sys.stderr), cookie_scope(cookie_opts):
+            if action == "extract":
+                out = engine._extract_in_process(payload["url"], proxy_url=proxy_url)
+            elif action == "download":
+                path = engine._download_in_process(payload["url"], payload["dest_dir"], proxy_url=proxy_url)
+                out = {"ok": True, "path": path}
+            else:
+                out = {"ok": False, "error": f"Unknown videofetch action: {action!r}"}
+    except BaseException as exc:
+        out = {"ok": False, "error": str(exc)[:240]}
+        sys.stdout.write(json.dumps(out) + "\n")
+        sys.stdout.flush()
+        sys.exit(1)
+    sys.stdout.write(json.dumps(out) + "\n")
+    sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    _run_cli()

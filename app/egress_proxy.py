@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import atexit
 import base64
-from contextlib import contextmanager
 import hmac
 import os
 import secrets
 import selectors
 import socket
 import threading
-from typing import Iterator, Mapping
+from typing import Mapping
 from urllib.parse import urlsplit
 
 from .network import BlockedUrlError, validate_and_resolve_url
@@ -21,19 +20,16 @@ _RELAY_CHUNK_BYTES = 64 * 1024
 _DEFAULT_CONNECT_TIMEOUT = 15.0
 _DEFAULT_IDLE_TIMEOUT = 60.0
 
-_PROXY_ENV_KEYS = (
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-    "FTP_PROXY",
-    "ftp_proxy",
+_STRIPPED_PROXY_ENV_KEYS = frozenset(
+    {
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "FTP_PROXY",
+        "SOCKS_PROXY",
+    }
 )
-_ENV_LOCK = threading.RLock()
 _PROXY_SINGLETON_LOCK = threading.Lock()
 _PROXY_SINGLETON: ValidatingEgressProxy | None = None
 
@@ -45,7 +41,7 @@ def proxy_subprocess_env(
     """Return a subprocess environment forcing all HTTP(S) traffic through *proxy_url*."""
     env = dict(os.environ if base_env is None else base_env)
     for key in list(env):
-        if key.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY"}:
+        if key.upper() in _STRIPPED_PROXY_ENV_KEYS:
             env.pop(key, None)
     env["HTTP_PROXY"] = proxy_url
     env["http_proxy"] = proxy_url
@@ -58,39 +54,8 @@ def proxy_subprocess_env(
     return env
 
 
-@contextmanager
-def scoped_proxy_env(proxy_url: str) -> Iterator[None]:
-    """Temporarily override process proxy env vars so in-process libraries/subprocesses use *proxy_url*."""
-    with _ENV_LOCK:
-        saved: dict[str, str | None] = {}
-        extra_keys: list[str] = []
-        for key in list(os.environ):
-            if key.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "FTP_PROXY"}:
-                saved[key] = os.environ.get(key)
-                if key not in _PROXY_ENV_KEYS:
-                    extra_keys.append(key)
-        for key in _PROXY_ENV_KEYS:
-            saved.setdefault(key, os.environ.get(key))
-        try:
-            for key in extra_keys:
-                os.environ.pop(key, None)
-            os.environ["HTTP_PROXY"] = proxy_url
-            os.environ["http_proxy"] = proxy_url
-            os.environ["HTTPS_PROXY"] = proxy_url
-            os.environ["https_proxy"] = proxy_url
-            os.environ["ALL_PROXY"] = proxy_url
-            os.environ["all_proxy"] = proxy_url
-            os.environ["NO_PROXY"] = ""
-            os.environ["no_proxy"] = ""
-            os.environ.pop("FTP_PROXY", None)
-            os.environ.pop("ftp_proxy", None)
-            yield
-        finally:
-            for key, old_val in saved.items():
-                if old_val is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = old_val
+def _is_ascii_digits(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isdigit()
 
 
 def _send_http_error(sock: socket.socket, status: int, reason: str, body: str = "", extra_headers: str = "") -> None:
@@ -123,7 +88,7 @@ def _parse_connect_authority(target: str) -> tuple[str, int] | None:
         if target.count(":") != 1:
             return None
         host, port_raw = target.rsplit(":", 1)
-    if not host or not port_raw.isdigit():
+    if not host or not _is_ascii_digits(port_raw):
         return None
     port = int(port_raw)
     if port < 1 or port > 65535:
@@ -318,7 +283,7 @@ class ValidatingEgressProxy:
                 return
 
             if method.upper() == "CONNECT":
-                self._handle_connect(client_sock, target)
+                self._handle_connect(client_sock, target, leftover)
             else:
                 self._handle_http(client_sock, method, target, version, headers, leftover)
         except Exception:
@@ -329,7 +294,7 @@ class ValidatingEgressProxy:
             except OSError:
                 pass
 
-    def _handle_connect(self, client_sock: socket.socket, target: str) -> None:
+    def _handle_connect(self, client_sock: socket.socket, target: str, leftover: bytes = b"") -> None:
         parsed = _parse_connect_authority(target)
         if parsed is None:
             _send_http_error(client_sock, 400, "Bad Request", "Invalid CONNECT target")
@@ -342,12 +307,18 @@ class ValidatingEgressProxy:
             return
 
         upstream_sock: socket.socket | None = None
+        sent_established = False
         try:
             upstream_sock = _connect_pinned_ip(ips, port, timeout=self._connect_timeout)
+            sent_established = True
             client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            if leftover:
+                upstream_sock.settimeout(self._idle_timeout)
+                upstream_sock.sendall(leftover)
             _relay_bidirectional(client_sock, upstream_sock, self._idle_timeout)
         except OSError as exc:
-            _send_http_error(client_sock, 502, "Bad Gateway", str(exc))
+            if not sent_established:
+                _send_http_error(client_sock, 502, "Bad Gateway", str(exc))
         finally:
             if upstream_sock is not None:
                 try:
@@ -366,8 +337,12 @@ class ValidatingEgressProxy:
     ) -> None:
         try:
             split = urlsplit(target)
+            port = split.port if split.port is not None else 80
         except ValueError:
             _send_http_error(client_sock, 400, "Bad Request", "Invalid URL")
+            return
+        if port < 1 or port > 65535:
+            _send_http_error(client_sock, 400, "Bad Request", "Invalid port")
             return
 
         if (split.scheme or "").lower() != "http":
@@ -380,13 +355,13 @@ class ValidatingEgressProxy:
             _send_http_error(client_sock, 403, "Forbidden", str(exc))
             return
 
-        port = split.port if split.port is not None else 80
         origin_path = split.path or "/"
         if split.query:
             origin_path = f"{origin_path}?{split.query}"
 
         has_host = False
         content_length: int | None = None
+        has_transfer_encoding = False
         is_chunked = False
         forwarded_headers: list[tuple[str, str]] = []
         for name, value in headers:
@@ -396,13 +371,26 @@ class ValidatingEgressProxy:
             if low == "host":
                 has_host = True
             elif low == "content-length":
-                if not value.isdigit():
+                if not _is_ascii_digits(value):
                     _send_http_error(client_sock, 400, "Bad Request", "Invalid Content-Length")
                     return
-                content_length = int(value)
-            elif low == "transfer-encoding" and "chunked" in value.lower():
-                is_chunked = True
+                parsed_length = int(value)
+                if content_length is not None and content_length != parsed_length:
+                    _send_http_error(client_sock, 400, "Bad Request", "Conflicting Content-Length headers")
+                    return
+                content_length = parsed_length
+            elif low == "transfer-encoding":
+                has_transfer_encoding = True
+                if "chunked" in value.lower():
+                    is_chunked = True
             forwarded_headers.append((name, value))
+
+        if has_transfer_encoding and content_length is not None:
+            _send_http_error(client_sock, 400, "Bad Request", "Conflicting Content-Length and Transfer-Encoding")
+            return
+        if has_transfer_encoding and not is_chunked:
+            _send_http_error(client_sock, 400, "Bad Request", "Unsupported Transfer-Encoding")
+            return
 
         if not has_host:
             host_header = split.netloc
@@ -410,6 +398,7 @@ class ValidatingEgressProxy:
         forwarded_headers.append(("Connection", "close"))
 
         upstream_sock: socket.socket | None = None
+        sent_any = False
         try:
             upstream_sock = _connect_pinned_ip(ips, port, timeout=self._connect_timeout)
             upstream_sock.settimeout(self._idle_timeout)
@@ -428,9 +417,11 @@ class ValidatingEgressProxy:
                 chunk = upstream_sock.recv(_RELAY_CHUNK_BYTES)
                 if not chunk:
                     break
+                sent_any = True
                 client_sock.sendall(chunk)
         except OSError as exc:
-            _send_http_error(client_sock, 502, "Bad Gateway", str(exc))
+            if not sent_any:
+                _send_http_error(client_sock, 502, "Bad Gateway", str(exc))
         finally:
             if upstream_sock is not None:
                 try:
@@ -487,10 +478,23 @@ class ValidatingEgressProxy:
             except ValueError:
                 return
             if chunk_size == 0:
-                while b"\r\n" not in buf:
+                while len(buf) < 2:
+                    if not read_more():
+                        if buf:
+                            upstream_sock.sendall(bytes(buf))
+                        return
+                if buf[:2] == b"\r\n":
+                    upstream_sock.sendall(b"\r\n")
+                    return
+                while b"\r\n\r\n" not in buf:
+                    if len(buf) > _MAX_HEADER_BYTES:
+                        raise OSError("Chunked trailer section too large")
                     if not read_more():
                         break
-                if buf:
+                if b"\r\n\r\n" in buf:
+                    end = buf.index(b"\r\n\r\n") + 4
+                    upstream_sock.sendall(bytes(buf[:end]))
+                elif buf:
                     upstream_sock.sendall(bytes(buf))
                 return
 
