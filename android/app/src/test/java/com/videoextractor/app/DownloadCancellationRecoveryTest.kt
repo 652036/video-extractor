@@ -769,11 +769,13 @@ class DownloadCancellationRecoveryTest {
                 val gen = DownloadBus.startNewGeneration(sampleVideo("stress_$iteration"), DownloadService.pendingQueue)
                 val readyToRace = CompletableDeferred<Unit>()
                 val published = AtomicBoolean(false)
+                val publishedWhileSuperseded = AtomicBoolean(false)
                 val cleanedUp = AtomicBoolean(false)
+                val returnedSaved = AtomicBoolean(false)
 
                 val workerJob = launch(Dispatchers.IO) {
                     try {
-                        MediaDownloader.saveTempFileWithTarget(
+                        val state = MediaDownloader.saveTempFileWithTarget(
                             srcFile = srcFile,
                             displayName = "stress_$iteration.mp4",
                             expectedTotalBytes = srcFile.length(),
@@ -793,14 +795,17 @@ class DownloadCancellationRecoveryTest {
                             },
                             markComplete = {
                                 if (DownloadBus.currentGen.get() != gen) {
-                                    leakedPublications.incrementAndGet()
+                                    publishedWhileSuperseded.set(true)
                                 }
                                 published.set(true)
                             },
                             publishIfAllowed = { publish -> DownloadBus.publishIfGenActive(gen, publish) },
                         )
+                        if (state is DownloadState.Saved) {
+                            returnedSaved.set(true)
+                        }
                     } catch (_: CancellationException) {
-                        // Expected when cancel wins the race.
+                        // Expected when cancel wins the race (before or during publish IPC).
                     }
                 }
                 DownloadBus.registerActiveJob(gen, workerJob)
@@ -809,21 +814,248 @@ class DownloadCancellationRecoveryTest {
                 DownloadService.cancelSynchronously(emitCancelledState = true)
                 withTimeout(5_000L) { workerJob.join() }
 
-                if (!published.get()) {
-                    assertTrue("Iteration $iteration: unpublished target must be cleaned up", cleanedUp.get())
+                if (publishedWhileSuperseded.get() && !cleanedUp.get()) {
+                    leakedPublications.incrementAndGet()
+                }
+                if (!returnedSaved.get()) {
+                    assertTrue("Iteration $iteration: unpublished/rolled-back target must be cleaned up", cleanedUp.get())
                 } else {
-                    assertFalse("Iteration $iteration: published target must not be cleaned up", cleanedUp.get())
+                    assertTrue("Iteration $iteration: Saved result must have published", published.get())
+                    assertFalse("Iteration $iteration: Saved target must not be cleaned up", cleanedUp.get())
                 }
             }
 
             assertEquals(
-                "Zero IS_PENDING = 0 publications may occur after generation is superseded",
+                "Zero IS_PENDING = 0 publications may remain uncleaned after generation is superseded",
                 0,
                 leakedPublications.get(),
             )
         } finally {
             srcFile.delete()
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun mainThreadCancelStartAndResetDoNotBlockOnSlowPublishIpcAndRollbackOnRace() = runBlocking {
+        val tempDir = Files.createTempDirectory("ve_ipc_nonblock_").toFile()
+        val srcFile = File(tempDir, "ve_dl_ipc.mp4.tmp").apply { writeBytes(validMp4Bytes()) }
+        val enteredPublishIpc = CountDownLatch(1)
+        val allowPublishIpcReturn = CountDownLatch(1)
+        val cleanedUp = AtomicBoolean(false)
+        val caughtCancel = AtomicBoolean(false)
+
+        try {
+            val gen1 = DownloadBus.startNewGeneration(sampleVideo("slow_ipc"), DownloadService.pendingQueue)
+            val workerJob = launch(Dispatchers.IO) {
+                try {
+                    MediaDownloader.saveTempFileWithTarget(
+                        srcFile = srcFile,
+                        displayName = "slow_ipc.mp4",
+                        expectedTotalBytes = srcFile.length(),
+                        openOutput = {
+                            MediaDownloader.OutputTarget(
+                                stream = ByteArrayOutputStream(),
+                                uri = null,
+                                uriString = "content://media/external/video/media/901",
+                                cleanup = { cleanedUp.set(true) },
+                            )
+                        },
+                        markComplete = {
+                            enteredPublishIpc.countDown()
+                            // Simulate slow MediaStore ContentResolver.update() binder IPC.
+                            assertTrue(
+                                "Timed out waiting for test to release simulated MediaStore IPC",
+                                allowPublishIpcReturn.await(5, TimeUnit.SECONDS),
+                            )
+                        },
+                        publishIfAllowed = { publish -> DownloadBus.publishIfGenActive(gen1, publish) },
+                    )
+                } catch (_: CancellationException) {
+                    caughtCancel.set(true)
+                }
+            }
+            DownloadBus.registerActiveJob(gen1, workerJob)
+
+            assertTrue("Worker did not enter publish IPC", enteredPublishIpc.await(5, TimeUnit.SECONDS))
+
+            // While publishIfGenActive holds publishLock across slow IPC, main-thread calls must NOT block.
+            val mainThreadOpsDone = CompletableDeferred<Unit>()
+            val probeThread = Thread {
+                val cancelResult = DownloadService.cancelSynchronously(emitCancelledState = true)
+                assertTrue(cancelResult.generation > gen1)
+                DownloadBus.resetIfNotDownloading()
+                assertEquals(DownloadState.Idle, DownloadBus.state.value)
+                val gen2 = DownloadBus.startNewGeneration(sampleVideo("next_video"), DownloadService.pendingQueue)
+                assertTrue(gen2 > cancelResult.generation)
+                DownloadBus.cancelActiveDownload(emitCancelledState = false, pendingQueue = DownloadService.pendingQueue)
+                mainThreadOpsDone.complete(Unit)
+            }.apply { start() }
+
+            withTimeout(2_000L) { mainThreadOpsDone.await() }
+            probeThread.join(2_000L)
+            assertFalse("Main-thread state operations must not block on publishLock", probeThread.isAlive)
+
+            // Release the simulated slow IPC; publishIfGenActive must detect gen1 was superseded and trigger rollback cleanup.
+            allowPublishIpcReturn.countDown()
+            withTimeout(5_000L) { workerJob.join() }
+
+            assertTrue("Worker must throw CancellationException when superseded mid-IPC", caughtCancel.get())
+            assertTrue("Mid-IPC cancelled target must be cleaned up in finally", cleanedUp.get())
+        } finally {
+            allowPublishIpcReturn.countDown()
+            srcFile.delete()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun handleStartPreservesExistingActiveJobWhenRegisterActiveJobFails() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val pendingQueue = ConcurrentHashMap<Long, ExtractedVideo>()
+            val firstStarted = CompletableDeferred<Unit>()
+            val allowFirstCleanup = CompletableDeferred<Unit>()
+            val supersedeOnSecondStart = AtomicBoolean(false)
+
+            val coordinator = DownloadCoordinator(
+                scope = scope,
+                pendingQueue = pendingQueue,
+                onEnsureForeground = { _, _ -> },
+                onStartForeground = { title, _, _ ->
+                    if (title == "second" && supersedeOnSecondStart.compareAndSet(true, false)) {
+                        // Supersede gen2 right before handleStart registers newJob in DownloadBus.
+                        DownloadBus.currentGen.incrementAndGet()
+                    }
+                },
+                onProgressNotification = { _, _ -> },
+                onStopForegroundAndSelf = { _ -> },
+                onPostDone = { _, _, _ -> },
+                onPostFailed = { _, _ -> },
+                downloader = { _, _ ->
+                    try {
+                        firstStarted.complete(Unit)
+                        CompletableDeferred<Unit>().await()
+                        DownloadState.Saved("first.mp4", "content://test/1")
+                    } finally {
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            allowFirstCleanup.await()
+                        }
+                    }
+                },
+            )
+
+            val gen1 = DownloadBus.startNewGeneration(sampleVideo("first"), pendingQueue)
+            val job1 = coordinator.handleStart(startId = 1, gen = gen1)
+            withTimeout(5_000L) { firstStarted.await() }
+
+            val gen2 = DownloadBus.startNewGeneration(sampleVideo("second"), pendingQueue)
+            supersedeOnSecondStart.set(true)
+            val job2 = coordinator.handleStart(startId = 2, gen = gen2)
+
+            assertNull("Superseded handleStart must return null when registerActiveJob fails", job2)
+            assertEquals(
+                "Still-finishing prevJob must remain tracked on coordinator.activeJob",
+                job1,
+                coordinator.activeJob,
+            )
+
+            allowFirstCleanup.complete(Unit)
+            withTimeout(5_000L) { job1?.join() }
+            assertNull("activeJob should clear once prevJob finishes", coordinator.activeJob)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun handleTimeoutDoesNotOverwriteIdleOrCancelledState() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val pendingQueue = ConcurrentHashMap<Long, ExtractedVideo>()
+            val stoppedStartIds = CopyOnWriteArrayList<Int>()
+            val scheduledJobs = CopyOnWriteArrayList<List<Job>>()
+
+            val coordinator = DownloadCoordinator(
+                scope = scope,
+                pendingQueue = pendingQueue,
+                onEnsureForeground = { _, _ -> },
+                onStartForeground = { _, _, _ -> },
+                onProgressNotification = { _, _ -> },
+                onStopForegroundAndSelf = { startId -> stoppedStartIds.add(startId) },
+                onPostDone = { _, _, _ -> },
+                onPostFailed = { _, _ -> },
+                downloader = { _, _ -> DownloadState.Saved("x.mp4", "content://test/x") },
+            )
+
+            // Case 1: Idle state must not be overwritten with Failed.
+            DownloadBus.setActive(null, DownloadState.Idle)
+            val genIdle = DownloadBus.currentGen.get()
+            coordinator.handleTimeoutJobs(startId = 41) { jobs -> scheduledJobs.add(jobs) }
+            assertEquals(DownloadState.Idle, DownloadBus.state.value)
+            assertEquals(genIdle, DownloadBus.currentGen.get())
+
+            // Case 2: Cancelled state must not be overwritten with Failed.
+            DownloadBus.setActive(sampleVideo("cancelled"), DownloadState.Cancelled())
+            val genCancelled = DownloadBus.currentGen.get()
+            coordinator.handleTimeoutJobs(startId = 42) { jobs -> scheduledJobs.add(jobs) }
+            assertTrue("Cancelled state must be preserved on late timeout", DownloadBus.state.value is DownloadState.Cancelled)
+            assertEquals(genCancelled, DownloadBus.currentGen.get())
+
+            assertEquals(listOf(41, 42), stoppedStartIds)
+            assertEquals(listOf(emptyList<Job>(), emptyList<Job>()), scheduledJobs)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun handleTimeoutJobsCancelsAndPassesBothPrevJobAndDistinctBusJob() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val pendingQueue = ConcurrentHashMap<Long, ExtractedVideo>()
+            val job1Started = CompletableDeferred<Unit>()
+            val scheduledJobs = CompletableDeferred<List<Job>>()
+
+            val coordinator = DownloadCoordinator(
+                scope = scope,
+                pendingQueue = pendingQueue,
+                onEnsureForeground = { _, _ -> },
+                onStartForeground = { _, _, _ -> },
+                onProgressNotification = { _, _ -> },
+                onStopForegroundAndSelf = { _ -> },
+                onPostDone = { _, _, _ -> },
+                onPostFailed = { _, _ -> },
+                downloader = { _, _ ->
+                    job1Started.complete(Unit)
+                    CompletableDeferred<Unit>().await()
+                    DownloadState.Saved("x.mp4", "content://test/x")
+                },
+            )
+
+            val gen1 = DownloadBus.startNewGeneration(sampleVideo("job1"), pendingQueue)
+            val prevJob = coordinator.handleStart(startId = 50, gen = gen1)!!
+            withTimeout(5_000L) { job1Started.await() }
+
+            // Register a distinct job in DownloadBus to simulate prevJob != busJob.
+            val distinctBusJob = scope.launch { CompletableDeferred<Unit>().await() }
+            assertTrue(DownloadBus.registerActiveJob(gen1, distinctBusJob))
+
+            coordinator.handleTimeoutJobs(startId = 50) { jobs ->
+                scheduledJobs.complete(jobs)
+            }
+
+            val received = withTimeout(5_000L) { scheduledJobs.await() }
+            assertEquals(listOf(prevJob, distinctBusJob), received)
+            assertTrue("prevJob must be cancelled", prevJob.isCancelled)
+            assertTrue("distinct busJob must be cancelled", distinctBusJob.isCancelled)
+            withTimeout(5_000L) {
+                prevJob.join()
+                distinctBusJob.join()
+            }
+            assertTrue(DownloadBus.state.value is DownloadState.Failed)
+        } finally {
+            scope.cancel()
         }
     }
 

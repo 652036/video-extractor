@@ -55,6 +55,7 @@ object DownloadBus {
     internal val currentGen = AtomicLong(0L)
 
     private val stateLock = Any()
+    private val publishLock = Any()
     private var activeJobGen: Long = -1L
     private var activeJob: Job? = null
 
@@ -162,7 +163,13 @@ object DownloadBus {
     ): Job? {
         val jobToCancel: Job?
         synchronized(stateLock) {
-            _state.value = DownloadState.Failed(errorMessage)
+            val isDownloading = _state.value is DownloadState.Downloading
+            if (!isDownloading && activeJob == null) {
+                return null
+            }
+            if (isDownloading) {
+                _state.value = DownloadState.Failed(errorMessage)
+            }
             currentGen.incrementAndGet()
             pendingQueue.clear()
             jobToCancel = activeJob
@@ -173,10 +180,10 @@ object DownloadBus {
         return jobToCancel
     }
 
-    internal fun publishIfGenActive(gen: Long, publish: () -> Unit): Boolean = synchronized(stateLock) {
+    internal fun publishIfGenActive(gen: Long, publish: () -> Unit): Boolean = synchronized(publishLock) {
         if (currentGen.get() != gen) return false
         publish()
-        true
+        currentGen.get() == gen
     }
 
     fun resetIfNotDownloading() {
@@ -323,27 +330,44 @@ internal class DownloadCoordinator(
                 }
             }
         }
-        activeJob = newJob
         if (!DownloadBus.registerActiveJob(gen, newJob)) {
-            if (activeJob === newJob) {
-                activeJob = null
-            }
             return null
         }
-        newJob.start()
+        activeJob = newJob
+        if (!newJob.start() && newJob.isCompleted && activeJob === newJob) {
+            activeJob = null
+        }
         return newJob
     }
 
     fun handleTimeout(startId: Int, onScheduleRecovery: (Job?) -> Unit) {
+        handleTimeoutJobs(startId) { priorJobs ->
+            val priorJob = when (priorJobs.size) {
+                0 -> null
+                1 -> priorJobs[0]
+                else -> scope.launch {
+                    for (job in priorJobs) {
+                        runCatching { job.join() }
+                    }
+                }
+            }
+            onScheduleRecovery(priorJob)
+        }
+    }
+
+    internal fun handleTimeoutJobs(startId: Int, onScheduleRecovery: (List<Job>) -> Unit) {
         val prevJob = activeJob
         activeJob = null
         val busJob = DownloadBus.timeoutCurrentGeneration(
             pendingQueue = pendingQueue,
             errorMessage = "系统限制后台服务时长，下载已暂停，请重新下载",
         )
-        val timedOutJob = prevJob ?: busJob
-        timedOutJob?.cancel()
-        onScheduleRecovery(timedOutJob)
+        val distinctJobs = buildList {
+            if (prevJob != null) add(prevJob)
+            if (busJob != null && busJob !== prevJob) add(busJob)
+        }
+        distinctJobs.forEach { it.cancel() }
+        onScheduleRecovery(distinctJobs)
         onStopForegroundAndSelf(startId)
     }
 
@@ -579,8 +603,8 @@ class DownloadService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        coordinator.handleTimeout(startId) { priorJob ->
-            VideoExtractorApp.scheduleRecoveryAfter(applicationContext, priorJob)
+        coordinator.handleTimeoutJobs(startId) { priorJobs ->
+            VideoExtractorApp.scheduleRecoveryAfter(applicationContext, priorJobs)
         }
     }
 
