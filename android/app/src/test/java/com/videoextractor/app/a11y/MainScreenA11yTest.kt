@@ -343,9 +343,10 @@ class MainScreenA11yTest {
 
         // Downloading state
         ComposeA11yTestHelper.assertAccessibleButton(composeRule, "取消下载", flowId = "android-flow3")
-        composeRule.onNodeWithText("下载中 25%")
-            .assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("下载中 25%")
             .assert(hasLiveRegion(LiveRegionMode.Polite))
+        composeRule.onAllNodesWithText("下载中 25%")
+            .assertCountEquals(0)
         composeRule.onNodeWithText("下载中 45%", substring = true)
             .assertIsDisplayed()
             .assert(hasNoLiveRegion())

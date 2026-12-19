@@ -1,8 +1,6 @@
 package com.videoextractor.app
 
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -15,6 +13,7 @@ import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -32,7 +31,6 @@ import com.videoextractor.app.ui.DownloadStatusSection
 import com.videoextractor.app.ui.ExtractorUiState
 import com.videoextractor.app.ui.InteractiveWebViewDialogContent
 import com.videoextractor.app.ui.MainScreenContent
-import com.videoextractor.app.ui.MergedChipGroup
 import com.videoextractor.app.ui.StatusCard
 import com.videoextractor.app.ui.VideoExtractorTheme
 import org.junit.Assert.assertEquals
@@ -316,11 +314,10 @@ class AccessibleComponentsSemanticsTest {
             .assertIsDisplayed()
             .assert(hasStateDescription("50%"))
 
-        composeRule.onNodeWithText("多线程下载中 50%")
-            .assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("多线程下载中 50%")
             .assert(hasLiveRegion(LiveRegionMode.Polite))
 
-        composeRule.onAllNodesWithContentDescription("多线程下载中 50%")
+        composeRule.onAllNodesWithText("多线程下载中 50%")
             .assertCountEquals(0)
 
         composeRule.onNodeWithText("512.0 KB / 1.0 MB", substring = true)
@@ -437,29 +434,50 @@ class AccessibleComponentsSemanticsTest {
             .assert(hasNoLiveRegion())
     }
 
-    @OptIn(ExperimentalLayoutApi::class)
     @Test
-    fun mergedChipGroupCollapsesChipsIntoSingleSemanticNode() {
-        val chips = listOf("抖音", "快手", "闲鱼", "小红书", "B站", "YouTube", "TikTok", "Vimeo", "网页嗅探")
-        val combinedDescription = "支持平台：${chips.joinToString("、")}"
+    fun previewToggleCallbackNotFlippingStateDoesNotLeaveStickyFocusRequest() {
+        val video = sampleVideo()
+        var uiState by mutableStateOf(
+            ExtractorUiState(
+                result = ExtractResult.Success(video),
+                previewEnabled = false,
+            )
+        )
         composeRule.setContent {
             VideoExtractorTheme {
-                MergedChipGroup(contentDescription = combinedDescription) {
-                    chips.forEach { chip ->
-                        Text(chip)
-                    }
-                }
+                MainScreenContent(
+                    state = uiState,
+                    onEnablePreview = {}, // Intentionally does not flip previewEnabled
+                    onDisablePreview = {}, // Intentionally does not flip previewEnabled
+                )
             }
         }
 
-        composeRule.onNodeWithContentDescription(combinedDescription).assertIsDisplayed()
+        // Clicking "在线播放" when callback does not flip state must not leave a sticky focus move.
+        composeRule.onNodeWithText("在线播放").performScrollTo().performClick()
+        composeRule.waitForIdle()
 
-        chips.forEach { chip ->
-            assertTrue(
-                "Expected decorative chip '$chip' to be collapsed into MergedChipGroup",
-                composeRule.onAllNodesWithText(chip).fetchSemanticsNodes().isEmpty(),
-            )
+        // Later unrelated transition to previewEnabled = true must not steal focus to "关闭预览".
+        composeRule.runOnIdle {
+            uiState = uiState.copy(previewEnabled = true)
         }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("关闭预览")
+            .assertIsDisplayed()
+            .assertIsNotFocused()
+
+        // Clicking "关闭预览" when callback does not flip state must not leave a sticky focus move.
+        composeRule.onNodeWithText("关闭预览").performScrollTo().performClick()
+        composeRule.waitForIdle()
+
+        // Later unrelated transition to previewEnabled = false must not steal focus to "在线播放".
+        composeRule.runOnIdle {
+            uiState = uiState.copy(previewEnabled = false)
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("在线播放")
+            .assertIsDisplayed()
+            .assertIsNotFocused()
     }
 
     @Test
