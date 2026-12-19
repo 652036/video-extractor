@@ -21,6 +21,7 @@ import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractedVideo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -28,6 +29,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.OkHttpClient
@@ -392,6 +394,60 @@ object MediaDownloader {
         return builder
     }
 
+    internal class CancellableResponse(
+        val response: Response,
+        private val cancellationHandle: DisposableHandle?,
+    ) : Closeable {
+        private val closed = AtomicBoolean(false)
+
+        override fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            try {
+                response.close()
+            } finally {
+                cancellationHandle?.dispose()
+            }
+        }
+    }
+
+    private data class ProbeResult(
+        val info: ProbeInfo,
+        val openResponse: CancellableResponse? = null,
+    )
+
+    private suspend fun openCancellable(
+        client: OkHttpClient,
+        req: Request,
+    ): CancellableResponse {
+        coroutineContext.ensureActive()
+        val call: Call = client.newCall(req)
+        val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
+                call.cancel()
+            }
+        }
+        return try {
+            val resp = call.execute()
+            try {
+                coroutineContext.ensureActive()
+                CancellableResponse(resp, handle)
+            } catch (t: Throwable) {
+                runCatching { resp.close() }
+                throw t
+            }
+        } catch (ce: CancellationException) {
+            handle?.dispose()
+            throw ce
+        } catch (e: IOException) {
+            handle?.dispose()
+            coroutineContext.ensureActive()
+            throw e
+        } catch (t: Throwable) {
+            handle?.dispose()
+            throw t
+        }
+    }
+
     /** Executes an OkHttp request while binding cancellation directly to `call.cancel()`. */
     internal suspend inline fun <T> executeCancellable(
         client: OkHttpClient,
@@ -424,54 +480,68 @@ object MediaDownloader {
         client: OkHttpClient,
         video: ExtractedVideo,
         cookieHeader: String?,
-    ): ProbeInfo {
+    ): ProbeResult {
+        var openResp: CancellableResponse? = null
         return try {
             val req = baseRequestBuilder(video.directUrl, video.headers, cookieHeader)
                 .header("Range", "bytes=0-${MEDIA_PREFIX_BYTES - 1}")
                 .get()
                 .build()
-            executeCancellable(client, req) { resp ->
-                val finalUrl = resp.request.url.toString()
-                val ct = resp.header("Content-Type")
-                if (resp.isSuccessful && isBadMediaContentType(ct)) {
-                    return@executeCancellable ProbeInfo(
+            val cancellable = openCancellable(client, req)
+            openResp = cancellable
+            val resp = cancellable.response
+            val finalUrl = resp.request.url.toString()
+            val ct = resp.header("Content-Type")
+            if (resp.isSuccessful && isBadMediaContentType(ct)) {
+                return ProbeResult(
+                    ProbeInfo(
                         resolvedUrl = finalUrl,
                         totalBytes = -1L,
                         supportsRange = false,
                         invalidContentType = ct,
                     )
-                }
-                if (resp.code == 200 || resp.code == 206) {
-                    val prefix = resp.body?.let(::responsePrefix) ?: byteArrayOf()
-                    mediaPrefixError(prefix, ct)?.let { reason ->
-                        return@executeCancellable ProbeInfo(
+                )
+            }
+            if (resp.code == 200 || resp.code == 206) {
+                val prefix = resp.body?.let(::responsePrefix) ?: byteArrayOf()
+                mediaPrefixError(prefix, ct)?.let { reason ->
+                    return ProbeResult(
+                        ProbeInfo(
                             resolvedUrl = finalUrl,
                             totalBytes = -1L,
                             supportsRange = false,
                             invalidMediaReason = reason,
                         )
-                    }
+                    )
                 }
-                when (resp.code) {
-                    206 -> {
-                        val range = parseContentRange(resp.header("Content-Range"))
-                            ?.takeIf { it.first == 0L && it.second == minOf(MEDIA_PREFIX_BYTES - 1L, it.third - 1L) }
-                        val total = range?.third ?: -1L
-                        ProbeInfo(resolvedUrl = finalUrl, totalBytes = total, supportsRange = total > 0L)
-                    }
-                    200 -> {
-                        val total = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                        // Server ignored Range and returned 200 -> do NOT attempt parallel Range.
-                        ProbeInfo(resolvedUrl = finalUrl, totalBytes = total, supportsRange = false)
-                    }
-                    else -> ProbeInfo(resolvedUrl = finalUrl, totalBytes = -1L, supportsRange = false)
+            }
+            when (resp.code) {
+                206 -> {
+                    val range = parseContentRange(resp.header("Content-Range"))
+                        ?.takeIf { it.first == 0L && it.second == minOf(MEDIA_PREFIX_BYTES - 1L, it.third - 1L) }
+                    val total = range?.third ?: -1L
+                    ProbeResult(ProbeInfo(resolvedUrl = finalUrl, totalBytes = total, supportsRange = total > 0L))
+                }
+                200 -> {
+                    val total = resp.header("Content-Length")?.toLongOrNull() ?: -1L
+                    // Server ignored Range and returned 200 -> keep open for direct single-stream reuse.
+                    ProbeResult(
+                        info = ProbeInfo(resolvedUrl = finalUrl, totalBytes = total, supportsRange = false),
+                        openResponse = cancellable,
+                    ).also { openResp = null }
+                }
+                else -> {
+                    ProbeResult(ProbeInfo(resolvedUrl = finalUrl, totalBytes = -1L, supportsRange = false))
                 }
             }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Exception) {
             coroutineContext.ensureActive()
-            ProbeInfo(resolvedUrl = video.directUrl, totalBytes = -1L, supportsRange = false)
+            ProbeResult(ProbeInfo(resolvedUrl = video.directUrl, totalBytes = -1L, supportsRange = false))
+        } finally {
+            // Only a successful 200 response transfers ownership to the caller.
+            openResp?.close()
         }
     }
 
@@ -539,33 +609,66 @@ object MediaDownloader {
 
         onProgress(DownloadState.Downloading(-1f, 0L, -1L, 0L, 1, "正在连接并探测多线程加速…"))
 
-        val probeInfo = probe(engine.httpClient, video, originCookie)
-        coroutineContext.ensureActive()
+        // Resolve local storage before acquiring a live response.
+        val cacheDir = engine.tempDirProvider()
+        val probeResult = probe(engine.singleStreamClient, video, originCookie)
+        val probeInfo = probeResult.info
+        val availCache: Long
+        var liveProbeResponse = probeResult.openResponse
+        try {
+            coroutineContext.ensureActive()
 
-        if (probeInfo.invalidContentType != null) {
-            return@withContext DownloadState.Failed("视频直链已失效或返回非视频内容（${probeInfo.invalidContentType}），请重新解析")
+            if (probeInfo.invalidContentType != null) {
+                return@withContext DownloadState.Failed("视频直链已失效或返回非视频内容（${probeInfo.invalidContentType}），请重新解析")
+            }
+            probeInfo.invalidMediaReason?.let { return@withContext DownloadState.Failed(it) }
+
+            if (probeInfo.totalBytes > MAX_DOWNLOAD_BYTES) {
+                return@withContext DownloadState.Failed("视频超过 800 MB 下载上限")
+            }
+
+            availCache = engine.availableBytesProvider(cacheDir)
+            if (probeInfo.totalBytes > 0L && !hasStorageCapacity(
+                    availableBytes = availCache,
+                    totalBytes = probeInfo.totalBytes,
+                    copies = 1,
+                    reserveBytes = CACHE_RESERVE_BYTES,
+                )
+            ) {
+                return@withContext DownloadState.Failed("设备可用存储空间不足，无法保存该视频")
+            }
+
+            if (liveProbeResponse != null) {
+                val initialResponse = liveProbeResponse
+                liveProbeResponse = null
+                return@withContext try {
+                    downloadSingleStreamWithTarget(
+                        targetUrl = video.directUrl,
+                        headers = video.headers,
+                        cookieHeader = originCookie,
+                        client = engine.singleStreamClient,
+                        retryDelayMs = engine.retryDelayMs,
+                        firstResponse = initialResponse,
+                        displayName = displayName,
+                        expectedTotalBytes = probeInfo.totalBytes,
+                        openOutput = { engine.galleryStore.open(displayName, mimeType) },
+                        validateIsoBmff = engine.galleryStore::validateIsoBmff,
+                        markComplete = { engine.galleryStore.markComplete(it, mimeType) },
+                        onProgress = onProgress,
+                        publishIfAllowed = publishIfAllowed,
+                    )
+                } catch (t: Throwable) {
+                    initialResponse.close()
+                    throw t
+                }
+            }
+        } finally {
+            liveProbeResponse?.close()
         }
-        probeInfo.invalidMediaReason?.let { return@withContext DownloadState.Failed(it) }
 
         val effectiveUrl = probeInfo.resolvedUrl
         // CookieManager re-evaluates domain, path and Secure attributes for this exact URL.
         val effectiveCookies = engine.cookieProvider(effectiveUrl)
-
-        if (probeInfo.totalBytes > MAX_DOWNLOAD_BYTES) {
-            return@withContext DownloadState.Failed("视频超过 800 MB 下载上限")
-        }
-
-        val cacheDir = engine.tempDirProvider()
-        val availCache = engine.availableBytesProvider(cacheDir)
-        if (probeInfo.totalBytes > 0L && !hasStorageCapacity(
-                availableBytes = availCache,
-                totalBytes = probeInfo.totalBytes,
-                copies = 1,
-                reserveBytes = CACHE_RESERVE_BYTES,
-            )
-        ) {
-            return@withContext DownloadState.Failed("设备可用存储空间不足，无法保存该视频")
-        }
 
         val canUseParallelDisk = hasStorageCapacity(
             availableBytes = availCache,
@@ -866,6 +969,19 @@ object MediaDownloader {
         return false
     }
 
+    // First use an already-open 200 body (closing it and disposing its cancellation handle
+    // as soon as attempt 0 finishes). A retry always uses a fresh single-stream call.
+    private suspend inline fun <T> singleAttempt(
+        response: CancellableResponse?,
+        client: OkHttpClient,
+        request: Request,
+        block: (Response) -> T,
+    ): T = if (response != null) {
+        response.use { block(it.response) }
+    } else {
+        executeCancellable(client, request, block)
+    }
+
     internal suspend fun downloadSingleStreamWithTarget(
         targetUrl: String,
         headers: Map<String, String>,
@@ -882,10 +998,15 @@ object MediaDownloader {
             true
         },
         retryDelayMs: (Int) -> Long = { attempt -> 300L * attempt },
+        firstResponse: CancellableResponse? = null,
     ): DownloadState = withContext(Dispatchers.IO) {
+        var pendingFirstResponse = firstResponse
         var lastFailure = DownloadState.Failed("网络下载失败：未知错误")
         for (attempt in 0..MAX_SINGLE_STREAM_RETRIES) {
-            coroutineContext.ensureActive()
+            if (!coroutineContext.isActive) {
+                pendingFirstResponse?.close()
+                coroutineContext.ensureActive()
+            }
             var target: OutputTarget? = null
             var completed = false
             var retryFailure: DownloadState.Failed? = null
@@ -893,8 +1014,17 @@ object MediaDownloader {
             // Writes, flushes, closes and local validation can all throw IOException.
             var networkIo = true
             try {
-                val req = baseRequestBuilder(targetUrl, headers, cookieHeader).get().build()
-                val attemptResult: DownloadState? = executeCancellable(client, req) { resp ->
+                val initialResponse = pendingFirstResponse
+                pendingFirstResponse = null
+                val req = try {
+                    baseRequestBuilder(targetUrl, headers, cookieHeader).get().build()
+                } catch (t: Throwable) {
+                    initialResponse?.close()
+                    throw t
+                }
+                val attemptResult: DownloadState? = singleAttempt(
+                    initialResponse, client, req,
+                ) executeCancellable@{ resp ->
                     if (!resp.isSuccessful) {
                         val failed = DownloadState.Failed("下载失败（HTTP ${resp.code}）")
                         if (isRetryableSingleStreamHttp(resp.code)) {
