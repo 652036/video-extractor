@@ -92,8 +92,12 @@ internal class MediaDownloaderEngine(
 ) {
     suspend fun downloadToGallery(
         video: ExtractedVideo,
+        publishIfAllowed: (() -> Unit) -> Boolean = { publish ->
+            publish()
+            true
+        },
         onProgress: (DownloadState.Downloading) -> Unit,
-    ): DownloadState = MediaDownloader.downloadToGallery(this, video, onProgress)
+    ): DownloadState = MediaDownloader.downloadToGallery(this, video, publishIfAllowed, onProgress)
 }
 
 object MediaDownloader {
@@ -486,6 +490,10 @@ object MediaDownloader {
     suspend fun downloadToGallery(
         context: Context,
         video: ExtractedVideo,
+        publishIfAllowed: (() -> Unit) -> Boolean = { publish ->
+            publish()
+            true
+        },
         onProgress: (DownloadState.Downloading) -> Unit,
     ): DownloadState = MediaDownloaderEngine(
         httpClient = HttpClients.downloadH1,
@@ -494,11 +502,15 @@ object MediaDownloader {
         availableBytesProvider = ::availableBytesAt,
         tempDirProvider = { context.cacheDir },
         galleryStore = AndroidMediaStoreGalleryStore(context),
-    ).downloadToGallery(video, onProgress)
+    ).downloadToGallery(video, publishIfAllowed, onProgress)
 
     internal suspend fun downloadToGallery(
         engine: MediaDownloaderEngine,
         video: ExtractedVideo,
+        publishIfAllowed: (() -> Unit) -> Boolean = { publish ->
+            publish()
+            true
+        },
         onProgress: (DownloadState.Downloading) -> Unit,
     ): DownloadState = withContext(Dispatchers.IO) {
         video.downloadUnavailableReason?.let { reason ->
@@ -585,6 +597,16 @@ object MediaDownloader {
                         onProgress = onProgress,
                     )
                     coroutineContext.ensureActive()
+                    onProgress(
+                        DownloadState.Downloading(
+                            progress = 1f,
+                            bytesRead = probeInfo.totalBytes,
+                            totalBytes = probeInfo.totalBytes,
+                            speedBytesPerSec = 0L,
+                            threads = threads,
+                            stage = "正在校验视频文件…",
+                        )
+                    )
                     val mediaKind = MediaContent.classify(result.prefix, result.contentType)
                     if (!MediaContent.isSingleFile(mediaKind)) {
                         return@withContext DownloadState.Failed(INVALID_MEDIA_PREFIX_MSG)
@@ -595,8 +617,15 @@ object MediaDownloader {
                             return@withContext DownloadState.Failed("视频文件结构不完整或已截断，已自动清理残余文件，请重试")
                         }
                     }
-                    coroutineContext.ensureActive()
-                    engine.galleryStore.markComplete(target, mimeType)
+                    val publishContext = coroutineContext
+                    publishContext.ensureActive()
+                    val published = publishIfAllowed {
+                        publishContext.ensureActive()
+                        engine.galleryStore.markComplete(target, mimeType)
+                    }
+                    if (!published) {
+                        throw CancellationException("Download generation superseded before publish")
+                    }
                     completed = true
                     return@withContext DownloadState.Saved(displayName = displayName, uriString = target.uriString)
                 } catch (ce: CancellationException) {
@@ -802,6 +831,7 @@ object MediaDownloader {
             if (finalSize != totalBytes) {
                 throw IOException("Parallel channel size mismatch: actual=$finalSize expected=$totalBytes")
             }
+            channel.force(false)
         }
 
         val prefix = capturedPrefix.get()

@@ -257,6 +257,38 @@ class MediaDownloaderEngineTest {
     }
 
     @Test
+    fun parallelDownloadSupersededBeforePublishThrowsCancellationAndCleansUp() = runBlocking {
+        val payload = fixtureMp4(700_000)
+        val rangeRequests = AtomicInteger(0)
+        val sawValidatingStage = AtomicBoolean(false)
+        server.dispatcher = rangeDispatcher(payload, rangeRequests)
+
+        var threwCancel = false
+        try {
+            newEngine().downloadToGallery(
+                video = videoFor("/superseded_parallel.mp4"),
+                publishIfAllowed = { false },
+            ) { progress ->
+                if (progress.stage.contains("校验")) {
+                    sawValidatingStage.set(true)
+                }
+            }
+        } catch (_: CancellationException) {
+            threwCancel = true
+        }
+
+        assertTrue("Expected CancellationException when publishIfAllowed returns false", threwCancel)
+        assertTrue("Expected validating progress update before publish", sawValidatingStage.get())
+        assertEquals(1, galleryStore.randomAccessOpenCount.get())
+        assertEquals(0, galleryStore.streamOpenCount.get())
+        assertEquals(1, galleryStore.entries.size)
+        val entry = galleryStore.entries.single()
+        assertFalse("Superseded parallel download must never call markComplete", entry.completed.get())
+        assertTrue("Superseded parallel download must clean up pending target", entry.cleanedUp.get())
+        assertTrue(tempFiles().isEmpty())
+    }
+
+    @Test
     fun openRandomAccessNullOrUnsupportedFallsBackToSingleStream() = runBlocking {
         val payload = fixtureMp4(700_000)
         val cases: List<(String, String) -> MediaDownloader.RandomAccessTarget?> = listOf(
