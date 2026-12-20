@@ -4,6 +4,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import com.videoextractor.app.core.BlockedUrlException
 import com.videoextractor.app.core.HttpClients
+import com.videoextractor.app.core.MediaContent
 import com.videoextractor.app.core.PublicOnlyDns
 import com.videoextractor.app.core.RedirectSetCookieObserver
 import com.videoextractor.app.core.UrlUtils
@@ -36,7 +37,49 @@ internal sealed class WebViewInterceptResult {
         val reasonPhrase: String,
         val responseHeaders: Map<String, String>,
         val body: InputStream,
-    ) : WebViewInterceptResult()
+    ) : WebViewInterceptResult() {
+        internal fun inspectHlsMediaPlaylist(
+            requestUrl: String? = null,
+            maxPeekBytes: Int = HLS_PEEK_BYTES,
+        ): Pair<Proxied, Boolean> {
+            if (maxPeekBytes <= 0 || statusCode !in 200..299 || statusCode == 204) {
+                return this to false
+            }
+            val looksLikeHls = mimeType.contains("mpegurl", ignoreCase = true) ||
+                requestUrl?.lowercase()?.contains(".m3u8") == true
+            if (!looksLikeHls) {
+                return this to false
+            }
+
+            val buffer = ByteArray(maxPeekBytes)
+            var totalRead = 0
+            try {
+                while (totalRead < maxPeekBytes) {
+                    val n = body.read(buffer, totalRead, maxPeekBytes - totalRead)
+                    if (n == -1) break
+                    totalRead += n
+                }
+            } catch (_: IOException) {
+                val wrapped = if (totalRead == 0) {
+                    this
+                } else {
+                    copy(body = PrependedInputStream(buffer.copyOf(totalRead), body))
+                }
+                return wrapped to false
+            }
+
+            if (totalRead == 0) {
+                return this to false
+            }
+            val prefix = if (totalRead == buffer.size) buffer else buffer.copyOf(totalRead)
+            val wrapped = copy(body = PrependedInputStream(prefix, body))
+            return wrapped to MediaContent.isHlsMediaPlaylist(prefix)
+        }
+
+        companion object {
+            internal const val HLS_PEEK_BYTES = 4096
+        }
+    }
 
     /** Non-security transport failure or oversized body; never falls back to WebView's unguarded stack. */
     data class NetworkError(
@@ -382,6 +425,50 @@ private class BoundedCloseableInputStream(
         if (closed.compareAndSet(false, true)) {
             runCatching { delegate.close() }
             runCatching { response.close() }
+        }
+    }
+}
+
+private class PrependedInputStream(
+    private val prefix: ByteArray,
+    private val delegate: InputStream,
+) : InputStream() {
+    private val closed = AtomicBoolean(false)
+    private var position = 0
+
+    override fun read(): Int {
+        if (closed.get()) return -1
+        if (position < prefix.size) {
+            return prefix[position++].toInt() and 0xFF
+        }
+        return delegate.read()
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (off < 0 || len < 0 || len > b.size - off) {
+            throw IndexOutOfBoundsException()
+        }
+        if (len == 0) return 0
+        if (closed.get()) return -1
+        val remainingPrefix = prefix.size - position
+        if (remainingPrefix > 0) {
+            val count = minOf(len, remainingPrefix)
+            System.arraycopy(prefix, position, b, off, count)
+            position += count
+            return count
+        }
+        return delegate.read(b, off, len)
+    }
+
+    override fun available(): Int {
+        if (closed.get()) return 0
+        val remainingPrefix = prefix.size - position
+        return if (remainingPrefix > 0) remainingPrefix else delegate.available()
+    }
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) {
+            delegate.close()
         }
     }
 }
