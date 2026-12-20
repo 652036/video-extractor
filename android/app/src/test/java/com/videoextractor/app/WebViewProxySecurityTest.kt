@@ -665,4 +665,190 @@ class WebViewProxySecurityTest {
         }
         assertTrue("Underlying response stream should be closed after hitting cap", sourceClosed.get())
     }
+
+    @Test
+    fun inspectHlsMediaPlaylistPeeksNonDestructivelyAndPropagatesClose() {
+        val publicDns = fakeDns { listOf(publicV4) }
+        val longMediaPlaylist = buildString {
+            append("#EXTM3U\n")
+            append("#EXT-X-VERSION:3\n")
+            append("#EXT-X-TARGETDURATION:6\n")
+            repeat(300) { idx ->
+                append("#EXTINF:6.0,\n")
+                append("segment_").append(idx.toString().padStart(4, '0')).append(".ts\n")
+            }
+            append("#EXT-X-ENDLIST\n")
+        }
+        assertTrue("Test playlist should exceed 4096-byte peek window", longMediaPlaylist.toByteArray().size > 4096)
+
+        val masterPlaylist = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720
+            720p/video.m3u8
+        """.trimIndent() + "\n"
+
+        fun proxiedFromBytes(
+            url: String,
+            payload: ByteArray,
+            contentType: String,
+            statusCode: Int = 200,
+            sourceClosed: AtomicBoolean = AtomicBoolean(false),
+            bytesReadFromSource: AtomicInteger = AtomicInteger(0),
+        ): WebViewInterceptResult.Proxied {
+            val client = OkHttpClient.Builder()
+                .proxy(Proxy.NO_PROXY)
+                .dns(PublicOnlyDns(publicDns))
+                .addInterceptor { chain ->
+                    var offset = 0
+                    val source = object : Source {
+                        override fun read(sink: Buffer, byteCount: Long): Long {
+                            if (offset >= payload.size) return -1L
+                            val n = minOf(byteCount, 512L, (payload.size - offset).toLong()).toInt()
+                            sink.write(payload, offset, n)
+                            offset += n
+                            bytesReadFromSource.addAndGet(n)
+                            return n.toLong()
+                        }
+                        override fun timeout(): Timeout = Timeout.NONE
+                        override fun close() {
+                            sourceClosed.set(true)
+                        }
+                    }
+                    val body = object : okhttp3.ResponseBody() {
+                        override fun contentType() = contentType.toMediaType()
+                        override fun contentLength(): Long = -1L
+                        override fun source(): BufferedSource = source.buffer()
+                    }
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(statusCode)
+                        .message(if (statusCode == 200) "OK" else "Not Found")
+                        .header("Content-Type", contentType)
+                        .body(body)
+                        .build()
+                }
+                .build()
+            val result = WebViewRequestProxy.intercept(
+                url = url,
+                method = "GET",
+                client = client,
+                dns = publicDns,
+                cookieReader = { null },
+            )
+            assertTrue(result is WebViewInterceptResult.Proxied)
+            return result as WebViewInterceptResult.Proxied
+        }
+
+        // 1) Long HLS media sub-playlist: detects media playlist, preserves full bytes, closes source on EOF.
+        val fullClosed = AtomicBoolean(false)
+        val mediaProxied = proxiedFromBytes(
+            url = "https://public.example/video/720p.m3u8",
+            payload = longMediaPlaylist.toByteArray(),
+            contentType = "application/vnd.apple.mpegurl",
+            sourceClosed = fullClosed,
+        )
+        val (wrappedMedia, isMedia) = mediaProxied.inspectHlsMediaPlaylist("https://public.example/video/720p.m3u8")
+        assertTrue(isMedia)
+        assertFalse("Long playlist stream should remain open until WebView finishes or closes", fullClosed.get())
+        val drained = wrappedMedia.body.use { it.readBytes().decodeToString() }
+        assertEquals(longMediaPlaylist, drained)
+        assertTrue("Draining wrapped stream must close underlying OkHttp source", fullClosed.get())
+
+        // 2) Early close before draining remainder still propagates close() to BoundedCloseableInputStream / OkHttp.
+        val earlyClosed = AtomicBoolean(false)
+        val earlyProxied = proxiedFromBytes(
+            url = "https://public.example/manifest?id=1",
+            payload = longMediaPlaylist.toByteArray(),
+            contentType = "application/x-mpegurl",
+            sourceClosed = earlyClosed,
+        )
+        val (wrappedEarly, isEarlyMedia) = earlyProxied.inspectHlsMediaPlaylist("https://public.example/manifest?id=1")
+        assertTrue("MPEGURL MIME type should trigger peek even without .m3u8 extension", isEarlyMedia)
+        assertFalse(earlyClosed.get())
+        val firstChunk = ByteArray(16)
+        assertEquals(16, wrappedEarly.body.read(firstChunk))
+        assertEquals("#EXTM3U\n#EXT-X-V", firstChunk.decodeToString())
+        wrappedEarly.body.close()
+        assertTrue("Closing wrapped stream early must release underlying OkHttp response", earlyClosed.get())
+
+        // 3) HLS master playlist: returns false and preserves full body.
+        val masterClosed = AtomicBoolean(false)
+        val masterProxied = proxiedFromBytes(
+            url = "https://public.example/video/master.m3u8",
+            payload = masterPlaylist.toByteArray(),
+            contentType = "text/plain",
+            sourceClosed = masterClosed,
+        )
+        val (wrappedMaster, isMasterMedia) = masterProxied.inspectHlsMediaPlaylist("https://public.example/video/master.m3u8")
+        assertFalse(isMasterMedia)
+        assertEquals(masterPlaylist, wrappedMaster.body.use { it.readBytes().decodeToString() })
+        assertTrue(masterClosed.get())
+
+        // 4) Non-2xx and non-HLS responses skip peeking without reading from the underlying source.
+        val non2xxRead = AtomicInteger(0)
+        val non2xxProxied = proxiedFromBytes(
+            url = "https://public.example/missing.m3u8",
+            payload = longMediaPlaylist.toByteArray(),
+            contentType = "application/vnd.apple.mpegurl",
+            statusCode = 404,
+            bytesReadFromSource = non2xxRead,
+        )
+        val (non2xxWrapped, non2xxIsMedia) = non2xxProxied.inspectHlsMediaPlaylist("https://public.example/missing.m3u8")
+        assertFalse(non2xxIsMedia)
+        assertEquals(0, non2xxRead.get())
+        non2xxWrapped.body.close()
+
+        val mp4Read = AtomicInteger(0)
+        val mp4Proxied = proxiedFromBytes(
+            url = "https://public.example/video.mp4",
+            payload = ByteArray(64) { 1 },
+            contentType = "video/mp4",
+            bytesReadFromSource = mp4Read,
+        )
+        val (mp4Wrapped, mp4IsMedia) = mp4Proxied.inspectHlsMediaPlaylist("https://public.example/video.mp4")
+        assertFalse(mp4IsMedia)
+        assertEquals(0, mp4Read.get())
+        mp4Wrapped.body.close()
+
+        // 5) Read failure during peek returns false without throwing.
+        val failingClosed = AtomicBoolean(false)
+        val failingClient = OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .dns(PublicOnlyDns(publicDns))
+            .addInterceptor { chain ->
+                val failingSource = object : Source {
+                    override fun read(sink: Buffer, byteCount: Long): Long = throw IOException("boom")
+                    override fun timeout(): Timeout = Timeout.NONE
+                    override fun close() {
+                        failingClosed.set(true)
+                    }
+                }
+                val body = object : okhttp3.ResponseBody() {
+                    override fun contentType() = "application/vnd.apple.mpegurl".toMediaType()
+                    override fun contentLength(): Long = -1L
+                    override fun source(): BufferedSource = failingSource.buffer()
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", "application/vnd.apple.mpegurl")
+                    .body(body)
+                    .build()
+            }
+            .build()
+        val failingRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/broken.m3u8",
+            method = "GET",
+            client = failingClient,
+            dns = publicDns,
+            cookieReader = { null },
+        ) as WebViewInterceptResult.Proxied
+        val (failingWrapped, failingIsMedia) = failingRes.inspectHlsMediaPlaylist("https://public.example/broken.m3u8")
+        assertFalse(failingIsMedia)
+        failingWrapped.body.close()
+        assertTrue(failingClosed.get())
+    }
 }

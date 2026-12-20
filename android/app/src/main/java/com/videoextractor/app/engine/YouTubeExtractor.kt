@@ -16,6 +16,7 @@ import org.json.JSONObject
  * Android plays and saves directly without FFmpeg.
  */
 object YouTubeExtractor {
+    private const val MAX_JSON_BYTES = 1L * 1024 * 1024
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
     private data class ClientProfile(
@@ -171,7 +172,7 @@ object YouTubeExtractor {
 
             val payload = try {
                 client.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) null else JSONObject(resp.body?.string().orEmpty())
+                    if (!resp.isSuccessful) null else JSONObject(HttpClients.readBoundedString(resp, MAX_JSON_BYTES))
                 }
             } catch (_: Exception) {
                 null
