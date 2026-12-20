@@ -14,6 +14,8 @@ import org.json.JSONObject
  * Requests `fnval=1` (muxed MP4 with video+audio) so Android plays and saves directly without FFmpeg.
  */
 object BilibiliExtractor {
+    private const val MAX_JSON_BYTES = 1L * 1024 * 1024
+
     data class VideoInfo(
         val bvid: String,
         val cid: Long,
@@ -113,7 +115,7 @@ object BilibiliExtractor {
         val viewPayload = try {
             client.newCall(viewReq).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                JSONObject(resp.body?.string().orEmpty())
+                JSONObject(HttpClients.readBoundedString(resp, MAX_JSON_BYTES))
             }
         } catch (_: Exception) {
             null
@@ -141,7 +143,7 @@ object BilibiliExtractor {
         val playPayload = try {
             client.newCall(playReq).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                JSONObject(resp.body?.string().orEmpty())
+                JSONObject(HttpClients.readBoundedString(resp, MAX_JSON_BYTES))
             }
         } catch (_: Exception) {
             null

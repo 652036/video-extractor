@@ -413,6 +413,57 @@ def test_pick_preview_format_prefers_progressive_mp4():
             ],
             None,
         ),
+        # audio_ext=none progressive video with omitted acodec must NOT leak into preview when HLS audio exists
+        (
+            [
+                {
+                    "url": "https://cdn/v1080_audio_ext_none.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1",
+                    "audio_ext": "none",
+                    "height": 1080,
+                },
+                {
+                    "url": "https://cdn/audio.m3u8",
+                    "ext": "mp4",
+                    "protocol": "m3u8_native",
+                    "vcodec": "none",
+                    "acodec": "mp4a",
+                },
+            ],
+            None,
+        ),
+        # Genuinely silent progressive video with audio_ext=none and no audio tracks remains previewable (tier 0)
+        (
+            [
+                {
+                    "url": "https://cdn/silent_audio_ext_none.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1",
+                    "audio_ext": "none",
+                    "height": 720,
+                },
+            ],
+            "https://cdn/silent_audio_ext_none.mp4",
+        ),
+        # Conflicting metadata (valid acodec alongside audio_ext=none): positive codec confirmation wins
+        (
+            [
+                {"url": "https://cdn/a128.m4a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a"},
+                {
+                    "url": "https://cdn/conflict_muxed720.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                    "audio_ext": "none",
+                    "height": 720,
+                },
+            ],
+            "https://cdn/conflict_muxed720.mp4",
+        ),
     ],
 )
 def test_pick_preview_format_matrix(formats, expected_url):
@@ -780,6 +831,200 @@ def test_ytdlp_extract_offline_preview_and_merge_classification(monkeypatch):
     assert omitted_vcodec_muxed["ok"] is True
     assert omitted_vcodec_muxed["needs_merge"] is True
     assert omitted_vcodec_muxed["preview_direct_url"] == "https://media.test/muxed720.mp4"
+
+    # 15. Progressive MP4 with audio_ext=none (omitted acodec) + HLS audio marks needs_merge=True and hides silent preview
+    audio_ext_none_with_hls = run_with_info(
+        {
+            "title": "Silent MP4 With HLS Audio",
+            "url": "https://media.test/v1080_no_audio.mp4",
+            "ext": "mp4",
+            "protocol": "https",
+            "vcodec": "avc1",
+            "audio_ext": "none",
+            "formats": [
+                {
+                    "url": "https://media.test/v1080_no_audio.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1",
+                    "audio_ext": "none",
+                    "height": 1080,
+                },
+                {
+                    "url": "https://media.test/audio.m3u8",
+                    "ext": "mp4",
+                    "protocol": "m3u8_native",
+                    "vcodec": "none",
+                    "acodec": "mp4a",
+                },
+            ],
+        }
+    )
+    assert audio_ext_none_with_hls["ok"] is True
+    assert audio_ext_none_with_hls["needs_merge"] is True
+    assert audio_ext_none_with_hls["preview_direct_url"] is None
+
+    # 16. Genuinely silent progressive MP4 with audio_ext=none (omitted acodec) stays needs_merge=False and previewable
+    silent_audio_ext_none = run_with_info(
+        {
+            "title": "Genuinely Silent Audio Ext None",
+            "url": "https://media.test/silent_audio_ext_none.mp4",
+            "ext": "mp4",
+            "protocol": "https",
+            "vcodec": "avc1",
+            "audio_ext": "none",
+            "formats": [
+                {
+                    "url": "https://media.test/silent_audio_ext_none.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1",
+                    "audio_ext": "none",
+                    "height": 720,
+                },
+            ],
+        }
+    )
+    assert silent_audio_ext_none["ok"] is True
+    assert silent_audio_ext_none["needs_merge"] is False
+    assert silent_audio_ext_none["preview_direct_url"] == "https://media.test/silent_audio_ext_none.mp4"
+
+    # 17. Confirmed muxed MP4 with audio_ext=mp4 (omitted acodec) + separate progressive audio stays needs_merge=False
+    confirmed_muxed_audio_ext = run_with_info(
+        {
+            "title": "Confirmed Muxed Audio Ext MP4",
+            "url": "https://media.test/muxed720.mp4",
+            "ext": "mp4",
+            "protocol": "https",
+            "vcodec": "avc1",
+            "audio_ext": "mp4",
+            "formats": [
+                {
+                    "url": "https://media.test/muxed720.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1",
+                    "audio_ext": "mp4",
+                    "height": 720,
+                },
+                {
+                    "url": "https://media.test/a128.m4a",
+                    "ext": "m4a",
+                    "protocol": "https",
+                    "vcodec": "none",
+                    "acodec": "mp4a",
+                },
+            ],
+        }
+    )
+    assert confirmed_muxed_audio_ext["ok"] is True
+    assert confirmed_muxed_audio_ext["needs_merge"] is False
+    assert confirmed_muxed_audio_ext["preview_direct_url"] == "https://media.test/muxed720.mp4"
+
+    # 18. requested_downloads[0] omits acodec/audio_ext and falls back to top-level info audio_ext
+    req_dl_audio_ext_none = run_with_info(
+        {
+            "title": "Req Downloads Audio Ext None Fallback",
+            "vcodec": "avc1",
+            "audio_ext": "none",
+            "requested_downloads": [
+                {
+                    "url": "https://media.test/v1080_no_audio.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                }
+            ],
+            "formats": [
+                {
+                    "url": "https://media.test/v1080_no_audio.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1",
+                    "audio_ext": "none",
+                    "height": 1080,
+                },
+                {
+                    "url": "https://media.test/audio.m3u8",
+                    "ext": "mp4",
+                    "protocol": "m3u8_native",
+                    "vcodec": "none",
+                    "acodec": "mp4a",
+                },
+            ],
+        }
+    )
+    assert req_dl_audio_ext_none["ok"] is True
+    assert req_dl_audio_ext_none["needs_merge"] is True
+    assert req_dl_audio_ext_none["preview_direct_url"] is None
+
+    req_dl_audio_ext_mp4 = run_with_info(
+        {
+            "title": "Req Downloads Audio Ext MP4 Fallback",
+            "vcodec": "avc1",
+            "audio_ext": "mp4",
+            "requested_downloads": [
+                {
+                    "url": "https://media.test/muxed720.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                }
+            ],
+            "formats": [
+                {
+                    "url": "https://media.test/muxed720.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1",
+                    "audio_ext": "mp4",
+                    "height": 720,
+                },
+                {
+                    "url": "https://media.test/a128.m4a",
+                    "ext": "m4a",
+                    "protocol": "https",
+                    "vcodec": "none",
+                    "acodec": "mp4a",
+                },
+            ],
+        }
+    )
+    assert req_dl_audio_ext_mp4["ok"] is True
+    assert req_dl_audio_ext_mp4["needs_merge"] is False
+    assert req_dl_audio_ext_mp4["preview_direct_url"] == "https://media.test/muxed720.mp4"
+
+    # 19. Conflicting metadata (valid acodec alongside audio_ext=none): positive codec confirmation wins
+    conflicting_acodec_vs_audio_ext = run_with_info(
+        {
+            "title": "Conflicting Acodec vs Audio Ext",
+            "url": "https://media.test/conflict720.mp4",
+            "ext": "mp4",
+            "protocol": "https",
+            "vcodec": "avc1",
+            "acodec": "mp4a",
+            "audio_ext": "none",
+            "formats": [
+                {
+                    "url": "https://media.test/conflict720.mp4",
+                    "ext": "mp4",
+                    "protocol": "https",
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                    "audio_ext": "none",
+                    "height": 720,
+                },
+                {
+                    "url": "https://media.test/a128.m4a",
+                    "ext": "m4a",
+                    "protocol": "https",
+                    "vcodec": "none",
+                    "acodec": "mp4a",
+                },
+            ],
+        }
+    )
+    assert conflicting_acodec_vs_audio_ext["ok"] is True
+    assert conflicting_acodec_vs_audio_ext["needs_merge"] is False
+    assert conflicting_acodec_vs_audio_ext["preview_direct_url"] == "https://media.test/conflict720.mp4"
 
 
 @pytest.mark.usefixtures("mock_public_dns")

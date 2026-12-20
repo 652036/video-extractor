@@ -10,6 +10,7 @@ from pathlib import Path
 import math
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -23,7 +24,7 @@ from yt_dlp.networking.exceptions import HTTPError, RequestError, TransportError
 from ..config import UA
 from ..cookies import CookieOpts, cookie_scope, current, ytdlp_cookie_opts
 from ..egress_proxy import get_egress_proxy, proxy_subprocess_env
-from ..network import BlockedUrlError, ensure_allowed_url, policy_client, validate_and_resolve_url
+from ..network import BlockedUrlError, ensure_allowed_url, ensure_allowed_url_static, policy_client
 from ..redaction import redact_text
 from ..util import is_hls, looks_like_login_error, platform_of
 
@@ -63,9 +64,8 @@ _REAL_YDL_EXTRACT_INFO = yt_dlp.YoutubeDL.extract_info
 class _HttpxByteStream(io.RawIOBase):
     """Readable byte stream backed by a streaming httpx.Response."""
 
-    def __init__(self, response: httpx.Response, client: httpx.Client) -> None:
+    def __init__(self, response: httpx.Response) -> None:
         self._response = response
-        self._client = client
         self._iter = response.iter_bytes()
         self._buf = bytearray()
         self._eof = False
@@ -102,10 +102,7 @@ class _HttpxByteStream(io.RawIOBase):
         try:
             self._response.close()
         finally:
-            try:
-                self._client.close()
-            finally:
-                super().close()
+            super().close()
 
 
 class _PolicyHttpxResponse(Response):
@@ -114,15 +111,13 @@ class _PolicyHttpxResponse(Response):
     def __init__(
         self,
         response: httpx.Response,
-        client: httpx.Client | None,
         *,
         buffered_body: bytes | None = None,
     ) -> None:
         if buffered_body is not None:
             fp: io.IOBase = io.BytesIO(buffered_body)
         else:
-            assert client is not None
-            raw_stream = _HttpxByteStream(response, client)
+            raw_stream = _HttpxByteStream(response)
             fp = io.BufferedReader(raw_stream)
         encoding = (response.headers.get("content-encoding") or "").strip().lower()
         decoded = bool(encoding and encoding != "identity")
@@ -141,7 +136,7 @@ class _PolicyHttpxResponse(Response):
 
     @classmethod
     def from_buffered(cls, response: httpx.Response, body: bytes) -> _PolicyHttpxResponse:
-        return cls(response, None, buffered_body=body)
+        return cls(response, buffered_body=body)
 
 
 class _PolicyHttpxRH(RequestHandler):
@@ -151,6 +146,11 @@ class _PolicyHttpxRH(RequestHandler):
     _SUPPORTED_URL_SCHEMES = ("http", "https")
     _SUPPORTED_PROXY_SCHEMES = ("http", "https")
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._client_lock = threading.Lock()
+        self._clients: dict[int | None, tuple[httpx.Client, Any]] = {}
+
     def _check_extensions(self, extensions: dict[str, Any]) -> None:
         super()._check_extensions(extensions)
         extensions.pop("cookiejar", None)
@@ -158,34 +158,55 @@ class _PolicyHttpxRH(RequestHandler):
         extensions.pop("legacy_ssl", None)
         extensions.pop("keep_header_casing", None)
 
+    def _get_client(self, cookiejar: Any) -> httpx.Client:
+        key = id(cookiejar) if cookiejar is not None else None
+        with self._client_lock:
+            entry = self._clients.get(key)
+            if entry is not None:
+                return entry[0]
+
+            cookies = httpx.Cookies(cookiejar) if cookiejar is not None else None
+            extra_hooks: dict[str, list[Any]] = {}
+            if cookies is not None:
+                def apply_cookie_scope(httpx_req: httpx.Request) -> None:
+                    httpx_req.headers.pop("Cookie", None)
+                    cookies.set_cookie_header(httpx_req)
+
+                extra_hooks["request"] = [apply_cookie_scope]
+
+            client = policy_client(
+                follow_redirects=True,
+                max_redirects=20,
+                timeout=self.timeout,
+                verify=self.verify,
+                trust_env=False,
+                cookies=cookies.jar if cookies is not None else None,
+                event_hooks=extra_hooks or None,
+            )
+            self._clients[key] = (client, cookiejar)
+            return client
+
+    def close(self) -> None:
+        with self._client_lock:
+            entries = list(self._clients.values())
+            self._clients.clear()
+        for client, _ in entries:
+            try:
+                client.close()
+            except Exception:
+                pass
+        super().close()
+
     def _send(self, request: Request) -> Response:
         try:
-            validate_and_resolve_url(request.url)
+            ensure_allowed_url_static(request.url)
         except BlockedUrlError as exc:
             raise RequestError(f"Blocked by network policy: {exc}", cause=exc) from exc
 
         headers = dict(self._get_headers(request))
         cookiejar = self._get_cookiejar(request)
         timeout = self._calculate_timeout(request)
-
-        cookies = httpx.Cookies(cookiejar) if cookiejar is not None else None
-        extra_hooks: dict[str, list[Any]] = {}
-        if cookies is not None:
-            def apply_cookie_scope(httpx_req: httpx.Request) -> None:
-                httpx_req.headers.pop("Cookie", None)
-                cookies.set_cookie_header(httpx_req)
-
-            extra_hooks["request"] = [apply_cookie_scope]
-
-        client = policy_client(
-            follow_redirects=True,
-            max_redirects=20,
-            timeout=timeout,
-            verify=self.verify,
-            trust_env=False,
-            cookies=cookies.jar if cookies is not None else None,
-            event_hooks=extra_hooks or None,
-        )
+        client = self._get_client(cookiejar)
 
         content: Any = request.data
         if isinstance(content, io.IOBase):
@@ -197,20 +218,15 @@ class _PolicyHttpxRH(RequestHandler):
                 url=request.url,
                 headers=headers,
                 content=content,
+                timeout=timeout,
             )
             httpx_resp = client.send(httpx_req, stream=True)
         except BlockedUrlError as exc:
-            client.close()
             raise RequestError(f"Blocked by network policy: {exc}", cause=exc) from exc
         except (httpx.TimeoutException, httpx.NetworkError, httpcore.NetworkError) as exc:
-            client.close()
             raise TransportError(cause=exc) from exc
         except httpx.HTTPError as exc:
-            client.close()
             raise RequestError(cause=exc) from exc
-        except Exception:
-            client.close()
-            raise
 
         if httpx_resp.status_code >= 400:
             body_chunks: list[bytes] = []
@@ -227,20 +243,14 @@ class _PolicyHttpxRH(RequestHandler):
             except (httpx.HTTPError, httpcore.NetworkError):
                 pass
             finally:
-                try:
-                    httpx_resp.close()
-                finally:
-                    client.close()
+                httpx_resp.close()
             error_adapter = _PolicyHttpxResponse.from_buffered(httpx_resp, b"".join(body_chunks))
             raise HTTPError(error_adapter)
 
         try:
-            return _PolicyHttpxResponse(httpx_resp, client)
+            return _PolicyHttpxResponse(httpx_resp)
         except Exception:
-            try:
-                httpx_resp.close()
-            finally:
-                client.close()
+            httpx_resp.close()
             raise
 
 
@@ -358,12 +368,11 @@ class YtDlpEngine:
                 filesize = sum(int(s) for s in sizes)
         formats = info.get("formats") or []
         vcodec = fmt.get("vcodec") or info.get("vcodec")
-        acodec = fmt.get("acodec") or info.get("acodec")
         has_audio_in_formats = _formats_have_audio(formats)
         video_only_with_audio_available = (
             not _is_none_codec(vcodec)
-            and ((_is_none_codec(acodec) and has_audio_in_formats)
-                 or (not _has_codec(acodec) and _formats_have_separate_audio(formats)))
+            and ((_format_has_no_audio(fmt, info) and has_audio_in_formats)
+                 or (not _format_has_audio(fmt, info) and _formats_have_separate_audio(formats)))
         )
         audio_only = _is_none_codec(vcodec) or _format_is_audio_only(fmt, info)
         non_progressive = _is_non_progressive(direct, fmt, info)
@@ -659,21 +668,41 @@ def _positive_number(value: object) -> bool:
     return math.isfinite(num) and num > 0
 
 
-def _format_has_audio(fmt: object) -> bool:
+def _format_has_no_audio(fmt: object, info: object = None) -> bool:
     if not isinstance(fmt, dict):
         return False
-    acodec = fmt.get("acodec")
-    if _is_none_codec(acodec):
+    info_dict = info if isinstance(info, dict) else {}
+    acodec = fmt.get("acodec") or info_dict.get("acodec")
+    audio_ext = fmt.get("audio_ext") or info_dict.get("audio_ext")
+    if _has_codec(acodec) or _has_codec(audio_ext):
         return False
-    if _has_codec(acodec) or _has_codec(fmt.get("audio_ext")):
+    if _is_none_codec(acodec) or _is_none_codec(audio_ext):
         return True
-    ext = str(fmt.get("ext") or "").strip().lower().lstrip(".")
+    return False
+
+
+def _format_has_audio(fmt: object, info: object = None) -> bool:
+    if not isinstance(fmt, dict):
+        return False
+    if _format_has_no_audio(fmt, info):
+        return False
+    info_dict = info if isinstance(info, dict) else {}
+    acodec = fmt.get("acodec") or info_dict.get("acodec")
+    audio_ext = fmt.get("audio_ext") or info_dict.get("audio_ext")
+    if _has_codec(acodec) or _has_codec(audio_ext):
+        return True
+    ext = str(fmt.get("ext") or info_dict.get("ext") or "").strip().lower().lstrip(".")
     if ext in _AUDIO_ONLY_EXTS:
         return True
-    resolution = fmt.get("resolution")
+    resolution = fmt.get("resolution") or info_dict.get("resolution")
     if isinstance(resolution, str) and resolution.strip().lower() == "audio only":
         return True
-    if _positive_number(fmt.get("abr")) or _positive_number(fmt.get("asr")):
+    if (
+        _positive_number(fmt.get("abr"))
+        or _positive_number(info_dict.get("abr"))
+        or _positive_number(fmt.get("asr"))
+        or _positive_number(info_dict.get("asr"))
+    ):
         return True
     return False
 
@@ -776,12 +805,11 @@ def _pick_preview_format(formats: list) -> tuple[str | None, dict[str, str]]:
         if is_mp4 < 0:
             continue
         vc = f.get("vcodec")
-        ac = f.get("acodec")
         if _is_none_codec(vc) or _format_is_audio_only(f):
             continue
         if _format_has_video(f) and _format_has_audio(f):
             tier = 2
-        elif not _is_none_codec(ac):
+        elif not _format_has_no_audio(f):
             if has_separate_audio:
                 continue
             tier = 1
