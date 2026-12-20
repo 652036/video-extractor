@@ -108,12 +108,44 @@ def test_static_html_accessibility_markup():
     assert parsed.by_id["dlReparse"][0] == "button"
     assert parsed.by_id["dlRetry"][0] == "button"
 
-    # DOM order inside #result: heading precedes preview controls, which precede download actions
+    # Gallery live regions & error recovery controls
+    _, img_status_attrs = parsed.by_id["imageStatus"]
+    assert img_status_attrs.get("role") == "status"
+    assert img_status_attrs.get("aria-live") == "polite"
+    assert img_status_attrs.get("aria-atomic") == "true"
+    assert "hidden" not in img_status_attrs
+
+    _, img_err_box_attrs = parsed.by_id["imageErrorBox"]
+    assert "dl-error" in (img_err_box_attrs.get("class") or "").split()
+    assert "hidden" not in img_err_box_attrs
+
+    _, img_err_attrs = parsed.by_id["imageError"]
+    assert img_err_attrs.get("role") == "alert"
+    assert img_err_attrs.get("aria-live") == "assertive"
+    assert img_err_attrs.get("aria-atomic") == "true"
+    assert "hidden" not in img_err_attrs
+
+    _, img_err_actions_attrs = parsed.by_id["imageErrorActions"]
+    assert "hidden" in img_err_actions_attrs
+
+    img_retry_tag, img_retry_attrs = parsed.by_id["imageRetry"]
+    assert img_retry_tag == "button"
+    assert img_retry_attrs.get("type") == "button"
+
+    img_reparse_tag, img_reparse_attrs = parsed.by_id["imageReparse"]
+    assert img_reparse_tag == "button"
+    assert img_reparse_attrs.get("type") == "button"
+
+    # DOM order inside #result and #gallery
     ordered_ids = [attrs["id"] for _, attrs in parsed.tags if attrs.get("id")]
     assert ordered_ids.index("title") < ordered_ids.index("togglePreview")
     assert ordered_ids.index("togglePreview") < ordered_ids.index("preview")
     assert ordered_ids.index("preview") < ordered_ids.index("dl")
     assert ordered_ids.index("dl") < ordered_ids.index("copyDirect")
+    assert ordered_ids.index("galleryTitle") < ordered_ids.index("imageStatus")
+    assert ordered_ids.index("imageStatus") < ordered_ids.index("imageError")
+    assert ordered_ids.index("imageError") < ordered_ids.index("imageRetry")
+    assert ordered_ids.index("imageRetry") < ordered_ids.index("imageReparse")
 
 
 def test_static_css_hidden_focus_and_contrast_tokens():
@@ -129,6 +161,9 @@ def test_static_css_hidden_focus_and_contrast_tokens():
     assert "#64748b" not in css
     assert "minmax(0, 1fr)" in css
     assert "overflow-wrap: anywhere" in css
+    assert "#galleryTitle" in css
+    assert "#imageStatus" in css
+    assert "#imageError" in css
 
 
 def test_index_route_serves_updated_html():
@@ -942,3 +977,308 @@ def test_image_gallery_download(page, live_server_url, monkeypatch):
     page.locator("#url").fill("")
     page.locator("#parse").click()
     expect(page.locator("#gallery")).to_be_hidden()
+
+
+@pytest.mark.web_a11y
+def test_gallery_reveals_before_image_status_and_cancels_stale_raf(
+    page,
+    live_server_url: str,
+):
+    from tests.a11y_helpers import get_live_region_attributes
+    from tests.test_images import PNG
+
+    page.route("**/api/health", lambda route: route.fulfill(json={"engines": []}))
+
+    def handle_images(route):
+        if route.request.method == "POST":
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "ok": True,
+                        "media_type": "image",
+                        "source": "gallery",
+                        "images": [
+                            {"index": 1, "download_url": "/api/images?job=img_raf_1&index=1"},
+                            {"index": 2, "download_url": "/api/images?job=img_raf_1&index=2"},
+                        ],
+                    }
+                ),
+            )
+            return
+        route.fulfill(status=200, content_type="image/png", body=PNG)
+
+    page.route("**/api/images*", handle_images)
+    page.route(
+        "**/api/parse",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "ok": True,
+                    "title": "切换到视频解析",
+                    "ext": "mp4",
+                    "filesize": 2048,
+                    "extractor": "yt-dlp",
+                    "platform": "demo",
+                    "preview_available": False,
+                    "job": "job_video_switch_1",
+                }
+            ),
+        ),
+    )
+
+    page.goto(live_server_url, wait_until="networkidle")
+
+    # 1. Record exact MutationObserver order of #gallery unhiding vs #imageStatus text mutating
+    page.evaluate(
+        """() => {
+            window.__galleryEvents = [];
+            const galleryEl = document.getElementById("gallery");
+            const statusEl = document.getElementById("imageStatus");
+            new MutationObserver(() => {
+                if (!galleryEl.hidden) {
+                    window.__galleryEvents.push({
+                        kind: "gallery-visible",
+                        statusText: statusEl.textContent,
+                    });
+                }
+            }).observe(galleryEl, { attributes: true, attributeFilter: ["hidden"] });
+            new MutationObserver(() => {
+                const text = (statusEl.textContent || "").trim();
+                if (text) {
+                    window.__galleryEvents.push({
+                        kind: "image-status-text",
+                        galleryHidden: galleryEl.hidden,
+                        statusText: text,
+                    });
+                }
+            }).observe(statusEl, { childList: true, characterData: true, subtree: true });
+        }"""
+    )
+
+    page.locator("#url").fill("https://example.com/post/gallery-order")
+    page.locator("#parseImages").click()
+    page.wait_for_function("() => document.getElementById('imageStatus').textContent.includes('PNG')")
+
+    events = page.evaluate("() => window.__galleryEvents")
+    kinds = [e["kind"] for e in events]
+    assert "gallery-visible" in kinds and "image-status-text" in kinds, f"Unexpected events: {events}"
+    assert kinds.index("gallery-visible") < kinds.index("image-status-text"), (
+        f"#gallery must become visible before #imageStatus mutates: {events}"
+    )
+    reveal_event = next(e for e in events if e["kind"] == "gallery-visible")
+    status_event = next(e for e in events if e["kind"] == "image-status-text")
+    assert reveal_event["statusText"] == ""
+    assert status_event["galleryHidden"] is False
+
+    live_info = get_live_region_attributes(page, "#imageStatus")
+    assert live_info["isLive"] is True
+    assert live_info["role"] == "status"
+    assert live_info["ariaLive"] == "polite"
+    assert live_info["ariaAtomic"] == "true"
+
+    # 2. Stale requestAnimationFrame from #gallery reveal must be cancelled when switching to video parse
+    page.evaluate(
+        """() => {
+            window.__pendingRafs = [];
+            window.__origRaf = window.requestAnimationFrame.bind(window);
+            window.requestAnimationFrame = (cb) => {
+                window.__pendingRafs.push(cb);
+                return window.__pendingRafs.length;
+            };
+            window.__origFetch = window.fetch.bind(window);
+            window.fetch = (url, opts) => {
+                if (typeof url === "string" && url.startsWith("/api/images?")) {
+                    return new Promise(() => {});
+                }
+                return window.__origFetch(url, opts);
+            };
+        }"""
+    )
+
+    page.locator("#url").fill("https://example.com/post/gallery-stale")
+    page.locator("#parseImages").click()
+    page.wait_for_selector("#gallery:not([hidden])")
+    assert page.evaluate("() => window.__pendingRafs.length") >= 1
+    assert page.locator("#imageStatus").text_content() == ""
+
+    # Immediately switch to video parsing before flushing the queued rAF callback
+    page.locator("#url").fill("https://example.com/video/switch")
+    page.locator("#parse").click()
+    page.wait_for_selector("#result:not([hidden])")
+
+    page.evaluate(
+        """() => {
+            const cbs = window.__pendingRafs.splice(0);
+            for (const cb of cbs) cb(performance.now());
+            window.requestAnimationFrame = window.__origRaf;
+            window.fetch = window.__origFetch;
+        }"""
+    )
+
+    assert page.locator("#gallery").is_hidden()
+    assert page.locator("#imageStatus").text_content() == ""
+
+
+@pytest.mark.web_a11y
+def test_gallery_error_alerts_inline_recovery_and_focus(
+    page,
+    live_server_url: str,
+):
+    from playwright.sync_api import expect
+    from tests.a11y_helpers import get_live_region_attributes
+    from tests.test_images import PNG
+
+    page.route("**/api/health", lambda route: route.fulfill(json={"engines": []}))
+
+    state = {"post_calls": 0, "get_mode": "502"}
+
+    def handle_images(route):
+        if route.request.method == "POST":
+            state["post_calls"] += 1
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "ok": True,
+                        "media_type": "image",
+                        "source": "gallery",
+                        "images": [
+                            {
+                                "index": 1,
+                                "download_url": f"/api/images?job=img_err_{state['post_calls']}&index=1",
+                            }
+                        ],
+                    }
+                ),
+            )
+            return
+
+        mode = state["get_mode"]
+        if mode == "502":
+            route.fulfill(
+                status=502,
+                content_type="application/json",
+                body=json.dumps({"detail": "上游图片加载失败"}),
+            )
+        elif mode == "429":
+            route.fulfill(
+                status=429,
+                content_type="application/json",
+                body=json.dumps({"detail": "请求过于频繁，请稍后重试"}),
+            )
+        elif mode == "404":
+            route.fulfill(
+                status=404,
+                content_type="application/json",
+                body=json.dumps({"detail": "图片不存在或已过期，请重新提取"}),
+            )
+        elif mode == "non-json":
+            route.fulfill(status=502, content_type="text/plain", body="Bad Gateway")
+        elif mode == "bad-mime":
+            route.fulfill(status=200, content_type="image/svg+xml", body="<svg/>")
+        else:
+            route.fulfill(status=200, content_type="image/png", body=PNG)
+
+    page.route("**/api/images*", handle_images)
+    page.goto(live_server_url, wait_until="networkidle")
+
+    # 1. HTTP 502 shows assertive #imageError, clears #imageStatus, focuses #imageRetry; Enter retries and recovers
+    page.locator("#url").fill("https://example.com/post/err")
+    page.locator("#parseImages").click()
+    page.wait_for_selector("#imageErrorActions:not([hidden])")
+
+    live_err = get_live_region_attributes(page, "#imageError")
+    assert live_err["isLive"] is True
+    assert live_err["role"] == "alert"
+    assert live_err["ariaLive"] == "assertive"
+    assert live_err["ariaAtomic"] == "true"
+    assert "上游图片加载失败" in live_err["text"]
+    assert page.locator("#imageStatus").text_content() == ""
+    expect(page.locator("#imageRetry")).to_be_focused()
+
+    state["get_mode"] = "ok"
+    page.keyboard.press("Enter")
+    expect(page.locator("#imageView")).to_be_visible()
+    expect(page.locator("#imageErrorActions")).to_be_hidden()
+    assert page.locator("#imageError").text_content() == ""
+    expect(page.locator("#imageStatus")).to_contain_text("第 1 / 1 张 · PNG")
+    assert page.evaluate("() => document.getElementById('gallery').contains(document.activeElement)") is True
+
+    # 2. HTTP 429 focuses #imageRetry
+    state["get_mode"] = "429"
+    page.locator("#parseImages").click()
+    page.wait_for_selector("#imageErrorActions:not([hidden])")
+    expect(page.locator("#imageError")).to_contain_text("请求过于频繁")
+    expect(page.locator("#imageRetry")).to_be_focused()
+
+    # 3. Non-JSON error body falls back cleanly without crashing
+    state["get_mode"] = "non-json"
+    page.keyboard.press("Enter")
+    page.wait_for_function("() => document.getElementById('imageError').textContent.includes('上游图片加载失败')")
+    expect(page.locator("#imageErrorActions")).to_be_visible()
+    expect(page.locator("#imageRetry")).to_be_focused()
+
+    # 4. Decode / unsupported format failure announces in #imageError and focuses #imageRetry
+    state["get_mode"] = "bad-mime"
+    page.keyboard.press("Enter")
+    page.wait_for_function("() => document.getElementById('imageError').textContent.includes('图片无法显示')")
+    expect(page.locator("#imageRetry")).to_be_focused()
+
+    # 5. HTTP 404 focuses #imageReparse; pressing Enter re-extracts
+    state["get_mode"] = "404"
+    page.locator("#parseImages").click()
+    page.wait_for_selector("#imageErrorActions:not([hidden])")
+    expect(page.locator("#imageError")).to_contain_text("图片不存在或已过期")
+    expect(page.locator("#imageReparse")).to_be_focused()
+
+    posts_before = state["post_calls"]
+    state["get_mode"] = "ok"
+    page.keyboard.press("Enter")
+    expect(page.locator("#imageView")).to_be_visible()
+    assert state["post_calls"] == posts_before + 1
+
+    # 6. Empty #url + #imageReparse focuses #url instead of posting
+    state["get_mode"] = "404"
+    page.locator("#parseImages").click()
+    page.wait_for_selector("#imageErrorActions:not([hidden])")
+    page.locator("#url").fill("")
+    posts_before_empty = state["post_calls"]
+    page.locator("#imageReparse").click()
+    expect(page.locator("#url")).to_be_focused()
+    assert state["post_calls"] == posts_before_empty
+
+    # 7. Do not steal focus when user moved focus outside #gallery while image fails
+    page.locator("#url").fill("https://example.com/post/no-steal")
+    state["get_mode"] = "502"
+    page.evaluate(
+        """() => {
+            window.__origFetch = window.fetch.bind(window);
+            window.fetch = (url, opts) => {
+                if (typeof url === "string" && url.startsWith("/api/images?")) {
+                    return new Promise((resolve) => {
+                        window.__resolveImgErr = () => resolve(
+                            new Response(JSON.stringify({ detail: "延迟失败" }), {
+                                status: 502,
+                                headers: { "Content-Type": "application/json" },
+                            })
+                        );
+                    });
+                }
+                return window.__origFetch(url, opts);
+            };
+        }"""
+    )
+    page.locator("#parseImages").click()
+    page.wait_for_function("() => typeof window.__resolveImgErr === 'function'")
+    page.locator("#url").focus()
+    expect(page.locator("#url")).to_be_focused()
+    page.evaluate("() => { window.__resolveImgErr(); window.fetch = window.__origFetch; }")
+    page.wait_for_selector("#imageErrorActions:not([hidden])")
+    expect(page.locator("#imageError")).to_contain_text("延迟失败")
+    expect(page.locator("#url")).to_be_focused()
+

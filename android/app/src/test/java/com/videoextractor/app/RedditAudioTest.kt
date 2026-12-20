@@ -180,4 +180,79 @@ class RedditAudioTest {
         val otherMp4 = ExtractedVideo("other", "https://cdn.example.com/video.mp4", "https://example.com/post/1", "通用", "browser-dom")
         assertTrue(SniffHelper.shouldReplaceCapturedVideo(otherHls, otherMp4))
     }
+
+    @Test
+    fun interactiveCapturePreservesNonRedditHlsMasterOverMediaSubPlaylists() {
+        val vimeoPage = "https://vimeo.com/123456789"
+        val masterHls = ExtractedVideo(
+            "vimeo",
+            "https://skyfire.vimeocdn.com/video/master.m3u8",
+            vimeoPage,
+            "Vimeo",
+            "browser-sniff",
+        )
+        val renditionSniff = ExtractedVideo(
+            "vimeo",
+            "https://skyfire.vimeocdn.com/video/1080p/video.m3u8",
+            vimeoPage,
+            "Vimeo",
+            "browser-sniff",
+        )
+        val renditionDom = renditionSniff.copy(engine = "browser-dom")
+        val nextMasterHls = ExtractedVideo(
+            "vimeo",
+            "https://skyfire.vimeocdn.com/video/other_master.m3u8",
+            vimeoPage,
+            "Vimeo",
+            "browser-sniff",
+        )
+        val progressiveMp4 = ExtractedVideo(
+            "vimeo",
+            "https://vod-progressive.akamaized.net/video_1080p.mp4",
+            vimeoPage,
+            "Vimeo",
+            "browser-dom",
+        )
+
+        // Standalone muxed HLS media playlist is still captured when nothing has been captured yet.
+        assertTrue(
+            SniffHelper.shouldReplaceCapturedVideo(
+                current = null,
+                candidate = renditionSniff,
+                candidateIsHlsMediaPlaylist = true,
+            ),
+        )
+
+        // Once an HLS playlist is captured, later HLS media sub-playlists do not overwrite it.
+        assertFalse(
+            SniffHelper.shouldReplaceCapturedVideo(
+                current = masterHls,
+                candidate = renditionSniff,
+                candidateIsHlsMediaPlaylist = true,
+            ),
+        )
+        assertFalse(
+            SniffHelper.shouldReplaceCapturedVideo(
+                current = masterHls,
+                candidate = renditionDom,
+                candidateIsHlsMediaPlaylist = true,
+            ),
+        )
+
+        // Non-media HLS playlists and progressive MP4s still replace non-Reddit HLS captures.
+        assertTrue(
+            SniffHelper.shouldReplaceCapturedVideo(
+                current = masterHls,
+                candidate = nextMasterHls,
+                candidateIsHlsMediaPlaylist = false,
+            ),
+        )
+        assertTrue(
+            SniffHelper.shouldReplaceCapturedVideo(
+                current = masterHls,
+                candidate = progressiveMp4,
+                candidateIsHlsMediaPlaylist = false,
+            ),
+        )
+    }
 }

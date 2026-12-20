@@ -23,6 +23,7 @@ import java.security.MessageDigest
  *   so the user can sign in via the local in-app WebView if needed.
  */
 object XianyuExtractor {
+    private const val MAX_JSON_BYTES = 1L * 1024 * 1024
     const val MTOP_APP_KEY_PC = "34839810"
     const val MTOP_APP_KEY_H5 = "12574478"
     const val MTOP_DETAIL_PC = "mtop.taobao.idle.pc.detail"
@@ -311,7 +312,7 @@ object XianyuExtractor {
                             cookieJar[cookie.name] = cookie.value
                         }
                     }
-                    val body = resp.body?.string().orEmpty()
+                    val body = HttpClients.readBoundedString(resp, MAX_JSON_BYTES)
                     if (body.isBlank()) {
                         null
                     } else if (!body.trimStart().startsWith("{")) {

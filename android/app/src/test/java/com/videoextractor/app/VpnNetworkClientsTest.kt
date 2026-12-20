@@ -273,6 +273,48 @@ class VpnNetworkClientsTest {
         }
     }
 
+    @Test
+    fun vpnDnsCacheReusesVerifiedLookupsAndInvalidatesOnRouteOrNetworkChanges() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val manager = context.getSystemService(ConnectivityManager::class.java)
+        val shadow = Shadow.extract<CountingConnectivityManager>(manager)
+        shadow.failCallbackRegistration = false
+        HttpClients.initializeNetworkSelection(context)
+
+        val callbacks = shadow.networkCallbacks
+        val vpn = ShadowNetwork.newInstance(301)
+
+        callbacks.forEach { it.onAvailable(vpn) }
+        callbacks.forEach { it.onCapabilitiesChanged(vpn, vpnCapabilities()) }
+        callbacks.forEach { it.onLinkPropertiesChanged(vpn, fakeIpLinkProperties()) }
+
+        val vpnClient = HttpClients.webViewProxy
+        FakeDnsNetwork.resetLookupCount()
+
+        // Repeated lookups within TTL reuse the verified synthetic DNS answer.
+        assertEquals("198.18.0.34", vpnClient.dns.lookup("v.douyin.com").single().hostAddress)
+        assertEquals("198.18.0.34", vpnClient.dns.lookup("v.douyin.com").single().hostAddress)
+        assertEquals("Expected cached VPN DNS lookup to invoke network once", 1, FakeDnsNetwork.lookupCount())
+
+        // Removing the Fake-IP route via onLinkPropertiesChanged invalidates the cached DNS answer immediately.
+        callbacks.forEach {
+            it.onLinkPropertiesChanged(vpn, LinkProperties().apply { interfaceName = "tun0" })
+        }
+        assertThrows(BlockedUrlException::class.java) { vpnClient.dns.lookup("v.douyin.com") }
+        assertEquals(2, FakeDnsNetwork.lookupCount())
+
+        // Restoring the Fake-IP route allows resolution and caches again.
+        callbacks.forEach { it.onLinkPropertiesChanged(vpn, fakeIpLinkProperties()) }
+        assertEquals("198.18.0.34", vpnClient.dns.lookup("v.douyin.com").single().hostAddress)
+        assertEquals("198.18.0.34", vpnClient.dns.lookup("v.douyin.com").single().hostAddress)
+        assertEquals(3, FakeDnsNetwork.lookupCount())
+
+        // Network loss retires the VPN client and invalidates its DNS cache.
+        callbacks.forEach { it.onLost(vpn) }
+        assertThrows(BlockedUrlException::class.java) { vpnClient.dns.lookup("v.douyin.com") }
+        assertEquals(4, FakeDnsNetwork.lookupCount())
+    }
+
     @Implements(ConnectivityManager::class)
     class CountingConnectivityManager : ShadowConnectivityManager() {
         var failCallbackRegistration: Boolean = false
@@ -320,6 +362,7 @@ class VpnNetworkClientsTest {
     class FakeDnsNetwork : ShadowNetwork() {
         @Implementation
         fun getAllByName(host: String): Array<InetAddress> {
+            lookups.incrementAndGet()
             val privateIp = InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 0, 3))
             val fakeIp = InetAddress.getByAddress(byteArrayOf(198.toByte(), 18, 0, 34))
             return when (host) {
@@ -327,6 +370,16 @@ class VpnNetworkClientsTest {
                 "mixed.example.org" -> arrayOf(fakeIp, privateIp)
                 else -> arrayOf(fakeIp)
             }
+        }
+
+        companion object {
+            private val lookups = AtomicInteger(0)
+
+            fun resetLookupCount() {
+                lookups.set(0)
+            }
+
+            fun lookupCount(): Int = lookups.get()
         }
     }
 }
