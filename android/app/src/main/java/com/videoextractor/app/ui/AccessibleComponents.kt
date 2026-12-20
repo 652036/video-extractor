@@ -136,6 +136,7 @@ fun LabeledOutlinedTextField(
     shape: Shape = RoundedCornerShape(12.dp),
     leadingIcon: (@Composable () -> Unit)? = null,
     trailingIcon: (@Composable () -> Unit)? = null,
+    textFieldModifier: Modifier = Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -149,9 +150,12 @@ fun LabeledOutlinedTextField(
         OutlinedTextField(
             value = value,
             onValueChange = onValueChange,
-            modifier = Modifier.fillMaxWidth().semantics {
-                this.contentDescription = contentDescription
-            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(textFieldModifier)
+                .semantics {
+                    this.contentDescription = contentDescription
+                },
             minLines = minLines,
             maxLines = maxLines,
             placeholder = { Text(text = placeholder, color = colors.onSurfaceVariant, fontSize = 14.sp) },
