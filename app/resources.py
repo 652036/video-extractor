@@ -10,6 +10,7 @@ from multiprocessing.util import Finalize
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from typing import Callable, TypeVar
@@ -104,6 +105,22 @@ class SlidingWindowRateLimiter:
             return True
 
 
+def _has_unexpected_threads() -> bool:
+    """Return True if any live thread exists outside main and allowlisted background threads."""
+    allowed: list[threading.Thread] = [threading.main_thread()]
+    egress_mod = sys.modules.get(f"{__package__}.egress_proxy" if __package__ else "egress_proxy")
+    if egress_mod is not None:
+        allowed.extend(
+            thread
+            for thread in egress_mod.known_background_threads()
+            if isinstance(thread, threading.Thread) and thread.is_alive()
+        )
+    return any(
+        not any(thread is ok for ok in allowed)
+        for thread in threading.enumerate()
+    )
+
+
 def _worker_loop(conn) -> None:
     """Run tasks in a persistent process group over a duplex pipe."""
     try:
@@ -126,12 +143,12 @@ def _worker_loop(conn) -> None:
 
                     with cookie_scope(cookie_opts):
                         result = fn(*args, **kwargs)
-                dirty = threading.active_count() > 1
+                dirty = _has_unexpected_threads()
                 conn.send(("result", result, dirty))
                 if dirty:
                     break
             except BaseException as exc:
-                dirty = threading.active_count() > 1 or isinstance(exc, (KeyboardInterrupt, SystemExit))
+                dirty = _has_unexpected_threads() or isinstance(exc, (KeyboardInterrupt, SystemExit))
                 try:
                     from .redaction import redact_text
 
