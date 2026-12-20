@@ -12,6 +12,7 @@ import okhttp3.Request
  * Falls back to NeedsAuth / WebView sniffer when Instagram gates content behind login.
  */
 object InstagramExtractor {
+    private const val MAX_HTML_BYTES = 2L * 1024 * 1024
     private val MEDIA_FIELDS = listOf("playable_url_quality_hd", "video_url", "playable_url", "contentUrl")
     private val ID_FIELDS = listOf("shortcode", "code")
     private val OG_VIDEO_RE = Regex("""<meta[^>]+property=["']og:video["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
@@ -94,7 +95,7 @@ object InstagramExtractor {
                         val finalUrl = resp.request.url.toString()
                         val finalCode = UrlUtils.instagramShortcodeOf(finalUrl)
                         if (shortcode != null && finalCode != null && shortcode != finalCode) null
-                        else parseHtml(resp.body?.string().orEmpty(), if (shortcode != null) url else finalUrl)
+                        else parseHtml(HttpClients.readBoundedString(resp, MAX_HTML_BYTES), if (shortcode != null) url else finalUrl)
                     }
                 }
             } catch (_: Exception) {

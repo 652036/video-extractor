@@ -28,8 +28,10 @@ import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Dns
@@ -39,6 +41,8 @@ import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayInputStream
 import java.net.URI
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 object SniffHelper {
     private val REJECT_WORDS = listOf(
@@ -151,11 +155,13 @@ object SniffHelper {
         current: ExtractedVideo?,
         candidate: ExtractedVideo,
         candidateIsStructured: Boolean = isStructuredCapture(candidate),
+        candidateIsHlsMediaPlaylist: Boolean = false,
     ): Boolean {
         if (current == null) return true
         val currentIsStructured = isStructuredCapture(current)
         if (currentIsStructured && !candidateIsStructured) return false
         if (candidateIsStructured) return true
+        if (current.isHls && candidate.isHls && candidateIsHlsMediaPlaylist) return false
         val currentIsManifest = current.isHls || current.isDash
         val candidateIsManifest = candidate.isHls || candidate.isDash
         if (isRedditCapture(current) && currentIsManifest &&
@@ -466,13 +472,14 @@ object SniffHelper {
  */
 internal class ScopedWebViewBridge(
     private val targetUrl: String,
-    private val onEvent: (String, String) -> Unit,
+    private val coordinator: WebViewSessionCoordinator,
+    private val onEvent: suspend (type: String, value: String, observedUrl: String, generation: Long) -> Unit,
 ) {
     private val allowedOrigins = SniffHelper.allowedBridgeOrigins(targetUrl)
+    @Volatile
     private var active = true
     private var messageListenerAttached = false
     private var documentStartScript: ScriptHandler? = null
-    private var navigationGeneration = 0L
     private var pollHandler: Handler? = null
     private var polling = false
 
@@ -491,13 +498,22 @@ internal class ScopedWebViewBridge(
                     allowedOrigins,
                 ) { view, message, sourceOrigin, isMainFrame, _ ->
                     if (!active || !isMainFrame) return@addWebMessageListener
-                    if (!SniffHelper.isTrustedBridgeOrigin(targetUrl, view.url) ||
-                        SniffHelper.exactHttpsOrigin(view.url) != SniffHelper.exactHttpsOrigin(sourceOrigin.toString())
+                    val observedUrl = view.url ?: return@addWebMessageListener
+                    if (!SniffHelper.isTrustedBridgeOrigin(targetUrl, observedUrl) ||
+                        SniffHelper.exactHttpsOrigin(observedUrl) != SniffHelper.exactHttpsOrigin(sourceOrigin.toString())
                     ) {
                         return@addWebMessageListener
                     }
-                    val parsed = SniffHelper.parseBridgeMessage(message.data) ?: return@addWebMessageListener
-                    onEvent(parsed.first, parsed.second)
+                    val rawData = message.data ?: return@addWebMessageListener
+                    val generation = coordinator.currentGeneration()
+                    coordinator.launchLatest(
+                        lane = WebViewSessionCoordinator.bridgeLaneForRawMessage(rawData),
+                        expectedGeneration = generation,
+                    ) {
+                        val parsed = SniffHelper.parseBridgeMessage(rawData) ?: return@launchLatest
+                        if (!active || !coordinator.isGenerationActive(generation)) return@launchLatest
+                        onEvent(parsed.first, parsed.second, observedUrl, generation)
+                    }
                 }
                 messageListenerAttached = true
             }
@@ -508,7 +524,6 @@ internal class ScopedWebViewBridge(
     }
 
     fun onNavigationStarted() {
-        navigationGeneration++
         polling = false
         pollHandler?.removeCallbacksAndMessages(null)
     }
@@ -525,15 +540,18 @@ internal class ScopedWebViewBridge(
         }
         if (!messageListenerAttached && !polling) {
             polling = true
-            poll(view, navigationGeneration)
+            poll(view, coordinator.currentGeneration())
         }
     }
 
     private fun poll(view: WebView, generation: Long) {
-        if (generation != navigationGeneration) return
+        if (!active || !coordinator.isGenerationActive(generation)) {
+            polling = false
+            return
+        }
         val url = view.url
         val origin = SniffHelper.exactHttpsOrigin(url)
-        if (!active || origin == null || !SniffHelper.isTrustedBridgeOrigin(targetUrl, url)) {
+        if (url == null || origin == null || !SniffHelper.isTrustedBridgeOrigin(targetUrl, url)) {
             polling = false
             return
         }
@@ -541,17 +559,30 @@ internal class ScopedWebViewBridge(
         view.evaluateJavascript(
             "window.location.origin === $originLiteral && window.__veDrainEvents ? window.__veDrainEvents() : ''",
         ) { raw ->
-            if (generation != navigationGeneration) return@evaluateJavascript
-            if (!active || view.url != url) {
+            if (!active || !coordinator.isGenerationActive(generation) || view.url != url) {
                 polling = false
                 return@evaluateJavascript
             }
-            for ((type, value) in SniffHelper.parseDrainedBridgeMessages(raw)) {
-                if (!active) break
-                onEvent(type, value)
+            if (raw.isNullOrBlank() || raw == "null" || raw == "\"\"") {
+                if (active && coordinator.isGenerationActive(generation)) {
+                    pollHandler?.postDelayed({ poll(view, generation) }, 300)
+                }
+                return@evaluateJavascript
             }
-            if (active) {
-                pollHandler?.postDelayed({ poll(view, generation) }, 300)
+            coordinator.launchLatest(
+                lane = WebViewSessionCoordinator.LANE_BRIDGE_DRAIN,
+                expectedGeneration = generation,
+            ) {
+                for ((type, value) in SniffHelper.parseDrainedBridgeMessages(raw)) {
+                    ensureActive()
+                    if (!active || !coordinator.isGenerationActive(generation)) break
+                    onEvent(type, value, url, generation)
+                }
+                coordinator.runOnMainIfActive(generation) {
+                    if (active) {
+                        pollHandler?.postDelayed({ poll(view, generation) }, 300)
+                    }
+                }
             }
         }
     }
@@ -576,6 +607,9 @@ class WebViewSniffer internal constructor(
     private val appContext: Context,
     private val webViewDns: Dns? = null,
     private val proxyClient: OkHttpClient? = null,
+    private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
 ) {
     constructor(appContext: Context) : this(
         appContext = appContext,
@@ -606,6 +640,11 @@ class WebViewSniffer internal constructor(
         if (dnsBlocked != null) return ExtractResult.Blocked(dnsBlocked)
         val platform = UrlUtils.platformOf(canonicalUrl)
         val deferred = CompletableDeferred<ExtractResult?>()
+        val coordinator = WebViewSessionCoordinator(
+            defaultDispatcher = defaultDispatcher,
+            ioDispatcher = ioDispatcher,
+            mainDispatcher = mainDispatcher,
+        )
         var webView: WebView? = null
         var scopedBridge: ScopedWebViewBridge? = null
         var wsBlockScript: ScriptHandler? = null
@@ -646,8 +685,8 @@ class WebViewSniffer internal constructor(
                 webView = wv
                 wsBlockScript = WebViewRequestProxy.installWebSocketBlocker(wv)
 
-                var pageTitle: String? = null
-                var douyinShareReloaded = false
+                val pageTitle = AtomicReference<String?>(null)
+                val douyinShareReloaded = AtomicBoolean(false)
 
                 fun completeVideo(
                     rawUrl: String,
@@ -656,7 +695,7 @@ class WebViewSniffer internal constructor(
                     thumb: String? = null,
                     refererOverride: String? = null,
                 ) {
-                    if (deferred.isCompleted) return
+                    if (deferred.isCompleted || !coordinator.isActive) return
                     // A network/DOM request alone does not identify the requested post:
                     // login pages, recommendations and ads can load valid MP4s too.
                     if (SniffHelper.requiresStructuredTarget(canonicalUrl) &&
@@ -664,34 +703,39 @@ class WebViewSniffer internal constructor(
                     ) return
                     val clean = if (UrlUtils.isDouyin(canonicalUrl)) DouyinExtractor.dewatermark(rawUrl) else rawUrl
                     if (!UrlUtils.isHttpsUrl(clean) || SniffHelper.checkWebViewUrlBlocked(clean) != null) return
-                    val headers = linkedMapOf(
-                        "User-Agent" to uaString,
-                    )
-                    // Omit Referer on Douyin CDN downloads (some ByteDance edges reject iesdouyin Referer on 206).
-                    if (!UrlUtils.isDouyin(canonicalUrl)) {
-                        headers["Referer"] = refererOverride?.takeIf { it.isNotBlank() }
-                            ?: SniffHelper.defaultRefererFor(canonicalUrl)
-                    }
-                    val cookies = HttpClients.webViewCookiesFor(clean)
-                    if (!cookies.isNullOrBlank()) {
-                        headers["Cookie"] = cookies
-                    }
-                    deferred.complete(
-                        ExtractionUrlPolicy.enforce(
-                            ExtractResult.Success(
-                                ExtractedVideo(
-                                    title = (titleOverride ?: pageTitle)?.trim()?.ifBlank { null }?.take(120)
-                                        ?: "${platform}视频",
-                                    directUrl = clean,
-                                    pageUrl = canonicalUrl,
-                                    platform = platform,
-                                    engine = engineTag,
-                                    thumbnailUrl = thumb,
-                                    headers = headers,
+                    val resolvedTitle = (titleOverride ?: pageTitle.get())?.trim()?.ifBlank { null }?.take(120)
+                        ?: "${platform}视频"
+                    coordinator.launchIo {
+                        if (deferred.isCompleted || !coordinator.isActive) return@launchIo
+                        val headers = linkedMapOf(
+                            "User-Agent" to uaString,
+                        )
+                        // Omit Referer on Douyin CDN downloads (some ByteDance edges reject iesdouyin Referer on 206).
+                        if (!UrlUtils.isDouyin(canonicalUrl)) {
+                            headers["Referer"] = refererOverride?.takeIf { it.isNotBlank() }
+                                ?: SniffHelper.defaultRefererFor(canonicalUrl)
+                        }
+                        val cookies = HttpClients.webViewCookiesFor(clean)
+                        if (!cookies.isNullOrBlank()) {
+                            headers["Cookie"] = cookies
+                        }
+                        if (deferred.isCompleted || !coordinator.isActive) return@launchIo
+                        deferred.complete(
+                            ExtractionUrlPolicy.enforce(
+                                ExtractResult.Success(
+                                    ExtractedVideo(
+                                        title = resolvedTitle,
+                                        directUrl = clean,
+                                        pageUrl = canonicalUrl,
+                                        platform = platform,
+                                        engine = engineTag,
+                                        thumbnailUrl = thumb,
+                                        headers = headers,
+                                    )
                                 )
                             )
                         )
-                    )
+                    }
                 }
 
                 // X capture is read back only from the trusted main frame, not the generic bridge.
@@ -700,11 +744,14 @@ class WebViewSniffer internal constructor(
                     WebViewCompat.addDocumentStartJavaScript(wv, XWebCapture.OBSERVE_JS, XWebCapture.origins)
                 }
                 if (!isX) {
-                    val bridge = ScopedWebViewBridge(targetUrl) { type, value ->
-                        if (deferred.isCompleted) return@ScopedWebViewBridge
+                    val bridge = ScopedWebViewBridge(targetUrl, coordinator) { type, value, observedUrl, generation ->
+                        if (deferred.isCompleted || !coordinator.isGenerationActive(generation)) return@ScopedWebViewBridge
                         when (type) {
                             "douyin_router" -> {
-                                val parsed = SniffHelper.parseDouyinRouter(value, canonicalUrl, wv.url)
+                                val parsed = SniffHelper.parseDouyinRouter(value, canonicalUrl, observedUrl)
+                                if (!coordinator.isGenerationActive(generation) || deferred.isCompleted) {
+                                    return@ScopedWebViewBridge
+                                }
                                 if (parsed is ExtractResult.Success && UrlUtils.isHttpsUrl(parsed.video.directUrl)) {
                                     deferred.complete(ExtractionUrlPolicy.enforce(
                                         ExtractResult.Success(parsed.video.copy(engine = "webview-router"))
@@ -723,7 +770,11 @@ class WebViewSniffer internal constructor(
                                 try {
                                     val json = JSONObject(value)
                                     // Unrelated video-query responses do not prove an item association.
-                                    when (val res = SniffHelper.parseXianyuDetailForTarget(json, canonicalUrl)) {
+                                    val res = SniffHelper.parseXianyuDetailForTarget(json, canonicalUrl)
+                                    if (!coordinator.isGenerationActive(generation) || deferred.isCompleted) {
+                                        return@ScopedWebViewBridge
+                                    }
+                                    when (res) {
                                         is ExtractResult.Success -> if (UrlUtils.isHttpsUrl(res.video.directUrl)) {
                                             deferred.complete(ExtractionUrlPolicy.enforce(
                                                 ExtractResult.Success(res.video.copy(engine = "webview-mtop"))
@@ -745,27 +796,48 @@ class WebViewSniffer internal constructor(
 
                 var xPollStarted = false
                 fun pollX() {
-                    if (deferred.isCompleted || !XWebCapture.isTargetPage(canonicalUrl, wv.url)) {
+                    val generation = coordinator.currentGeneration()
+                    if (deferred.isCompleted || !coordinator.isActive || !XWebCapture.isTargetPage(canonicalUrl, wv.url)) {
                         xPollStarted = false
                         return
                     }
                     wv.evaluateJavascript("window.__veXDrain ? window.__veXDrain() : ''") { raw ->
-                        if (deferred.isCompleted || !XWebCapture.isTargetPage(canonicalUrl, wv.url)) {
+                        val callbackUrl = wv.url
+                        if (deferred.isCompleted || !coordinator.isGenerationActive(generation) ||
+                            !XWebCapture.isTargetPage(canonicalUrl, callbackUrl)
+                        ) {
                             xPollStarted = false
                             return@evaluateJavascript
                         }
                         if (!raw.isNullOrBlank() && raw.length <= XWebCapture.MAX_RESPONSE * 6 + 2) {
-                            val payload = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull()
-                            val result = payload?.takeIf { it.isNotEmpty() }?.let { XWebCapture.parseResponse(it, canonicalUrl) }
-                            if (result != null) deferred.complete(ExtractionUrlPolicy.enforce(result))
+                            coordinator.launchLatest(
+                                lane = WebViewSessionCoordinator.LANE_X_POLL,
+                                expectedGeneration = generation,
+                            ) {
+                                val payload = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull()
+                                val result = payload?.takeIf { it.isNotEmpty() }?.let {
+                                    XWebCapture.parseResponse(it, canonicalUrl)
+                                }
+                                if (result != null && coordinator.isGenerationActive(generation) && !deferred.isCompleted) {
+                                    deferred.complete(ExtractionUrlPolicy.enforce(result))
+                                }
+                                if (!deferred.isCompleted) {
+                                    coordinator.runOnMainIfActive(generation) {
+                                        if (!deferred.isCompleted) {
+                                            xHandler?.postDelayed({ pollX() }, 300)
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (!deferred.isCompleted) {
+                            xHandler?.postDelayed({ pollX() }, 300)
                         }
-                        if (!deferred.isCompleted) xHandler?.postDelayed({ pollX() }, 300)
                     }
                 }
 
                 wv.webChromeClient = object : WebChromeClient() {
                     override fun onReceivedTitle(view: WebView?, title: String?) {
-                        if (!title.isNullOrBlank()) pageTitle = title
+                        if (!title.isNullOrBlank()) pageTitle.set(title)
                     }
 
                     override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
@@ -812,6 +884,7 @@ class WebViewSniffer internal constructor(
 
                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                         super.onPageStarted(view, url, favicon)
+                        coordinator.advanceGeneration()
                         scopedBridge?.onNavigationStarted()
                         if (!UrlUtils.isHttpsUrl(url)) {
                             view?.stopLoading()
@@ -842,11 +915,10 @@ class WebViewSniffer internal constructor(
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
                         if (!UrlUtils.isHttpsUrl(url) || SniffHelper.checkWebViewUrlBlocked(url) != null) return
-                        try {
-                            CookieManager.getInstance().flush()
-                        } catch (_: Throwable) {
-                            // ignore
+                        coordinator.launchLatestIo(WebViewSessionCoordinator.LANE_COOKIE_FLUSH) {
+                            runCatching { CookieManager.getInstance().flush() }
                         }
+                        val generation = coordinator.currentGeneration()
                         if (isX) {
                             if (!XWebCapture.isTargetPage(canonicalUrl, url)) return
                             if (!xDocumentStart) view?.evaluateJavascript(XWebCapture.OBSERVE_JS, null)
@@ -860,13 +932,23 @@ class WebViewSniffer internal constructor(
                             view?.evaluateJavascript(
                                 "(function(){return document.documentElement ? document.documentElement.outerHTML.slice(0,1000000) : '';})()",
                             ) { raw ->
-                                if (deferred.isCompleted || raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
-                                if (isX && !XWebCapture.isTargetPage(canonicalUrl, view?.url)) return@evaluateJavascript
-                                val html = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull()
-                                    ?: return@evaluateJavascript
-                                val parsed = runCatching { SniffHelper.parseStructuredHtml(html, parseUrl) }.getOrNull()
-                                if ((parsed is ExtractResult.Success || parsed is ExtractResult.NoVideo) && !deferred.isCompleted) {
-                                    deferred.complete(ExtractionUrlPolicy.enforce(parsed))
+                                val currentViewUrl = view.url
+                                if (deferred.isCompleted || !coordinator.isGenerationActive(generation) ||
+                                    raw.isNullOrBlank() || raw == "null"
+                                ) return@evaluateJavascript
+                                if (isX && !XWebCapture.isTargetPage(canonicalUrl, currentViewUrl)) return@evaluateJavascript
+                                coordinator.launchLatest(
+                                    lane = WebViewSessionCoordinator.LANE_STRUCTURED_HTML,
+                                    expectedGeneration = generation,
+                                ) {
+                                    val html = runCatching { JSONTokener(raw).nextValue() as? String }.getOrNull()
+                                        ?: return@launchLatest
+                                    val parsed = runCatching { SniffHelper.parseStructuredHtml(html, parseUrl) }.getOrNull()
+                                    if ((parsed is ExtractResult.Success || parsed is ExtractResult.NoVideo) &&
+                                        coordinator.isGenerationActive(generation) && !deferred.isCompleted
+                                    ) {
+                                        deferred.complete(ExtractionUrlPolicy.enforce(parsed))
+                                    }
                                 }
                             }
                         }
@@ -877,33 +959,47 @@ class WebViewSniffer internal constructor(
                             view?.evaluateJavascript(
                                 "(function(){try{return window._ROUTER_DATA?JSON.stringify(window._ROUTER_DATA):'';}catch(e){return '';}})()",
                             ) { raw ->
-                                if (deferred.isCompleted || view.url != currentUrl ||
-                                    raw.isNullOrBlank() || raw == "null" || raw == "\"\""
+                                if (deferred.isCompleted || !coordinator.isGenerationActive(generation) ||
+                                    view.url != currentUrl || raw.isNullOrBlank() || raw == "null" || raw == "\"\""
                                 ) return@evaluateJavascript
-                                try {
-                                    val unescaped = JSONTokener(raw).nextValue() as? String ?: return@evaluateJavascript
-                                    val parsed = SniffHelper.parseDouyinRouter(unescaped, canonicalUrl, currentUrl)
-                                    if (parsed is ExtractResult.Success &&
-                                        UrlUtils.isHttpsUrl(parsed.video.directUrl) &&
-                                        !deferred.isCompleted
-                                    ) {
-                                        deferred.complete(ExtractionUrlPolicy.enforce(
-                                            ExtractResult.Success(parsed.video.copy(engine = "webview-router"))
-                                        ))
-                                    } else if (parsed is ExtractResult.NoVideo && !deferred.isCompleted) {
-                                        deferred.complete(parsed)
-                                    } else if (
-                                        !douyinShareReloaded &&
-                                        currentUrl.contains("/share/") &&
-                                        !unescaped.contains("videoInfoRes")
-                                    ) {
-                                        // First visit to m.douyin.com / iesdouyin.com sets ttwid without videoInfoRes.
-                                        douyinShareReloaded = true
-                                        runCatching { CookieManager.getInstance().flush() }
-                                        view?.reload()
+                                coordinator.launchLatest(
+                                    lane = WebViewSessionCoordinator.LANE_DOUYIN_ROUTER,
+                                    expectedGeneration = generation,
+                                ) {
+                                    try {
+                                        val unescaped = JSONTokener(raw).nextValue() as? String ?: return@launchLatest
+                                        val parsed = SniffHelper.parseDouyinRouter(unescaped, canonicalUrl, currentUrl)
+                                        if (!coordinator.isGenerationActive(generation) || deferred.isCompleted) {
+                                            return@launchLatest
+                                        }
+                                        if (parsed is ExtractResult.Success &&
+                                            UrlUtils.isHttpsUrl(parsed.video.directUrl)
+                                        ) {
+                                            deferred.complete(ExtractionUrlPolicy.enforce(
+                                                ExtractResult.Success(parsed.video.copy(engine = "webview-router"))
+                                            ))
+                                        } else if (parsed is ExtractResult.NoVideo) {
+                                            deferred.complete(parsed)
+                                        } else if (
+                                            !douyinShareReloaded.get() &&
+                                            currentUrl.contains("/share/") &&
+                                            !unescaped.contains("videoInfoRes")
+                                        ) {
+                                            // First visit to m.douyin.com / iesdouyin.com sets ttwid without videoInfoRes.
+                                            withContext(coordinator.ioDispatcher) {
+                                                runCatching { CookieManager.getInstance().flush() }
+                                            }
+                                            coordinator.runOnMainIfActive(generation) {
+                                                if (!deferred.isCompleted && view.url == currentUrl &&
+                                                    douyinShareReloaded.compareAndSet(false, true)
+                                                ) {
+                                                    view.reload()
+                                                }
+                                            }
+                                        }
+                                    } catch (_: Exception) {
+                                        // ignore
                                     }
-                                } catch (_: Exception) {
-                                    // ignore
                                 }
                             }
                         }
@@ -972,6 +1068,7 @@ class WebViewSniffer internal constructor(
         } finally {
             withContext(NonCancellable + Dispatchers.Main.immediate) {
                 runCatching {
+                    coordinator.cancel()
                     xHandler?.removeCallbacksAndMessages(null)
                     deferred.cancel()
                     runCatching { wsBlockScript?.remove() }

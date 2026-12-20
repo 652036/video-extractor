@@ -12,6 +12,7 @@ import org.json.JSONObject
  * Vimeo extractor via `player.vimeo.com/video/{id}/config` (progressive MP4 or HLS).
  */
 object VimeoExtractor {
+    private const val MAX_JSON_BYTES = 1L * 1024 * 1024
 
     fun parsePlayerConfig(payload: JSONObject, pageUrl: String): ExtractResult? {
         val videoObj = payload.optJSONObject("video")
@@ -99,7 +100,7 @@ object VimeoExtractor {
                     )
                 }
                 if (!resp.isSuccessful) return null
-                parsePlayerConfig(JSONObject(resp.body?.string().orEmpty()), pageUrl)
+                parsePlayerConfig(JSONObject(HttpClients.readBoundedString(resp, MAX_JSON_BYTES)), pageUrl)
             }
         } catch (_: Exception) {
             null

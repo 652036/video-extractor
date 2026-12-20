@@ -13,6 +13,7 @@ import org.json.JSONObject
  * Falls back to on-device WebView sniffer when JS/cookies are required.
  */
 object TikTokExtractor {
+    private const val MAX_HTML_BYTES = 2L * 1024 * 1024
     private val UNIVERSAL_RE = Regex(
         """<script[^>]+id=["']__UNIVERSAL_DATA_FOR_REHYDRATION__["'][^>]*>\s*(\{.*?\})\s*</script>""",
         setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
@@ -133,7 +134,7 @@ object TikTokExtractor {
                     val finalUrl = resp.request.url.toString()
                     val finalId = UrlUtils.tiktokVideoIdOf(finalUrl)
                     if (requestedId != null && finalId != null && requestedId != finalId) return@use null
-                    parseHtml(resp.body?.string().orEmpty(), if (requestedId != null) url else finalUrl)
+                    parseHtml(HttpClients.readBoundedString(resp, MAX_HTML_BYTES), if (requestedId != null) url else finalUrl)
                 }
             } catch (_: Exception) {
                 null
