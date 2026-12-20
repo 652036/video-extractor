@@ -2,12 +2,17 @@ package com.videoextractor.app.engine
 
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import androidx.webkit.ScriptHandler
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.videoextractor.app.core.BlockedUrlException
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.PublicOnlyDns
 import com.videoextractor.app.core.RedirectSetCookieObserver
 import com.videoextractor.app.core.UrlUtils
 import okhttp3.Dns
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -18,11 +23,30 @@ import java.io.InputStream
 import java.net.ProtocolException
 import java.util.concurrent.atomic.AtomicBoolean
 
+internal sealed class NonGetRequestPolicy {
+    /** Fail closed for all non-GET and non-HEAD requests (default for headless sniffing). */
+    data object BlockAll : NonGetRequestPolicy()
+
+    /**
+     * Permit native WebView handling for non-GET/HEAD requests only when the validated HTTPS
+     * origin uses standard port 443, its host matches [allowedHostSuffixes], and it passes
+     * `PublicOnlyDns`.
+     */
+    data class AllowNativeForHosts(
+        val allowedHostSuffixes: Set<String>,
+    ) : NonGetRequestPolicy() {
+        fun isAllowedHost(host: String): Boolean {
+            if (host.isBlank()) return false
+            return allowedHostSuffixes.any { suffix -> UrlUtils.hostMatches(host, suffix) }
+        }
+    }
+}
+
 internal sealed class WebViewInterceptResult {
-    /** Safe non-network scheme or DNS-validated non-GET request handled natively by WebView. */
+    /** Safe non-network scheme or policy-allowlisted, DNS-validated non-GET request handled natively by WebView. */
     data object AllowNative : WebViewInterceptResult()
 
-    /** Request rejected by security policy (non-HTTPS scheme, blocked host, or non-public DNS). */
+    /** Request rejected by security policy (non-HTTPS scheme, blocked host, disallowed method, or non-public DNS). */
     data class Blocked(
         val reason: String,
         val stopNavigation: Boolean,
@@ -72,12 +96,50 @@ internal sealed class WebViewInterceptResult {
  * - Rejects all other non-`https` schemes.
  * - Routes HTTPS `GET` and `HEAD` requests through a `PublicOnlyDns`-backed OkHttp client
  *   preserving `Proxy.NO_PROXY`, `PolicyRedirectInterceptor`, bounded body size/timeouts,
- *   and verified-origin `CookieManager` bridging.
- * - Fails closed on non-GET/HEAD requests whose host fails `PublicOnlyDns` validation.
+ *   verified-origin `CookieManager` bridging, and a restrictive `Content-Security-Policy`
+ *   on HTML responses blocking `ws:`/`wss:` connections.
+ * - Fails closed on non-GET/HEAD requests by default, allowing native fallback only when an
+ *   explicit [NonGetRequestPolicy.AllowNativeForHosts] allowlist permits the validated HTTPS
+ *   platform origin and `PublicOnlyDns` succeeds.
  */
 internal object WebViewRequestProxy {
     internal const val MAX_PROXIED_BODY_BYTES = 16L * 1024L * 1024L
+    internal const val CSP_HEADER_NAME = "Content-Security-Policy"
+    internal const val WEBVIEW_CONNECT_SRC_CSP = "connect-src https:"
     internal val SAFE_NON_NETWORK_SCHEMES = setOf("about", "data", "blob")
+    private val HTML_CSP_MIME_TYPES = setOf("text/html", "application/xhtml+xml")
+
+    internal const val DISABLE_WEBSOCKET_JS = """
+        (function() {
+          try {
+            var BlockedWebSocket = function() {
+              var err;
+              try {
+                err = new DOMException('WebSocket blocked by security policy', 'SecurityError');
+              } catch (_) {
+                err = new Error('WebSocket blocked by security policy');
+              }
+              throw err;
+            };
+            BlockedWebSocket.CONNECTING = 0;
+            BlockedWebSocket.OPEN = 1;
+            BlockedWebSocket.CLOSING = 2;
+            BlockedWebSocket.CLOSED = 3;
+            Object.defineProperty(window, 'WebSocket', {
+              value: BlockedWebSocket,
+              writable: false,
+              configurable: false
+            });
+            if ('MozWebSocket' in window) {
+              Object.defineProperty(window, 'MozWebSocket', {
+                value: BlockedWebSocket,
+                writable: false,
+                configurable: false
+              });
+            }
+          } catch (e) {}
+        })();
+    """
 
     private val STRIPPED_REQUEST_HEADERS = setOf(
         "host",
@@ -103,6 +165,45 @@ internal object WebViewRequestProxy {
         "upgrade",
     )
 
+    /**
+     * Installs a document-start script neutralizing `window.WebSocket` across all origins
+     * as defense in depth alongside the HTML `Content-Security-Policy` header.
+     */
+    internal fun installWebSocketBlocker(webView: WebView): ScriptHandler? {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            return null
+        }
+        return runCatching {
+            WebViewCompat.addDocumentStartJavaScript(webView, DISABLE_WEBSOCKET_JS, setOf("*"))
+        }.getOrNull()
+    }
+
+    /**
+     * Returns an explicit platform origin allowlist for non-GET/HEAD requests in interactive
+     * login/captcha browsing, or [NonGetRequestPolicy.BlockAll] for arbitrary/untrusted URLs.
+     */
+    internal fun interactiveNonGetPolicyFor(initialUrl: String): NonGetRequestPolicy {
+        if (!UrlUtils.isHttpsUrl(initialUrl) || SniffHelper.checkWebViewUrlBlocked(initialUrl) != null) {
+            return NonGetRequestPolicy.BlockAll
+        }
+        val hosts = when {
+            UrlUtils.isDouyin(initialUrl) -> setOf("douyin.com", "iesdouyin.com", "bytedance.com", "snssdk.com")
+            UrlUtils.isXianyu(initialUrl) -> setOf("goofish.com", "idlefish.com", "taobao.com", "m.tb.cn", "alicdn.com", "alipay.com")
+            UrlUtils.isKuaishou(initialUrl) -> setOf("kuaishou.com", "kuaishouapp.com", "chenzhongtech.com", "gifshow.com", "kwai.com")
+            UrlUtils.isXiaohongshu(initialUrl) -> setOf("xiaohongshu.com", "xhslink.com")
+            UrlUtils.isBilibili(initialUrl) -> setOf("bilibili.com", "b23.tv", "bili2233.cn", "acg.tv")
+            UrlUtils.isYouTube(initialUrl) -> setOf("youtube.com", "youtube-nocookie.com", "youtu.be", "accounts.google.com")
+            UrlUtils.isTikTok(initialUrl) -> setOf("tiktok.com", "tiktokv.com")
+            UrlUtils.isXTwitter(initialUrl) -> setOf("x.com", "twitter.com")
+            UrlUtils.isInstagram(initialUrl) -> setOf("instagram.com", "instagr.am")
+            UrlUtils.isFacebook(initialUrl) -> setOf("facebook.com", "fb.com", "fb.watch")
+            UrlUtils.isReddit(initialUrl) -> setOf("reddit.com", "redd.it")
+            UrlUtils.isVimeo(initialUrl) -> setOf("vimeo.com")
+            else -> return NonGetRequestPolicy.BlockAll
+        }
+        return NonGetRequestPolicy.AllowNativeForHosts(hosts)
+    }
+
     fun interceptRequest(
         request: WebResourceRequest?,
         client: OkHttpClient = HttpClients.webViewProxy,
@@ -110,6 +211,7 @@ internal object WebViewRequestProxy {
         maxBodyBytes: Long = MAX_PROXIED_BODY_BYTES,
         cookieReader: (String) -> String? = HttpClients::readWebViewCookiesFreshFor,
         cookieWriter: (String, List<String>) -> Unit = HttpClients::writeWebViewSetCookies,
+        nonGetPolicy: NonGetRequestPolicy = NonGetRequestPolicy.BlockAll,
     ): WebViewInterceptResult {
         val url = request?.url?.toString()
         val scheme = request?.url?.scheme?.lowercase()
@@ -127,9 +229,11 @@ internal object WebViewRequestProxy {
             maxBodyBytes = maxBodyBytes,
             cookieReader = cookieReader,
             cookieWriter = cookieWriter,
+            nonGetPolicy = nonGetPolicy,
         )
     }
 
+    @JvmOverloads
     internal fun intercept(
         url: String?,
         schemeOverride: String? = null,
@@ -141,6 +245,7 @@ internal object WebViewRequestProxy {
         maxBodyBytes: Long = MAX_PROXIED_BODY_BYTES,
         cookieReader: (String) -> String? = HttpClients::readWebViewCookiesFreshFor,
         cookieWriter: (String, List<String>) -> Unit = HttpClients::writeWebViewSetCookies,
+        nonGetPolicy: NonGetRequestPolicy = NonGetRequestPolicy.BlockAll,
     ): WebViewInterceptResult {
         if (url.isNullOrBlank()) {
             return WebViewInterceptResult.Blocked("仅支持 HTTPS 请求", stopNavigation = isForMainFrame)
@@ -185,7 +290,15 @@ internal object WebViewRequestProxy {
         }
 
         if (!isProxyableMethod) {
-            return WebViewInterceptResult.AllowNative
+            val port = url.toHttpUrlOrNull()?.port ?: -1
+            val allowNative = nonGetPolicy is NonGetRequestPolicy.AllowNativeForHosts &&
+                port == 443 &&
+                nonGetPolicy.isAllowedHost(host)
+            return if (allowNative) {
+                WebViewInterceptResult.AllowNative
+            } else {
+                WebViewInterceptResult.Blocked("不支持非 GET/HEAD 请求", stopNavigation = isForMainFrame)
+            }
         }
 
         val requestBuilder = try {
@@ -261,6 +374,9 @@ internal object WebViewRequestProxy {
             val existing = responseHeaders[headerName]
             responseHeaders[headerName] = if (existing == null) headerValue else "$existing, $headerValue"
         }
+        if (mimeType.lowercase() in HTML_CSP_MIME_TYPES) {
+            enforceHtmlConnectSrcCsp(responseHeaders)
+        }
 
         val bodyStream: InputStream = if (
             normalizedMethod == "HEAD" ||
@@ -281,6 +397,20 @@ internal object WebViewRequestProxy {
             responseHeaders = responseHeaders,
             body = bodyStream,
         )
+    }
+
+    private fun enforceHtmlConnectSrcCsp(responseHeaders: MutableMap<String, String>) {
+        val existingCspKeys = responseHeaders.keys.filter {
+            it.equals(CSP_HEADER_NAME, ignoreCase = true)
+        }
+        val existingValues = existingCspKeys.mapNotNull { key ->
+            responseHeaders.remove(key)?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        responseHeaders[CSP_HEADER_NAME] = if (existingValues.isEmpty()) {
+            WEBVIEW_CONNECT_SRC_CSP
+        } else {
+            existingValues.joinToString(", ") + ", " + WEBVIEW_CONNECT_SRC_CSP
+        }
     }
 
     private fun persistSetCookiesIfPublic(
