@@ -291,9 +291,9 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
     assert initial["offStyle"]["color"] == "rgb(147, 160, 184)"  # #93a0b8
     assert initial["offStyle"]["borderStyle"] == "dashed"
 
-    # Verify Tab traversal on initial load visits only #url, summary, #clear, #paste, #parse, #parseImages
+    # Verify Tab traversal on initial load visits only #url, summary, #clear, #paste, #parse, #parseAudio, #parseImages, #audioFormat
     visited = []
-    for _ in range(10):
+    for _ in range(12):
         page.keyboard.press("Tab")
         active = page.evaluate(
             """() => {
@@ -305,7 +305,7 @@ def test_browser_a11y_flows_end_to_end(page, live_server_url: str):
         if active == "BODY" or (visited and active == visited[0]):
             break
         visited.append(active)
-    assert visited == ["#url", "summary", "#clear", "#paste", "#parse", "#parseImages"]
+    assert visited == ["#url", "summary", "#clear", "#paste", "#parse", "#parseAudio", "#parseImages", "#audioFormat"]
 
     # 2. Empty submit sets aria-invalid & aria-describedby, moves focus to #url, announces in role="alert"
     page.locator("#parse").focus()

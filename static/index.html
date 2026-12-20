@@ -12,14 +12,14 @@
     <header>
       <p class="eyebrow" lang="en">PUBLIC UGC ONLY</p>
       <h1>公开视频与图片提取</h1>
-      <p class="lead">粘贴抖音 / B站 / 快手 / 小红书 / 闲鱼 / 微博 / YouTube / TikTok 等<strong>公开</strong>分享口令或链接，提取视频直链。也可粘贴图片直链或公开图文页面，选择「提取图片」。</p>
+      <p class="lead">粘贴抖音 / B站 / 快手 / 小红书 / 闲鱼 / 微博 / YouTube / TikTok 等<strong>公开</strong>分享口令或链接，提取视频直链或纯音频。也可粘贴图片直链或公开图文页面，选择「提取图片」。</p>
     </header>
 
     <section class="card">
       <label for="url">分享口令或链接</label>
       <textarea id="url" rows="4" aria-required="true" placeholder="例如：5.78 复制打开抖音，看看… https://v.douyin.com/xxxx/&#10;或直接粘贴 https://www.bilibili.com/video/BVxxxx"></textarea>
       <details class="cookie-opt">
-        <summary>仅视频可选：本机 Cookies（游客被拦时）</summary>
+        <summary>可选：本机 Cookies（游客被拦时，仅视频/音频）</summary>
         <p class="fine">只使用你自己导出的 Netscape <code>cookies.txt</code>，或在<strong>本机运行本服务</strong>时从浏览器读取。不要把 Cookie 发给任何人，也不要粘贴到聊天里。本站不会去任何网站代你获取登录态。</p>
         <label for="cookiesFile">Cookies 文件（Netscape）</label>
         <input id="cookiesFile" type="file" accept=".txt,text/plain" />
@@ -39,7 +39,16 @@
         <button id="clear" type="button" class="ghost">清空</button>
         <button id="paste" type="button" class="ghost">粘贴</button>
         <button id="parse" type="button" class="primary">解析视频</button>
+        <button id="parseAudio" type="button" class="primary">提取音频</button>
         <button id="parseImages" type="button" class="primary">提取图片</button>
+      </div>
+      <div class="audio-opts">
+        <label for="audioFormat">音频输出格式</label>
+        <select id="audioFormat">
+          <option value="original">原声直出（推荐，无需 ffmpeg）</option>
+          <option value="m4a">M4A（无损抽取优先）</option>
+          <option value="mp3">MP3（需本机安装 ffmpeg）</option>
+        </select>
       </div>
       <div class="status-regions">
         <p id="status" class="status" role="status" aria-live="polite" aria-atomic="true"></p>
@@ -62,6 +71,28 @@
         <button id="imagePrev" type="button" class="ghost">上一张</button>
         <button id="imageNext" type="button" class="ghost">下一张</button>
         <a id="imageSave" class="btn primary" download hidden>下载图片</a>
+      </div>
+    </section>
+
+    <section id="audioResult" class="card result" hidden>
+      <div class="result-header">
+        <p class="meta"><span id="audioPlatform"></span><span id="audioEngine"></span></p>
+        <h2 id="audioTitle" tabindex="-1"></h2>
+        <p id="audioInfo" class="muted"></p>
+      </div>
+      <div class="audio-preview-wrap">
+        <audio id="audioPreview" controls preload="metadata" aria-label="音频预览" hidden></audio>
+        <p id="audioPreviewHint" class="muted preview-hint" role="status" aria-live="polite" aria-atomic="true"></p>
+      </div>
+      <div class="result-actions">
+        <div class="actions">
+          <button id="audioDl" type="button" class="primary">下载音频</button>
+          <button id="audioCopyDirect" type="button" class="ghost" hidden>复制直链</button>
+        </div>
+        <p id="audioDlStatus" class="dl-status" role="status" aria-live="polite" aria-atomic="true"></p>
+        <div id="audioDlErrorBox" class="dl-error">
+          <p id="audioDlError" class="dl-error-text" role="alert" aria-atomic="true"></p>
+        </div>
       </div>
     </section>
 
