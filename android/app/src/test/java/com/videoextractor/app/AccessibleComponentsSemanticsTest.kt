@@ -1,13 +1,17 @@
 package com.videoextractor.app
 
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
@@ -31,11 +35,13 @@ import com.videoextractor.app.ui.AccessibleLinearProgress
 import com.videoextractor.app.ui.DownloadStatusSection
 import com.videoextractor.app.ui.ExtractorUiState
 import com.videoextractor.app.ui.InteractiveWebViewDialogContent
+import com.videoextractor.app.ui.LoadingActionButton
 import com.videoextractor.app.ui.MainScreenContent
 import com.videoextractor.app.ui.PREVIEW_FOCUS_REQUEST_TIMEOUT_MS
 import com.videoextractor.app.ui.StatusCard
 import com.videoextractor.app.ui.VideoExtractorTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -695,5 +701,107 @@ class AccessibleComponentsSemanticsTest {
             .assertIsDisplayed()
             .performClick()
         composeRule.runOnIdle { assertEquals(1, openSettingsClicks) }
+    }
+
+    private fun resolveTextColor(text: String): Color {
+        val node = composeRule.onNodeWithText(text, useUnmergedTree = true).fetchSemanticsNode()
+        val results = mutableListOf<TextLayoutResult>()
+        val action = node.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action
+        assertTrue("Expected GetTextLayoutResult action on '$text'", action?.invoke(results) == true)
+        assertTrue("Expected non-empty TextLayoutResult for '$text'", results.isNotEmpty())
+        return results.first().layoutInput.style.color
+    }
+
+    @Test
+    fun disabledLoadingActionButtonInheritsDisabledContentColorInsteadOfOnPrimary() {
+        var expectedDisabledContentColor = Color.Unspecified
+        var onPrimaryColor = Color.Unspecified
+        composeRule.setContent {
+            VideoExtractorTheme {
+                val buttonColors = ButtonDefaults.buttonColors()
+                expectedDisabledContentColor = buttonColors.disabledContentColor
+                onPrimaryColor = MaterialTheme.colorScheme.onPrimary
+                LoadingActionButton(
+                    text = "提取图片",
+                    isLoading = false,
+                    enabled = false,
+                    onClick = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithContentDescription("提取图片")
+            .assertIsDisplayed()
+            .assertIsNotEnabled()
+        val actualColor = resolveTextColor("提取图片")
+        assertNotEquals(onPrimaryColor, actualColor)
+        assertEquals(expectedDisabledContentColor, actualColor)
+    }
+
+    @Test
+    fun enabledLoadingActionButtonInheritsContentColorByDefault() {
+        var expectedContentColor = Color.Unspecified
+        composeRule.setContent {
+            VideoExtractorTheme {
+                expectedContentColor = ButtonDefaults.buttonColors().contentColor
+                LoadingActionButton(
+                    text = "提取图片",
+                    isLoading = false,
+                    enabled = true,
+                    onClick = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithContentDescription("提取图片").assertIsDisplayed()
+        assertEquals(expectedContentColor, resolveTextColor("提取图片"))
+    }
+
+    @Test
+    fun loadingActionButtonRespectsExplicitTextColorOverride() {
+        var explicitColor = Color.Unspecified
+        composeRule.setContent {
+            VideoExtractorTheme {
+                explicitColor = MaterialTheme.colorScheme.primary
+                androidx.compose.foundation.layout.Column {
+                    LoadingActionButton(
+                        text = "启用自定义色",
+                        isLoading = false,
+                        enabled = true,
+                        textColor = explicitColor,
+                        onClick = {},
+                    )
+                    LoadingActionButton(
+                        text = "禁用自定义色",
+                        isLoading = false,
+                        enabled = false,
+                        textColor = explicitColor,
+                        onClick = {},
+                    )
+                }
+            }
+        }
+
+        assertEquals(explicitColor, resolveTextColor("启用自定义色"))
+        assertEquals(explicitColor, resolveTextColor("禁用自定义色"))
+    }
+
+    @Test
+    fun loadingActionButtonWithDefaultColorRendersLoadingStateAndRetainsSemantics() {
+        composeRule.setContent {
+            VideoExtractorTheme {
+                LoadingActionButton(
+                    text = "保存图片",
+                    isLoading = true,
+                    loadingStateDescription = "正在保存图片",
+                    onClick = {},
+                )
+            }
+        }
+
+        composeRule.onNodeWithContentDescription("保存图片")
+            .assertIsDisplayed()
+            .assertIsNotEnabled()
+            .assert(hasStateDescription("正在保存图片"))
     }
 }
