@@ -83,6 +83,7 @@ fun InteractiveWebViewDialog(
     var capturedVideo by remember { mutableStateOf<ExtractedVideo?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var scopedBridgeRef by remember { mutableStateOf<ScopedWebViewBridge?>(null) }
+    val observedHlsMediaPlaylistUrls = remember { LinkedHashSet<String>() }
 
     Dialog(
         onDismissRequest = {
@@ -113,6 +114,9 @@ fun InteractiveWebViewDialog(
             },
             onReload = {
                 capturedVideo = null
+                synchronized(observedHlsMediaPlaylistUrls) {
+                    observedHlsMediaPlaylistUrls.clear()
+                }
                 webViewRef?.reload()
             },
             onRetryExtract = { onDismiss(true) },
@@ -146,13 +150,27 @@ fun InteractiveWebViewDialog(
 
                                 val platform = UrlUtils.platformOf(initialUrl)
 
-                                fun updateCaptured(video: ExtractedVideo, isStructured: Boolean) {
+                                fun updateCaptured(
+                                    video: ExtractedVideo,
+                                    isStructured: Boolean,
+                                    isHlsMediaPlaylist: Boolean = false,
+                                ) {
                                     if (!UrlUtils.isHttpsUrl(video.directUrl)) return
                                     val checked = ExtractionUrlPolicy.enforce(ExtractResult.Success(video))
                                     if (checked !is ExtractResult.Success) return
                                     val safeVideo = checked.video
                                     post {
-                                        if (SniffHelper.shouldReplaceCapturedVideo(capturedVideo, safeVideo, isStructured)) {
+                                        val candidateIsMediaPlaylist = isHlsMediaPlaylist ||
+                                            synchronized(observedHlsMediaPlaylistUrls) {
+                                                safeVideo.directUrl in observedHlsMediaPlaylistUrls
+                                            }
+                                        if (SniffHelper.shouldReplaceCapturedVideo(
+                                                capturedVideo,
+                                                safeVideo,
+                                                isStructured,
+                                                candidateIsMediaPlaylist,
+                                            )
+                                        ) {
                                             capturedVideo = safeVideo
                                         }
                                     }
@@ -164,6 +182,7 @@ fun InteractiveWebViewDialog(
                                     titleOverride: String? = null,
                                     thumb: String? = null,
                                     refererOverride: String? = null,
+                                    isHlsMediaPlaylist: Boolean = false,
                                 ) {
                                     if (SniffHelper.requiresStructuredTarget(initialUrl) &&
                                         engineTag in setOf("browser-dom", "browser-sniff")
@@ -188,7 +207,11 @@ fun InteractiveWebViewDialog(
                                         thumbnailUrl = thumb,
                                         headers = headers,
                                     )
-                                    updateCaptured(vid, isStructured = engineTag.endsWith("mtop") || engineTag.endsWith("router"))
+                                    updateCaptured(
+                                        vid,
+                                        isStructured = engineTag.endsWith("mtop") || engineTag.endsWith("router"),
+                                        isHlsMediaPlaylist = isHlsMediaPlaylist,
+                                    )
                                 }
 
                                 val scopedBridge = ScopedWebViewBridge(initialUrl) { type, value ->
@@ -203,7 +226,10 @@ fun InteractiveWebViewDialog(
                                             if (!SniffHelper.requiresStructuredTarget(initialUrl) &&
                                                 SniffHelper.looksLikeMediaUrl(value)
                                             ) {
-                                                recordVideo(value, "browser-dom")
+                                                val isMediaPlaylist = synchronized(observedHlsMediaPlaylistUrls) {
+                                                    value in observedHlsMediaPlaylistUrls
+                                                }
+                                                recordVideo(value, "browser-dom", isHlsMediaPlaylist = isMediaPlaylist)
                                             }
                                         }
                                         "mtop" -> {
@@ -316,14 +342,38 @@ fun InteractiveWebViewDialog(
                                                 result.toWebResourceResponse()
                                             }
                                             is WebViewInterceptResult.Proxied -> {
-                                                if (!reqUrl.isNullOrBlank() &&
-                                                    !SniffHelper.requiresStructuredTarget(initialUrl) &&
-                                                    SniffHelper.looksLikeMediaUrl(reqUrl)
+                                                val responseResult = if (!reqUrl.isNullOrBlank() &&
+                                                    !SniffHelper.requiresStructuredTarget(initialUrl)
                                                 ) {
-                                                    val ref = request.requestHeaders?.get("Referer")
-                                                    recordVideo(reqUrl, "browser-sniff", refererOverride = ref)
+                                                    val (inspected, isHlsMediaPlaylist) = result.inspectHlsMediaPlaylist(reqUrl)
+                                                    if (isHlsMediaPlaylist) {
+                                                        synchronized(observedHlsMediaPlaylistUrls) {
+                                                            if (observedHlsMediaPlaylistUrls.size >= MAX_TRACKED_HLS_MEDIA_PLAYLIST_URLS &&
+                                                                reqUrl !in observedHlsMediaPlaylistUrls
+                                                            ) {
+                                                                val oldest = observedHlsMediaPlaylistUrls.iterator()
+                                                                if (oldest.hasNext()) {
+                                                                    oldest.next()
+                                                                    oldest.remove()
+                                                                }
+                                                            }
+                                                            observedHlsMediaPlaylistUrls.add(reqUrl)
+                                                        }
+                                                    }
+                                                    if (SniffHelper.looksLikeMediaUrl(reqUrl)) {
+                                                        val ref = request.requestHeaders?.get("Referer")
+                                                        recordVideo(
+                                                            reqUrl,
+                                                            "browser-sniff",
+                                                            refererOverride = ref,
+                                                            isHlsMediaPlaylist = isHlsMediaPlaylist,
+                                                        )
+                                                    }
+                                                    inspected
+                                                } else {
+                                                    result
                                                 }
-                                                result.toWebResourceResponse()
+                                                responseResult.toWebResourceResponse()
                                             }
                                             is WebViewInterceptResult.NetworkError -> result.toWebResourceResponse()
                                             WebViewInterceptResult.AllowNative -> null
@@ -348,6 +398,8 @@ fun InteractiveWebViewDialog(
         }
     }
 }
+
+private const val MAX_TRACKED_HLS_MEDIA_PLAYLIST_URLS = 128
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

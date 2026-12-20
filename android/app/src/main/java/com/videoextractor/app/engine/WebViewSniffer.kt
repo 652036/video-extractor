@@ -151,11 +151,13 @@ object SniffHelper {
         current: ExtractedVideo?,
         candidate: ExtractedVideo,
         candidateIsStructured: Boolean = isStructuredCapture(candidate),
+        candidateIsHlsMediaPlaylist: Boolean = false,
     ): Boolean {
         if (current == null) return true
         val currentIsStructured = isStructuredCapture(current)
         if (currentIsStructured && !candidateIsStructured) return false
         if (candidateIsStructured) return true
+        if (current.isHls && candidate.isHls && candidateIsHlsMediaPlaylist) return false
         val currentIsManifest = current.isHls || current.isDash
         val candidateIsManifest = candidate.isHls || candidate.isDash
         if (isRedditCapture(current) && currentIsManifest &&
