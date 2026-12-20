@@ -4,6 +4,7 @@ import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.PolicyRedirectInterceptor
 import com.videoextractor.app.core.PublicOnlyDns
 import com.videoextractor.app.core.UrlUtils
+import com.videoextractor.app.engine.NonGetRequestPolicy
 import com.videoextractor.app.engine.SniffHelper
 import com.videoextractor.app.engine.WebViewInterceptResult
 import com.videoextractor.app.engine.WebViewRequestProxy
@@ -189,11 +190,15 @@ class WebViewProxySecurityTest {
     }
 
     @Test
-    fun nonGetRequestsFailClosedWhenDnsRejectsOrErrorsAndAllowVerifiedPublicHosts() {
+    fun nonGetRequestsFailClosedByDefaultEvenForPublicOrRebindingHosts() {
         val loopbackDns = fakeDns { listOf(loopbackV4) }
         val privateDns = fakeDns { listOf(rfc1918V4) }
         val failingDns = fakeDns { throw UnknownHostException("dns unavailable") }
         val publicDns = fakeDns { listOf(publicV4) }
+        val rebindLookupCount = AtomicInteger(0)
+        val rebindingDns = fakeDns {
+            if (rebindLookupCount.incrementAndGet() == 1) listOf(publicV4) else listOf(loopbackV4)
+        }
 
         for (method in listOf("POST", "PUT", "DELETE", "PATCH")) {
             val loopbackRes = WebViewRequestProxy.intercept(
@@ -203,6 +208,7 @@ class WebViewProxySecurityTest {
             )
             assertTrue("Expected $method to loopback to be blocked", loopbackRes is WebViewInterceptResult.Blocked)
             assertEquals(UrlUtils.NON_PUBLIC_HOST_ERROR, (loopbackRes as WebViewInterceptResult.Blocked).reason)
+            assertTrue((loopbackRes).stopNavigation)
 
             val privateRes = WebViewRequestProxy.intercept(
                 url = "https://lan.example/api",
@@ -210,6 +216,7 @@ class WebViewProxySecurityTest {
                 dns = privateDns,
             )
             assertTrue("Expected $method to RFC1918 to be blocked", privateRes is WebViewInterceptResult.Blocked)
+            assertTrue((privateRes as WebViewInterceptResult.Blocked).stopNavigation)
 
             val errorRes = WebViewRequestProxy.intercept(
                 url = "https://unreachable.example/api",
@@ -217,17 +224,218 @@ class WebViewProxySecurityTest {
                 dns = failingDns,
             )
             assertTrue("Expected $method to fail closed on DNS error", errorRes is WebViewInterceptResult.Blocked)
+            assertTrue((errorRes as WebViewInterceptResult.Blocked).stopNavigation)
 
-            val publicRes = WebViewRequestProxy.intercept(
+            val publicSubresourceRes = WebViewRequestProxy.intercept(
                 url = "https://public.example/api",
                 method = method,
+                isForMainFrame = false,
                 dns = publicDns,
             )
-            assertEquals(
-                "Expected validated public $method to proceed natively",
-                WebViewInterceptResult.AllowNative,
-                publicRes,
+            assertTrue(
+                "Expected default (sniffer) mode to block $method even for public host",
+                publicSubresourceRes is WebViewInterceptResult.Blocked,
             )
+            assertFalse(
+                "Subresource non-GET block should not abort main-frame navigation",
+                (publicSubresourceRes as WebViewInterceptResult.Blocked).stopNavigation,
+            )
+
+            val publicMainFrameRes = WebViewRequestProxy.intercept(
+                url = "https://public.example/api",
+                method = method,
+                isForMainFrame = true,
+                dns = publicDns,
+            )
+            assertTrue(publicMainFrameRes is WebViewInterceptResult.Blocked)
+            assertTrue((publicMainFrameRes as WebViewInterceptResult.Blocked).stopNavigation)
+        }
+
+        // First lookup returns public IP, second would return 127.0.0.1: default mode must still block.
+        val rebindPostRes = WebViewRequestProxy.intercept(
+            url = "https://rebind-post.example/api",
+            method = "POST",
+            isForMainFrame = false,
+            dns = rebindingDns,
+        )
+        assertTrue(
+            "Expected rebinding POST to be blocked in default mode",
+            rebindPostRes is WebViewInterceptResult.Blocked,
+        )
+    }
+
+    @Test
+    fun interactiveNonGetPolicyAllowsOnlyAllowlistedPlatformOriginsAndStillFailsClosedOnNonPublicDns() {
+        val publicDns = fakeDns { listOf(publicV4) }
+        val loopbackDns = fakeDns { listOf(loopbackV4) }
+        val failingDns = fakeDns { throw UnknownHostException("dns unavailable") }
+
+        val douyinPolicy = WebViewRequestProxy.interactiveNonGetPolicyFor("https://www.douyin.com/video/7123456789012345678")
+        assertTrue(douyinPolicy is NonGetRequestPolicy.AllowNativeForHosts)
+        assertEquals(
+            WebViewInterceptResult.AllowNative,
+            WebViewRequestProxy.intercept(
+                url = "https://sso.douyin.com/login/submit",
+                method = "POST",
+                dns = publicDns,
+                nonGetPolicy = douyinPolicy,
+            ),
+        )
+        // Cross-origin or arbitrary third-party POST must be blocked even in interactive mode.
+        assertTrue(
+            WebViewRequestProxy.intercept(
+                url = "https://evil.example/exfil",
+                method = "POST",
+                dns = publicDns,
+                nonGetPolicy = douyinPolicy,
+            ) is WebViewInterceptResult.Blocked,
+        )
+        // Non-standard HTTPS port on an allowlisted host must be blocked.
+        assertTrue(
+            WebViewRequestProxy.intercept(
+                url = "https://www.douyin.com:8443/api",
+                method = "POST",
+                dns = publicDns,
+                nonGetPolicy = douyinPolicy,
+            ) is WebViewInterceptResult.Blocked,
+        )
+        // Allowlisted host resolving to loopback or failing DNS must still fail closed.
+        assertTrue(
+            WebViewRequestProxy.intercept(
+                url = "https://www.douyin.com/api",
+                method = "POST",
+                dns = loopbackDns,
+                nonGetPolicy = douyinPolicy,
+            ) is WebViewInterceptResult.Blocked,
+        )
+        assertTrue(
+            WebViewRequestProxy.intercept(
+                url = "https://www.douyin.com/api",
+                method = "POST",
+                dns = failingDns,
+                nonGetPolicy = douyinPolicy,
+            ) is WebViewInterceptResult.Blocked,
+        )
+
+        // X and Xianyu interactive policies allow their own login/API hosts.
+        val xPolicy = WebViewRequestProxy.interactiveNonGetPolicyFor("https://x.com/i/status/1234567890")
+        assertEquals(
+            WebViewInterceptResult.AllowNative,
+            WebViewRequestProxy.intercept(
+                url = "https://api.x.com/1.1/onboarding/task.json",
+                method = "POST",
+                dns = publicDns,
+                nonGetPolicy = xPolicy,
+            ),
+        )
+        val xianyuPolicy = WebViewRequestProxy.interactiveNonGetPolicyFor("https://h5.m.goofish.com/item?id=12345678")
+        assertEquals(
+            WebViewInterceptResult.AllowNative,
+            WebViewRequestProxy.intercept(
+                url = "https://login.taobao.com/newlogin/login.do",
+                method = "POST",
+                dns = publicDns,
+                nonGetPolicy = xianyuPolicy,
+            ),
+        )
+
+        // Arbitrary/untrusted initial URLs in interactive mode default to BlockAll.
+        val untrustedPolicy = WebViewRequestProxy.interactiveNonGetPolicyFor("https://untrusted.example/page")
+        assertEquals(NonGetRequestPolicy.BlockAll, untrustedPolicy)
+        assertTrue(
+            WebViewRequestProxy.intercept(
+                url = "https://untrusted.example/api",
+                method = "POST",
+                dns = publicDns,
+                nonGetPolicy = untrustedPolicy,
+            ) is WebViewInterceptResult.Blocked,
+        )
+    }
+
+    @Test
+    fun proxiedHtmlResponsesEnforceConnectSrcCspWithoutWeakeningUpstreamPolicy() {
+        val publicDns = fakeDns { listOf(publicV4) }
+
+        fun stubClient(contentType: String, extraHeaders: List<Pair<String, String>> = emptyList()): OkHttpClient {
+            return OkHttpClient.Builder()
+                .proxy(Proxy.NO_PROXY)
+                .dns(PublicOnlyDns(publicDns))
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .addInterceptor(PolicyRedirectInterceptor())
+                .addInterceptor { chain ->
+                    val builder = Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Type", contentType)
+                    for ((k, v) in extraHeaders) {
+                        builder.addHeader(k, v)
+                    }
+                    builder.body("<html><body>ok</body></html>".toResponseBody(contentType.toMediaType())).build()
+                }
+                .build()
+        }
+
+        // 1) text/html without upstream CSP gets connect-src https: injected.
+        val htmlRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/page",
+            method = "GET",
+            isForMainFrame = true,
+            client = stubClient("text/html; charset=utf-8"),
+            dns = publicDns,
+            cookieReader = { null },
+        ) as WebViewInterceptResult.Proxied
+        htmlRes.body.use {
+            val csp = htmlRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME]
+            assertEquals("connect-src https:", csp)
+            assertFalse(csp!!.contains("ws:", ignoreCase = true))
+            assertFalse(csp.contains("wss:", ignoreCase = true))
+        }
+
+        // 2) application/xhtml+xml also receives connect-src https:.
+        val xhtmlRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/page.xhtml",
+            method = "GET",
+            isForMainFrame = true,
+            client = stubClient("application/xhtml+xml; charset=utf-8"),
+            dns = publicDns,
+            cookieReader = { null },
+        ) as WebViewInterceptResult.Proxied
+        xhtmlRes.body.use {
+            assertEquals("connect-src https:", xhtmlRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME])
+        }
+
+        // 3) Existing upstream CSP (including lowercase header name) is preserved and intersected.
+        val mergedRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/strict",
+            method = "GET",
+            isForMainFrame = true,
+            client = stubClient(
+                "text/html; charset=utf-8",
+                listOf("content-security-policy" to "default-src 'self'; script-src 'nonce-abc'"),
+            ),
+            dns = publicDns,
+            cookieReader = { null },
+        ) as WebViewInterceptResult.Proxied
+        mergedRes.body.use {
+            val csp = mergedRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME]
+            assertEquals("default-src 'self'; script-src 'nonce-abc', connect-src https:", csp)
+            assertNull(mergedRes.responseHeaders["content-security-policy"])
+        }
+
+        // 4) Non-HTML responses do not have CSP injected.
+        val jsonRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/data.json",
+            method = "GET",
+            isForMainFrame = false,
+            client = stubClient("application/json"),
+            dns = publicDns,
+            cookieReader = { null },
+        ) as WebViewInterceptResult.Proxied
+        jsonRes.body.use {
+            assertNull(jsonRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME])
         }
     }
 

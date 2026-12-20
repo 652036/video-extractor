@@ -647,6 +647,7 @@ class WebViewSniffer internal constructor(
         )
         var webView: WebView? = null
         var scopedBridge: ScopedWebViewBridge? = null
+        var wsBlockScript: ScriptHandler? = null
         val xHandler = if (isX) Handler(Looper.getMainLooper()) else null
 
         return try {
@@ -682,6 +683,7 @@ class WebViewSniffer internal constructor(
                     onResume()
                 }
                 webView = wv
+                wsBlockScript = WebViewRequestProxy.installWebSocketBlocker(wv)
 
                 val pageTitle = AtomicReference<String?>(null)
                 val douyinShareReloaded = AtomicBoolean(false)
@@ -1032,6 +1034,7 @@ class WebViewSniffer internal constructor(
                             request = request,
                             client = activeClient,
                             dns = webViewDns ?: activeClient.dns,
+                            nonGetPolicy = NonGetRequestPolicy.BlockAll,
                         )
                         return when (result) {
                             is WebViewInterceptResult.Blocked -> {
@@ -1068,6 +1071,8 @@ class WebViewSniffer internal constructor(
                     coordinator.cancel()
                     xHandler?.removeCallbacksAndMessages(null)
                     deferred.cancel()
+                    runCatching { wsBlockScript?.remove() }
+                    wsBlockScript = null
                     scopedBridge?.detach(webView)
                     webView?.apply {
                         stopLoading()
