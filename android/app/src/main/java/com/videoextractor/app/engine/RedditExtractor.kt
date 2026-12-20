@@ -13,6 +13,7 @@ import org.json.JSONObject
  * Reddit public video extractor via Reddit's public post `.json` endpoint.
  */
 object RedditExtractor {
+    private const val MAX_JSON_BYTES = 1L * 1024 * 1024
 
     fun parseListingJson(rawJson: String, pageUrl: String): ExtractResult? {
         val postData = try {
@@ -129,7 +130,7 @@ object RedditExtractor {
             val hit = try {
                 client.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) null
-                    else parseListingJson(resp.body?.string().orEmpty(), url)
+                    else parseListingJson(HttpClients.readBoundedString(resp, MAX_JSON_BYTES), url)
                 }
             } catch (_: Exception) {
                 null

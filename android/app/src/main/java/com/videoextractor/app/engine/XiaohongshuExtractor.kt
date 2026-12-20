@@ -10,6 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 object XiaohongshuExtractor {
+    private const val MAX_HTML_BYTES = 2L * 1024 * 1024
     private val INITIAL_STATE_RE = Regex(
         """window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*;?\s*</script>""",
         RegexOption.DOT_MATCHES_ALL,
@@ -153,7 +154,7 @@ object XiaohongshuExtractor {
                 val requestedId = UrlUtils.xhsNoteIdOf(url)
                 val finalId = UrlUtils.xhsNoteIdOf(finalUrl)
                 if (requestedId != null && finalId != null && requestedId != finalId) return null
-                parseHtml(resp.body?.string().orEmpty(), if (requestedId != null) url else finalUrl)
+                parseHtml(HttpClients.readBoundedString(resp, MAX_HTML_BYTES), if (requestedId != null) url else finalUrl)
             }
         } catch (_: Exception) {
             null
