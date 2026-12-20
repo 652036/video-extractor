@@ -362,10 +362,16 @@ let imageController = null;
 let imageObjectUrl = "";
 let gallery = [];
 let currentImage = 0;
+let imageStatusSeq = 0;
 
 function clearImage() {
+  imageStatusSeq += 1;
   imageController?.abort();
   imageController = null;
+  $("imageStatus").textContent = "";
+  $("imageErrorBox").classList.remove("visible");
+  $("imageErrorActions").hidden = true;
+  $("imageError").textContent = "";
   $("imageView").hidden = true;
   $("imageView").removeAttribute("src");
   $("imageSave").hidden = true;
@@ -374,8 +380,52 @@ function clearImage() {
   imageObjectUrl = "";
 }
 
-async function showImage(index) {
+function showImageError(message, focusTargetId) {
+  imageStatusSeq += 1;
+  $("imageStatus").textContent = "";
+  $("imageErrorBox").classList.add("visible");
+  $("imageErrorActions").hidden = false;
+  setLiveText($("imageError"), message);
+  const galleryEl = $("gallery");
+  const active = document.activeElement;
+  const focusInsideGallery =
+    galleryEl && !galleryEl.hidden && active && galleryEl.contains(active);
+  const target = $(focusTargetId || "imageRetry");
+  if (target && focusInsideGallery) target.focus();
+}
+
+function formatImageError(status, detail) {
+  if (status === 404) {
+    return {
+      message: detail || "图片不存在或已过期，请重新提取",
+      focusTarget: "imageReparse",
+    };
+  }
+  if (status === 429) {
+    return {
+      message: detail || "当前图片请求较多，请稍后重试",
+      focusTarget: "imageRetry",
+    };
+  }
+  if (status === 502) {
+    return {
+      message: detail || "上游图片加载失败，可重试加载或重新提取",
+      focusTarget: "imageRetry",
+    };
+  }
+  return {
+    message: detail || `加载失败（HTTP ${status}）`,
+    focusTarget: "imageRetry",
+  };
+}
+
+async function showImage(index, options = {}) {
   if (!gallery[index]) return;
+  const errorActions = $("imageErrorActions");
+  const active = document.activeElement;
+  if (errorActions && active && errorActions.contains(active)) {
+    $("galleryTitle").focus();
+  }
   clearImage();
   currentImage = index;
   const controller = new AbortController();
@@ -384,12 +434,30 @@ async function showImage(index) {
   $("imagePrev").setAttribute("aria-disabled", String(index === 0));
   $("imageNext").setAttribute("aria-disabled", String(index + 1 === gallery.length));
   const status = $("imageStatus");
-  status.textContent = `${label} · 加载中…`;
+  const loadingText = `${label} · 加载中…`;
+  if (options.deferStatus) {
+    const seq = ++imageStatusSeq;
+    requestAnimationFrame(() => {
+      if (seq !== imageStatusSeq || $("gallery").hidden) return;
+      setLiveText(status, loadingText);
+    });
+  } else {
+    imageStatusSeq += 1;
+    setLiveText(status, loadingText);
+  }
   try {
     const response = await fetch(gallery[index].download_url, { signal: controller.signal });
     if (!response.ok) {
-      const error = await response.json();
-      if (!controller.signal.aborted) status.textContent = `${label} · ${error.detail || "加载失败"}`;
+      let data = null;
+      try {
+        data = await response.json();
+      } catch {
+        data = null;
+      }
+      if (controller.signal.aborted) return;
+      const detail = data && (data.detail || data.error);
+      const errInfo = formatImageError(response.status, detail);
+      showImageError(`${label} · ${errInfo.message}`, errInfo.focusTarget);
       return;
     }
     const blob = await response.blob();
@@ -407,14 +475,26 @@ async function showImage(index) {
     save.href = imageObjectUrl;
     save.download = `image-${String(index + 1).padStart(2, "0")}.${ext}`;
     save.hidden = false;
-    status.textContent = `${label} · ${ext.toUpperCase()} · ${fmtSize(blob.size)}`;
+    imageStatusSeq += 1;
+    setLiveText(status, `${label} · ${ext.toUpperCase()} · ${fmtSize(blob.size)}`);
   } catch {
-    if (!controller.signal.aborted) status.textContent = `${label} · 图片无法显示，请尝试其他图片或重新提取`;
+    if (!controller.signal.aborted) {
+      showImageError(`${label} · 图片无法显示，请重试加载或重新提取`, "imageRetry");
+    }
   }
 }
 
 $("imagePrev").onclick = () => showImage(currentImage - 1);
 $("imageNext").onclick = () => showImage(currentImage + 1);
+$("imageRetry").onclick = () => showImage(currentImage);
+$("imageReparse").onclick = () => {
+  if (!$("url").value.trim()) {
+    $("url").focus();
+    return;
+  }
+  $("parseImages").focus();
+  parseMedia("image");
+};
 $("parseImages").onclick = () => parseMedia("image");
 $("parseAudio").onclick = () => parseMedia("audio");
 $("parse").onclick = () => parseMedia("video");
@@ -577,11 +657,12 @@ async function parseMedia(mode) {
       gallery = data.images;
       const source = { direct: "图片直链", gallery: "图集", article: "正文图片", metadata: "页面分享图，可能仅为封面" };
       $("galleryTitle").textContent = source[data.source] || "图片";
+      $("imageStatus").textContent = "";
       $("gallery").hidden = false;
       $("imagePrev").hidden = $("imageNext").hidden = gallery.length < 2;
       $("galleryTitle").focus();
       announceStatus("ok", `找到 ${gallery.length} 张候选图片（${elapsed}s）`);
-      showImage(0);
+      showImage(0, { deferStatus: true });
       return;
     }
     if (audioMode) {

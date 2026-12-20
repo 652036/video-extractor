@@ -4,6 +4,7 @@ import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.PolicyRedirectInterceptor
 import com.videoextractor.app.core.PublicOnlyDns
 import com.videoextractor.app.core.UrlUtils
+import com.videoextractor.app.engine.NonGetRequestPolicy
 import com.videoextractor.app.engine.SniffHelper
 import com.videoextractor.app.engine.WebViewInterceptResult
 import com.videoextractor.app.engine.WebViewRequestProxy
@@ -189,11 +190,15 @@ class WebViewProxySecurityTest {
     }
 
     @Test
-    fun nonGetRequestsFailClosedWhenDnsRejectsOrErrorsAndAllowVerifiedPublicHosts() {
+    fun nonGetRequestsFailClosedByDefaultEvenForPublicOrRebindingHosts() {
         val loopbackDns = fakeDns { listOf(loopbackV4) }
         val privateDns = fakeDns { listOf(rfc1918V4) }
         val failingDns = fakeDns { throw UnknownHostException("dns unavailable") }
         val publicDns = fakeDns { listOf(publicV4) }
+        val rebindLookupCount = AtomicInteger(0)
+        val rebindingDns = fakeDns {
+            if (rebindLookupCount.incrementAndGet() == 1) listOf(publicV4) else listOf(loopbackV4)
+        }
 
         for (method in listOf("POST", "PUT", "DELETE", "PATCH")) {
             val loopbackRes = WebViewRequestProxy.intercept(
@@ -203,6 +208,7 @@ class WebViewProxySecurityTest {
             )
             assertTrue("Expected $method to loopback to be blocked", loopbackRes is WebViewInterceptResult.Blocked)
             assertEquals(UrlUtils.NON_PUBLIC_HOST_ERROR, (loopbackRes as WebViewInterceptResult.Blocked).reason)
+            assertTrue((loopbackRes).stopNavigation)
 
             val privateRes = WebViewRequestProxy.intercept(
                 url = "https://lan.example/api",
@@ -210,6 +216,7 @@ class WebViewProxySecurityTest {
                 dns = privateDns,
             )
             assertTrue("Expected $method to RFC1918 to be blocked", privateRes is WebViewInterceptResult.Blocked)
+            assertTrue((privateRes as WebViewInterceptResult.Blocked).stopNavigation)
 
             val errorRes = WebViewRequestProxy.intercept(
                 url = "https://unreachable.example/api",
@@ -217,17 +224,218 @@ class WebViewProxySecurityTest {
                 dns = failingDns,
             )
             assertTrue("Expected $method to fail closed on DNS error", errorRes is WebViewInterceptResult.Blocked)
+            assertTrue((errorRes as WebViewInterceptResult.Blocked).stopNavigation)
 
-            val publicRes = WebViewRequestProxy.intercept(
+            val publicSubresourceRes = WebViewRequestProxy.intercept(
                 url = "https://public.example/api",
                 method = method,
+                isForMainFrame = false,
                 dns = publicDns,
             )
-            assertEquals(
-                "Expected validated public $method to proceed natively",
-                WebViewInterceptResult.AllowNative,
-                publicRes,
+            assertTrue(
+                "Expected default (sniffer) mode to block $method even for public host",
+                publicSubresourceRes is WebViewInterceptResult.Blocked,
             )
+            assertFalse(
+                "Subresource non-GET block should not abort main-frame navigation",
+                (publicSubresourceRes as WebViewInterceptResult.Blocked).stopNavigation,
+            )
+
+            val publicMainFrameRes = WebViewRequestProxy.intercept(
+                url = "https://public.example/api",
+                method = method,
+                isForMainFrame = true,
+                dns = publicDns,
+            )
+            assertTrue(publicMainFrameRes is WebViewInterceptResult.Blocked)
+            assertTrue((publicMainFrameRes as WebViewInterceptResult.Blocked).stopNavigation)
+        }
+
+        // First lookup returns public IP, second would return 127.0.0.1: default mode must still block.
+        val rebindPostRes = WebViewRequestProxy.intercept(
+            url = "https://rebind-post.example/api",
+            method = "POST",
+            isForMainFrame = false,
+            dns = rebindingDns,
+        )
+        assertTrue(
+            "Expected rebinding POST to be blocked in default mode",
+            rebindPostRes is WebViewInterceptResult.Blocked,
+        )
+    }
+
+    @Test
+    fun interactiveNonGetPolicyAllowsOnlyAllowlistedPlatformOriginsAndStillFailsClosedOnNonPublicDns() {
+        val publicDns = fakeDns { listOf(publicV4) }
+        val loopbackDns = fakeDns { listOf(loopbackV4) }
+        val failingDns = fakeDns { throw UnknownHostException("dns unavailable") }
+
+        val douyinPolicy = WebViewRequestProxy.interactiveNonGetPolicyFor("https://www.douyin.com/video/7123456789012345678")
+        assertTrue(douyinPolicy is NonGetRequestPolicy.AllowNativeForHosts)
+        assertEquals(
+            WebViewInterceptResult.AllowNative,
+            WebViewRequestProxy.intercept(
+                url = "https://sso.douyin.com/login/submit",
+                method = "POST",
+                dns = publicDns,
+                nonGetPolicy = douyinPolicy,
+            ),
+        )
+        // Cross-origin or arbitrary third-party POST must be blocked even in interactive mode.
+        assertTrue(
+            WebViewRequestProxy.intercept(
+                url = "https://evil.example/exfil",
+                method = "POST",
+                dns = publicDns,
+                nonGetPolicy = douyinPolicy,
+            ) is WebViewInterceptResult.Blocked,
+        )
+        // Non-standard HTTPS port on an allowlisted host must be blocked.
+        assertTrue(
+            WebViewRequestProxy.intercept(
+                url = "https://www.douyin.com:8443/api",
+                method = "POST",
+                dns = publicDns,
+                nonGetPolicy = douyinPolicy,
+            ) is WebViewInterceptResult.Blocked,
+        )
+        // Allowlisted host resolving to loopback or failing DNS must still fail closed.
+        assertTrue(
+            WebViewRequestProxy.intercept(
+                url = "https://www.douyin.com/api",
+                method = "POST",
+                dns = loopbackDns,
+                nonGetPolicy = douyinPolicy,
+            ) is WebViewInterceptResult.Blocked,
+        )
+        assertTrue(
+            WebViewRequestProxy.intercept(
+                url = "https://www.douyin.com/api",
+                method = "POST",
+                dns = failingDns,
+                nonGetPolicy = douyinPolicy,
+            ) is WebViewInterceptResult.Blocked,
+        )
+
+        // X and Xianyu interactive policies allow their own login/API hosts.
+        val xPolicy = WebViewRequestProxy.interactiveNonGetPolicyFor("https://x.com/i/status/1234567890")
+        assertEquals(
+            WebViewInterceptResult.AllowNative,
+            WebViewRequestProxy.intercept(
+                url = "https://api.x.com/1.1/onboarding/task.json",
+                method = "POST",
+                dns = publicDns,
+                nonGetPolicy = xPolicy,
+            ),
+        )
+        val xianyuPolicy = WebViewRequestProxy.interactiveNonGetPolicyFor("https://h5.m.goofish.com/item?id=12345678")
+        assertEquals(
+            WebViewInterceptResult.AllowNative,
+            WebViewRequestProxy.intercept(
+                url = "https://login.taobao.com/newlogin/login.do",
+                method = "POST",
+                dns = publicDns,
+                nonGetPolicy = xianyuPolicy,
+            ),
+        )
+
+        // Arbitrary/untrusted initial URLs in interactive mode default to BlockAll.
+        val untrustedPolicy = WebViewRequestProxy.interactiveNonGetPolicyFor("https://untrusted.example/page")
+        assertEquals(NonGetRequestPolicy.BlockAll, untrustedPolicy)
+        assertTrue(
+            WebViewRequestProxy.intercept(
+                url = "https://untrusted.example/api",
+                method = "POST",
+                dns = publicDns,
+                nonGetPolicy = untrustedPolicy,
+            ) is WebViewInterceptResult.Blocked,
+        )
+    }
+
+    @Test
+    fun proxiedHtmlResponsesEnforceConnectSrcCspWithoutWeakeningUpstreamPolicy() {
+        val publicDns = fakeDns { listOf(publicV4) }
+
+        fun stubClient(contentType: String, extraHeaders: List<Pair<String, String>> = emptyList()): OkHttpClient {
+            return OkHttpClient.Builder()
+                .proxy(Proxy.NO_PROXY)
+                .dns(PublicOnlyDns(publicDns))
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .addInterceptor(PolicyRedirectInterceptor())
+                .addInterceptor { chain ->
+                    val builder = Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .header("Content-Type", contentType)
+                    for ((k, v) in extraHeaders) {
+                        builder.addHeader(k, v)
+                    }
+                    builder.body("<html><body>ok</body></html>".toResponseBody(contentType.toMediaType())).build()
+                }
+                .build()
+        }
+
+        // 1) text/html without upstream CSP gets connect-src https: injected.
+        val htmlRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/page",
+            method = "GET",
+            isForMainFrame = true,
+            client = stubClient("text/html; charset=utf-8"),
+            dns = publicDns,
+            cookieReader = { null },
+        ) as WebViewInterceptResult.Proxied
+        htmlRes.body.use {
+            val csp = htmlRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME]
+            assertEquals("connect-src https:", csp)
+            assertFalse(csp!!.contains("ws:", ignoreCase = true))
+            assertFalse(csp.contains("wss:", ignoreCase = true))
+        }
+
+        // 2) application/xhtml+xml also receives connect-src https:.
+        val xhtmlRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/page.xhtml",
+            method = "GET",
+            isForMainFrame = true,
+            client = stubClient("application/xhtml+xml; charset=utf-8"),
+            dns = publicDns,
+            cookieReader = { null },
+        ) as WebViewInterceptResult.Proxied
+        xhtmlRes.body.use {
+            assertEquals("connect-src https:", xhtmlRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME])
+        }
+
+        // 3) Existing upstream CSP (including lowercase header name) is preserved and intersected.
+        val mergedRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/strict",
+            method = "GET",
+            isForMainFrame = true,
+            client = stubClient(
+                "text/html; charset=utf-8",
+                listOf("content-security-policy" to "default-src 'self'; script-src 'nonce-abc'"),
+            ),
+            dns = publicDns,
+            cookieReader = { null },
+        ) as WebViewInterceptResult.Proxied
+        mergedRes.body.use {
+            val csp = mergedRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME]
+            assertEquals("default-src 'self'; script-src 'nonce-abc', connect-src https:", csp)
+            assertNull(mergedRes.responseHeaders["content-security-policy"])
+        }
+
+        // 4) Non-HTML responses do not have CSP injected.
+        val jsonRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/data.json",
+            method = "GET",
+            isForMainFrame = false,
+            client = stubClient("application/json"),
+            dns = publicDns,
+            cookieReader = { null },
+        ) as WebViewInterceptResult.Proxied
+        jsonRes.body.use {
+            assertNull(jsonRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME])
         }
     }
 
@@ -456,5 +664,191 @@ class WebViewProxySecurityTest {
             body.use { it.readBytes() }
         }
         assertTrue("Underlying response stream should be closed after hitting cap", sourceClosed.get())
+    }
+
+    @Test
+    fun inspectHlsMediaPlaylistPeeksNonDestructivelyAndPropagatesClose() {
+        val publicDns = fakeDns { listOf(publicV4) }
+        val longMediaPlaylist = buildString {
+            append("#EXTM3U\n")
+            append("#EXT-X-VERSION:3\n")
+            append("#EXT-X-TARGETDURATION:6\n")
+            repeat(300) { idx ->
+                append("#EXTINF:6.0,\n")
+                append("segment_").append(idx.toString().padStart(4, '0')).append(".ts\n")
+            }
+            append("#EXT-X-ENDLIST\n")
+        }
+        assertTrue("Test playlist should exceed 4096-byte peek window", longMediaPlaylist.toByteArray().size > 4096)
+
+        val masterPlaylist = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720
+            720p/video.m3u8
+        """.trimIndent() + "\n"
+
+        fun proxiedFromBytes(
+            url: String,
+            payload: ByteArray,
+            contentType: String,
+            statusCode: Int = 200,
+            sourceClosed: AtomicBoolean = AtomicBoolean(false),
+            bytesReadFromSource: AtomicInteger = AtomicInteger(0),
+        ): WebViewInterceptResult.Proxied {
+            val client = OkHttpClient.Builder()
+                .proxy(Proxy.NO_PROXY)
+                .dns(PublicOnlyDns(publicDns))
+                .addInterceptor { chain ->
+                    var offset = 0
+                    val source = object : Source {
+                        override fun read(sink: Buffer, byteCount: Long): Long {
+                            if (offset >= payload.size) return -1L
+                            val n = minOf(byteCount, 512L, (payload.size - offset).toLong()).toInt()
+                            sink.write(payload, offset, n)
+                            offset += n
+                            bytesReadFromSource.addAndGet(n)
+                            return n.toLong()
+                        }
+                        override fun timeout(): Timeout = Timeout.NONE
+                        override fun close() {
+                            sourceClosed.set(true)
+                        }
+                    }
+                    val body = object : okhttp3.ResponseBody() {
+                        override fun contentType() = contentType.toMediaType()
+                        override fun contentLength(): Long = -1L
+                        override fun source(): BufferedSource = source.buffer()
+                    }
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(statusCode)
+                        .message(if (statusCode == 200) "OK" else "Not Found")
+                        .header("Content-Type", contentType)
+                        .body(body)
+                        .build()
+                }
+                .build()
+            val result = WebViewRequestProxy.intercept(
+                url = url,
+                method = "GET",
+                client = client,
+                dns = publicDns,
+                cookieReader = { null },
+            )
+            assertTrue(result is WebViewInterceptResult.Proxied)
+            return result as WebViewInterceptResult.Proxied
+        }
+
+        // 1) Long HLS media sub-playlist: detects media playlist, preserves full bytes, closes source on EOF.
+        val fullClosed = AtomicBoolean(false)
+        val mediaProxied = proxiedFromBytes(
+            url = "https://public.example/video/720p.m3u8",
+            payload = longMediaPlaylist.toByteArray(),
+            contentType = "application/vnd.apple.mpegurl",
+            sourceClosed = fullClosed,
+        )
+        val (wrappedMedia, isMedia) = mediaProxied.inspectHlsMediaPlaylist("https://public.example/video/720p.m3u8")
+        assertTrue(isMedia)
+        assertFalse("Long playlist stream should remain open until WebView finishes or closes", fullClosed.get())
+        val drained = wrappedMedia.body.use { it.readBytes().decodeToString() }
+        assertEquals(longMediaPlaylist, drained)
+        assertTrue("Draining wrapped stream must close underlying OkHttp source", fullClosed.get())
+
+        // 2) Early close before draining remainder still propagates close() to BoundedCloseableInputStream / OkHttp.
+        val earlyClosed = AtomicBoolean(false)
+        val earlyProxied = proxiedFromBytes(
+            url = "https://public.example/manifest?id=1",
+            payload = longMediaPlaylist.toByteArray(),
+            contentType = "application/x-mpegurl",
+            sourceClosed = earlyClosed,
+        )
+        val (wrappedEarly, isEarlyMedia) = earlyProxied.inspectHlsMediaPlaylist("https://public.example/manifest?id=1")
+        assertTrue("MPEGURL MIME type should trigger peek even without .m3u8 extension", isEarlyMedia)
+        assertFalse(earlyClosed.get())
+        val firstChunk = ByteArray(16)
+        assertEquals(16, wrappedEarly.body.read(firstChunk))
+        assertEquals("#EXTM3U\n#EXT-X-V", firstChunk.decodeToString())
+        wrappedEarly.body.close()
+        assertTrue("Closing wrapped stream early must release underlying OkHttp response", earlyClosed.get())
+
+        // 3) HLS master playlist: returns false and preserves full body.
+        val masterClosed = AtomicBoolean(false)
+        val masterProxied = proxiedFromBytes(
+            url = "https://public.example/video/master.m3u8",
+            payload = masterPlaylist.toByteArray(),
+            contentType = "text/plain",
+            sourceClosed = masterClosed,
+        )
+        val (wrappedMaster, isMasterMedia) = masterProxied.inspectHlsMediaPlaylist("https://public.example/video/master.m3u8")
+        assertFalse(isMasterMedia)
+        assertEquals(masterPlaylist, wrappedMaster.body.use { it.readBytes().decodeToString() })
+        assertTrue(masterClosed.get())
+
+        // 4) Non-2xx and non-HLS responses skip peeking without reading from the underlying source.
+        val non2xxRead = AtomicInteger(0)
+        val non2xxProxied = proxiedFromBytes(
+            url = "https://public.example/missing.m3u8",
+            payload = longMediaPlaylist.toByteArray(),
+            contentType = "application/vnd.apple.mpegurl",
+            statusCode = 404,
+            bytesReadFromSource = non2xxRead,
+        )
+        val (non2xxWrapped, non2xxIsMedia) = non2xxProxied.inspectHlsMediaPlaylist("https://public.example/missing.m3u8")
+        assertFalse(non2xxIsMedia)
+        assertEquals(0, non2xxRead.get())
+        non2xxWrapped.body.close()
+
+        val mp4Read = AtomicInteger(0)
+        val mp4Proxied = proxiedFromBytes(
+            url = "https://public.example/video.mp4",
+            payload = ByteArray(64) { 1 },
+            contentType = "video/mp4",
+            bytesReadFromSource = mp4Read,
+        )
+        val (mp4Wrapped, mp4IsMedia) = mp4Proxied.inspectHlsMediaPlaylist("https://public.example/video.mp4")
+        assertFalse(mp4IsMedia)
+        assertEquals(0, mp4Read.get())
+        mp4Wrapped.body.close()
+
+        // 5) Read failure during peek returns false without throwing.
+        val failingClosed = AtomicBoolean(false)
+        val failingClient = OkHttpClient.Builder()
+            .proxy(Proxy.NO_PROXY)
+            .dns(PublicOnlyDns(publicDns))
+            .addInterceptor { chain ->
+                val failingSource = object : Source {
+                    override fun read(sink: Buffer, byteCount: Long): Long = throw IOException("boom")
+                    override fun timeout(): Timeout = Timeout.NONE
+                    override fun close() {
+                        failingClosed.set(true)
+                    }
+                }
+                val body = object : okhttp3.ResponseBody() {
+                    override fun contentType() = "application/vnd.apple.mpegurl".toMediaType()
+                    override fun contentLength(): Long = -1L
+                    override fun source(): BufferedSource = failingSource.buffer()
+                }
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", "application/vnd.apple.mpegurl")
+                    .body(body)
+                    .build()
+            }
+            .build()
+        val failingRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/broken.m3u8",
+            method = "GET",
+            client = failingClient,
+            dns = publicDns,
+            cookieReader = { null },
+        ) as WebViewInterceptResult.Proxied
+        val (failingWrapped, failingIsMedia) = failingRes.inspectHlsMediaPlaylist("https://public.example/broken.m3u8")
+        assertFalse(failingIsMedia)
+        failingWrapped.body.close()
+        assertTrue(failingClosed.get())
     }
 }

@@ -91,7 +91,10 @@ button[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
 .result-header #info,
 .preview-hint,
 .dl-status,
-.dl-error-text {
+.dl-error-text,
+#galleryTitle,
+#imageStatus,
+#imageError {
   overflow-wrap: break-word;
   overflow-wrap: anywhere;
 }
@@ -197,6 +200,7 @@ footer { margin-top: 8px; }
 .audio-preview-wrap { margin: 12px 0; }
 audio#audioPreview { width: 100%; max-width: 100%; }
 #galleryTitle { margin: 0; font-size: 18px; }
+#imageErrorBox.visible { margin-bottom: 12px; }
 #imageView {
   display: block; max-width: 100%; max-height: 60vh; object-fit: contain;
   margin: 0 auto 16px; border-radius: 12px;

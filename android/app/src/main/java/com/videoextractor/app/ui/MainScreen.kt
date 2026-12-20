@@ -356,7 +356,27 @@ internal fun MainScreenContent(
     onOpenInteractiveBrowser: (String) -> Unit = {},
 ) {
     var actionsExpanded by remember { mutableStateOf(false) }
+    val urlFieldFocusRequester = remember { FocusRequester() }
+    var clearAnnouncement by remember { mutableStateOf("") }
     val colors = MaterialTheme.colorScheme
+
+    LaunchedEffect(
+        state.inputText,
+        state.isParsing,
+        state.result,
+        state.downloadState,
+        state.snackbarMessage,
+    ) {
+        if (
+            state.inputText.isNotEmpty() ||
+            state.isParsing ||
+            state.result != null ||
+            state.downloadState is DownloadState.Downloading ||
+            !state.snackbarMessage.isNullOrBlank()
+        ) {
+            clearAnnouncement = ""
+        }
+    }
     Scaffold(
         modifier = if (BuildConfig.ALLOW_LOOPBACK_FIXTURES) {
             Modifier.semantics { testTagsAsResourceId = true }
@@ -424,7 +444,10 @@ internal fun MainScreenContent(
             Spacer(modifier = Modifier.height(20.dp))
             LabeledOutlinedTextField(
                 value = state.inputText,
-                onValueChange = onInputChanged,
+                onValueChange = {
+                    clearAnnouncement = ""
+                    onInputChanged(it)
+                },
                 label = "视频、图片链接或分享口令",
                 placeholder = "粘贴分享口令或链接",
                 modifier = Modifier.fillMaxWidth(),
@@ -434,13 +457,21 @@ internal fun MainScreenContent(
                 },
                 trailingIcon = if (state.inputText.isNotEmpty() || state.result != null) {
                     {
-                        IconButton(onClick = onClearInput) {
+                        IconButton(
+                            onClick = {
+                                val wasDownloading = state.downloadState is DownloadState.Downloading
+                                onClearInput()
+                                clearAnnouncement = if (wasDownloading) "" else "已清空链接"
+                                runCatching { urlFieldFocusRequester.requestFocus() }
+                            },
+                        ) {
                             Icon(Icons.Default.Close, contentDescription = "清空", tint = colors.onSurface)
                         }
                     }
                 } else {
                     null
                 },
+                textFieldModifier = Modifier.focusRequester(urlFieldFocusRequester),
             )
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -450,7 +481,10 @@ internal fun MainScreenContent(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 TextButton(
-                    onClick = onPasteFromClipboard,
+                    onClick = {
+                        clearAnnouncement = ""
+                        onPasteFromClipboard()
+                    },
                     colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurfaceVariant),
                 ) {
                     Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(20.dp))
@@ -473,7 +507,10 @@ internal fun MainScreenContent(
                     text = "提取视频",
                     isLoading = state.isParsing,
                     loadingStateDescription = "正在解析视频链接",
-                    onClick = onStartExtract,
+                    onClick = {
+                        clearAnnouncement = ""
+                        onStartExtract()
+                    },
                     border = BorderStroke(1.25.dp, colors.primary),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color.Transparent,
@@ -489,7 +526,8 @@ internal fun MainScreenContent(
                     is ExtractResult.Success -> "提取成功，${res.video.platform}，${res.video.title}"
                     is ExtractResult.NeedsAuth -> "${res.platform} 需要登录或风控验证，${res.message}"
                     is ExtractResult.NoVideo -> "未发现视频内容，${res.message}"
-                    else -> ""
+                    is ExtractResult.Blocked, is ExtractResult.Failure -> ""
+                    null -> if (state.snackbarMessage.isNullOrBlank()) clearAnnouncement else ""
                 }
             }
             val assertiveAnnouncement = if (!state.isParsing) {
@@ -743,29 +781,37 @@ internal fun ResultSuccessCard(
             Text(text = reason, color = colors.onSurfaceVariant, fontSize = 13.sp)
             Spacer(modifier = Modifier.height(8.dp))
         }
-        if (downloadState is DownloadState.Downloading) {
-            OutlinedButton(
-                onClick = onCancelDownload,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.error),
-            ) {
-                Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(20.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text("取消下载", fontWeight = FontWeight.SemiBold)
-            }
-        } else {
-            OutlinedButton(
-                onClick = onDownload,
-                enabled = video.canDownload,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.25.dp, if (video.canDownload) colors.primary else colors.outlineVariant),
-            ) {
-                Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(20.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(if (video.canDownload) "保存到相册" else "当前资源仅供预览", fontWeight = FontWeight.SemiBold)
-            }
+        val isDownloading = downloadState is DownloadState.Downloading
+        OutlinedButton(
+            onClick = if (isDownloading) onCancelDownload else onDownload,
+            enabled = isDownloading || video.canDownload,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            colors = if (isDownloading) {
+                ButtonDefaults.outlinedButtonColors(contentColor = colors.error)
+            } else {
+                ButtonDefaults.outlinedButtonColors()
+            },
+            border = if (isDownloading) {
+                ButtonDefaults.outlinedButtonBorder(enabled = true)
+            } else {
+                BorderStroke(1.25.dp, if (video.canDownload) colors.primary else colors.outlineVariant)
+            },
+        ) {
+            Icon(
+                imageVector = if (isDownloading) Icons.Default.Close else Icons.Default.Download,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = when {
+                    isDownloading -> "取消下载"
+                    video.canDownload -> "保存到相册"
+                    else -> "当前资源仅供预览"
+                },
+                fontWeight = FontWeight.SemiBold,
+            )
         }
 
         DownloadStatusSection(

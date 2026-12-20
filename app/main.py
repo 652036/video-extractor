@@ -170,6 +170,7 @@ async def _lifespan(_app: FastAPI):
         await EXTRACT_PROCESS_WORK.close()
         await DOWNLOAD_PROCESS_WORK.close()
         await close_preview_client()
+        await images.close_client()
         _IMAGE_JOBS.close()
         await anyio.to_thread.run_sync(_AUDIO_JOBS.close)
         await anyio.to_thread.run_sync(STORE.close)
@@ -659,22 +660,31 @@ async def parse_images(request: Request, body: ImageBody):
         lease.release()
 
 
-class _ImageResponse(Response):
-    """Keep the transfer slot until the bounded image is handed to the client."""
+class _ImageStreamingResponse(ManagedStreamingResponse):
+    """Stream a validated spooled image while bounding total transfer duration."""
 
-    def __init__(self, data: bytes, mime: str, filename: str, lease: Lease):
-        super().__init__(data, media_type=mime, headers={
-            "Content-Disposition": f'attachment; filename="{filename}"',
-            "Cache-Control": "private, no-store",
-        })
-        self.lease = lease
+    async def __call__(self, scope, receive, send) -> None:
+        with anyio.fail_after(DOWNLOAD_RESPONSE_TIMEOUT):
+            await super().__call__(scope, receive, send)
 
-    async def __call__(self, scope, receive, send):
+
+async def _cleanup_spooled_image(image: images.SpooledImage, lease: Lease) -> None:
+    with anyio.CancelScope(shield=True):
         try:
-            with anyio.fail_after(DOWNLOAD_RESPONSE_TIMEOUT):
-                await super().__call__(scope, receive, send)
+            await image.aclose()
         finally:
-            self.lease.release()
+            lease.release()
+
+
+async def _stream_spooled_image(image: images.SpooledImage, lease: Lease):
+    try:
+        while True:
+            chunk = await image.aread_chunk(images.STREAM_CHUNK_BYTES)
+            if not chunk:
+                break
+            yield chunk
+    finally:
+        await _cleanup_spooled_image(image, lease)
 
 
 @app.get("/api/images", response_class=Response, responses={
@@ -693,15 +703,31 @@ async def get_image(
     lease = DOWNLOAD_TRANSFER_ADMISSION.try_acquire()
     if lease is None:
         raise HTTPException(429, "下载连接过多，请稍后重试")
+    spooled: images.SpooledImage | None = None
     try:
-        _, mime, data = await images.fetch(item.extra["urls"][index - 1])
-        filename = f"image-{index:02d}.{images.EXTENSIONS[mime]}"
-        return _ImageResponse(data, mime, filename, lease)
+        spooled = await images.fetch_spooled(item.extra["urls"][index - 1])
+        filename = f"image-{index:02d}.{images.EXTENSIONS[spooled.mime]}"
+        return _ImageStreamingResponse(
+            _stream_spooled_image(spooled, lease),
+            media_type=spooled.mime,
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "private, no-store",
+                "Content-Length": str(spooled.size),
+            },
+            background=BackgroundTask(_cleanup_spooled_image, spooled, lease),
+        )
     except (ValueError, OSError, httpx.HTTPError, httpx.InvalidURL, TimeoutError) as exc:
-        lease.release()
+        if spooled is not None:
+            await _cleanup_spooled_image(spooled, lease)
+        else:
+            lease.release()
         raise HTTPException(502, "图片无法读取、格式不符或超过 16 MiB") from exc
     except BaseException:
-        lease.release()
+        if spooled is not None:
+            await _cleanup_spooled_image(spooled, lease)
+        else:
+            lease.release()
         raise
 
 

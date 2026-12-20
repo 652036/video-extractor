@@ -133,27 +133,45 @@ def test_blocked_result_url_rejects_non_http_and_private_fields():
 
 
 def test_pinned_sync_backend_blocks_dns_rebinding_and_pins_validated_ip(monkeypatch):
+    # Verify policy_client selects _check_request_static for _PolicyHTTPTransport
+    # and falls back to _check_request for custom/mock transports.
+    with policy_client() as pinned_client:
+        assert pinned_client.event_hooks["request"][-1] is network._check_request_static
+    with policy_client(transport=httpx.MockTransport(lambda _req: httpx.Response(200))) as mock_client:
+        assert mock_client.event_hooks["request"][-1] is network._check_request
+
     calls = {"count": 0}
 
-    def rebinding_getaddrinfo(host, port, type=0):
+    def loopback_getaddrinfo(host, port, type=0):
         calls["count"] += 1
-        # First call (request hook) returns public IP; connect-time call rebinds to loopback.
-        ip = "93.184.216.34" if calls["count"] == 1 else "127.0.0.1"
+        return _fake_addrinfo(["127.0.0.1"], port)
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", loopback_getaddrinfo)
+    with policy_client(follow_redirects=True) as client:
+        for static_blocked in (
+            "http://127.0.0.1/canary",
+            "http://localhost/canary",
+            "https://www.netflix.com/title/1",
+        ):
+            with pytest.raises(BlockedUrlError):
+                client.get(static_blocked)
+        assert calls["count"] == 0
+
+        with pytest.raises(BlockedUrlError):
+            client.get("http://rebind.example/video.mp4")
+    # Pinned sync transport resolves DNS once at connect time instead of duplicating in the request hook.
+    assert calls["count"] == 1
+
+    # Verify connect_tcp connects directly to the validated IP and blocks DNS rebinding on subsequent connects.
+    connected_hosts: list[str] = []
+    rebind_calls = {"count": 0}
+
+    def rebinding_getaddrinfo(host, port, type=0):
+        rebind_calls["count"] += 1
+        ip = "93.184.216.34" if rebind_calls["count"] == 1 else "127.0.0.1"
         return _fake_addrinfo([ip], port)
 
     monkeypatch.setattr(network.socket, "getaddrinfo", rebinding_getaddrinfo)
-    with policy_client(follow_redirects=True) as client:
-        with pytest.raises(BlockedUrlError):
-            client.get("http://rebind.example/video.mp4")
-    assert calls["count"] == 2
-
-    # Verify connect_tcp connects directly to the validated IP, not the hostname.
-    connected_hosts: list[str] = []
-    monkeypatch.setattr(
-        network.socket,
-        "getaddrinfo",
-        lambda host, port, type=0: _fake_addrinfo(["93.184.216.34"], port),
-    )
 
     def fake_super_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
         connected_hosts.append(host)
@@ -163,6 +181,12 @@ def test_pinned_sync_backend_blocks_dns_rebinding_and_pins_validated_ip(monkeypa
     backend = _PinnedSyncBackend()
     backend.connect_tcp("cdn.example", 443)
     assert connected_hosts == ["93.184.216.34"]
+    assert rebind_calls["count"] == 1
+
+    with pytest.raises(BlockedUrlError):
+        backend.connect_tcp("cdn.example", 443)
+    assert connected_hosts == ["93.184.216.34"]
+    assert rebind_calls["count"] == 2
 
     with pytest.raises(BlockedUrlError):
         backend.connect_unix_socket("/tmp/test.sock")
@@ -673,13 +697,12 @@ def test_enforce_playwright_route_blocks_dns_rebinding_without_continue(monkeypa
     calls = {"count": 0}
     events: list[tuple[str, object]] = []
 
-    def rebinding_getaddrinfo(host, port, type=0):
+    def loopback_getaddrinfo(host, port, type=0):
         calls["count"] += 1
-        # Pre-flight validation + request hook see a public IP; TCP connect rebinds to loopback.
-        ip = "93.184.216.34" if calls["count"] <= 2 else "127.0.0.1"
-        return _fake_addrinfo([ip], port)
+        # Single connect-time DNS resolution in _PinnedSyncBackend.connect_tcp resolves to loopback.
+        return _fake_addrinfo(["127.0.0.1"], port)
 
-    monkeypatch.setattr(network.socket, "getaddrinfo", rebinding_getaddrinfo)
+    monkeypatch.setattr(network.socket, "getaddrinfo", loopback_getaddrinfo)
 
     class FakeRoute:
         def abort(self, reason=None):
@@ -693,7 +716,7 @@ def test_enforce_playwright_route_blocks_dns_rebinding_without_continue(monkeypa
 
     enforce_playwright_route(FakeRoute(), SimpleNamespace(url="http://rebind.example/video.mp4"))
     assert events == [("abort", "blockedbyclient")]
-    assert calls["count"] >= 3
+    assert calls["count"] == 1
 
 
 def test_configure_playwright_context_registers_http_and_blocks_websockets():
@@ -1642,12 +1665,13 @@ def test_ytdlp_fail_closed_handler_wiring_and_4xx_5xx_client_cleanup(monkeypatch
         with pytest.raises(HTTPError) as exc_info:
             ydl.urlopen("https://cdn.example/missing.mp4")
         assert "response_closed" in events
-        assert "client_closed" in events
+        assert "client_closed" not in events
         err_resp = exc_info.value.response
         assert err_resp.status == 404
         body = err_resp.read()
         assert len(body) == _MAX_ERROR_BODY_BYTES
         assert body == b"E" * _MAX_ERROR_BODY_BYTES
+    assert "client_closed" in events
 
     # 3. Confirm hls_prefer_native=True keeps normal HLS downloads on yt-dlp's native HlsFD (not FFmpegFD).
     from yt_dlp.downloader import get_suitable_downloader
@@ -1828,3 +1852,312 @@ def test_async_blocked_result_url_offloads_dns_and_parse_skips_duplicate_check(m
         assert dns_calls == ["page.example"]
 
     asyncio.run(scenario())
+
+
+def _start_keepalive_loopback_server():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            seen_cookie = self.headers.get("Cookie", "")
+            if self.path == "/redirect-loopback":
+                port = self.server.server_address[1]
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{port}/seg/blocked")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path == "/redirect-private-dns":
+                port = self.server.server_address[1]
+                self.send_response(302)
+                self.send_header("Location", f"http://private-hop.example:{port}/seg/blocked")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if self.path == "/redirect-cookie":
+                self.send_response(302)
+                self.send_header("Location", "/redirect-final")
+                self.send_header("Set-Cookie", "hop_tok=from-redirect; Path=/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = f"OK:{self.path}".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("X-Seen-Cookie", seen_cookie)
+            if self.path.startswith("/asset/"):
+                tag = self.path.rsplit("/", 1)[-1]
+                self.send_header("Set-Cookie", f"leaked=asset-{tag}; Path=/")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def test_ytdlp_policy_handler_pools_client_reuses_tcp_and_isolates_cookiejars(monkeypatch):
+    from http.cookiejar import Cookie
+    from app.engines import ytdlp as ytdlp_mod
+    from app.engines.ytdlp import _install_policy_request_handler, _ydl_opts
+    import yt_dlp
+    from yt_dlp.cookies import YoutubeDLCookieJar
+    from yt_dlp.networking.common import Request
+    from yt_dlp.networking.exceptions import RequestError
+
+    server, thread = _start_keepalive_loopback_server()
+    port = server.server_address[1]
+    orig_getaddrinfo = socket.getaddrinfo
+    orig_connect_tcp = httpcore.SyncBackend.connect_tcp
+    orig_policy_client = ytdlp_mod.policy_client
+
+    hostname_dns_calls: list[str] = []
+    tcp_connects: list[tuple[str, int]] = []
+    created_clients: list[httpx.Client] = []
+    closed_clients: list[httpx.Client] = []
+    seen_timeouts: list[object] = []
+
+    def fake_getaddrinfo(host, p, *args, **kwargs):
+        if host == "public-cdn.example":
+            hostname_dns_calls.append(host)
+            return _fake_addrinfo(["93.184.216.34"], p)
+        if host == "private-hop.example":
+            hostname_dns_calls.append(host)
+            return _fake_addrinfo(["10.0.0.5"], p)
+        return orig_getaddrinfo(host, p, *args, **kwargs)
+
+    def fake_connect_tcp(self, host, p, timeout=None, local_address=None, socket_options=None):
+        if host == "93.184.216.34":
+            tcp_connects.append((host, p))
+            return orig_connect_tcp(
+                self, "127.0.0.1", p, timeout=timeout, local_address=local_address, socket_options=socket_options
+            )
+        return orig_connect_tcp(
+            self, host, p, timeout=timeout, local_address=local_address, socket_options=socket_options
+        )
+
+    def tracking_policy_client(**kwargs):
+        client = orig_policy_client(**kwargs)
+        created_clients.append(client)
+        orig_close = client.close
+        orig_build = client.build_request
+
+        def tracked_close():
+            closed_clients.append(client)
+            orig_close()
+
+        def tracked_build(*a, **kw):
+            seen_timeouts.append(kw.get("timeout"))
+            return orig_build(*a, **kw)
+
+        client.close = tracked_close
+        client.build_request = tracked_build
+        return client
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", fake_connect_tcp)
+    monkeypatch.setattr(ytdlp_mod, "policy_client", tracking_policy_client)
+
+    try:
+        with yt_dlp.YoutubeDL(_ydl_opts("https://www.youtube.com/watch?v=dQw4w9WgXcQ")) as ydl:
+            _install_policy_request_handler(ydl)
+            for i in range(10):
+                resp = ydl.urlopen(f"http://public-cdn.example:{port}/seg/{i}")
+                try:
+                    assert resp.read() == f"OK:/seg/{i}".encode("utf-8")
+                finally:
+                    resp.close()
+
+            assert len(created_clients) == 1
+            assert len(tcp_connects) == 1
+            assert hostname_dns_calls == ["public-cdn.example"]
+            assert closed_clients == []
+
+            # Loopback redirect is blocked statically with zero extra DNS lookups.
+            with pytest.raises(RequestError):
+                ydl.urlopen(f"http://public-cdn.example:{port}/redirect-loopback")
+            assert hostname_dns_calls == ["public-cdn.example"]
+
+            # Private DNS redirect target is blocked at connect time.
+            with pytest.raises(RequestError):
+                ydl.urlopen(f"http://public-cdn.example:{port}/redirect-private-dns")
+            assert hostname_dns_calls == ["public-cdn.example", "private-hop.example"]
+
+            # Distinct cookiejar gets an isolated pooled client and per-request timeout is forwarded.
+            alt_jar = YoutubeDLCookieJar()
+            alt_jar.set_cookie(
+                Cookie(
+                    version=0,
+                    name="sid",
+                    value="alt-only",
+                    port=None,
+                    port_specified=False,
+                    domain="public-cdn.example",
+                    domain_specified=False,
+                    domain_initial_dot=False,
+                    path="/",
+                    path_specified=True,
+                    secure=False,
+                    expires=None,
+                    discard=True,
+                    comment=None,
+                    comment_url=None,
+                    rest={},
+                )
+            )
+            alt_resp = ydl.urlopen(
+                Request(
+                    f"http://public-cdn.example:{port}/seg/alt",
+                    extensions={"cookiejar": alt_jar, "timeout": 4.25},
+                )
+            )
+            try:
+                assert alt_resp.headers.get("X-Seen-Cookie") == "sid=alt-only"
+                assert alt_resp.read() == b"OK:/seg/alt"
+            finally:
+                alt_resp.close()
+            assert len(created_clients) == 2
+            assert 4.25 in seen_timeouts
+
+            # Default cookiejar request must not see alt_jar's cookies.
+            default_resp = ydl.urlopen(f"http://public-cdn.example:{port}/seg/default")
+            try:
+                assert default_resp.headers.get("X-Seen-Cookie") == ""
+            finally:
+                default_resp.close()
+            assert closed_clients == []
+
+        # Exiting YoutubeDL closes every pooled client.
+        assert len(closed_clients) == 2
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
+
+
+def test_playwright_context_pools_client_reuses_tcp_isolates_cookies_and_closes(monkeypatch):
+    server, thread = _start_keepalive_loopback_server()
+    port = server.server_address[1]
+    orig_getaddrinfo = socket.getaddrinfo
+    orig_connect_tcp = httpcore.SyncBackend.connect_tcp
+    orig_policy_client = network.policy_client
+
+    hostname_dns_calls: list[str] = []
+    tcp_connects: list[tuple[str, int]] = []
+    created_clients: list[httpx.Client] = []
+    closed_clients: list[httpx.Client] = []
+
+    def fake_getaddrinfo(host, p, *args, **kwargs):
+        if host == "pw-cdn.example":
+            hostname_dns_calls.append(host)
+            return _fake_addrinfo(["93.184.216.34"], p)
+        return orig_getaddrinfo(host, p, *args, **kwargs)
+
+    def fake_connect_tcp(self, host, p, timeout=None, local_address=None, socket_options=None):
+        if host == "93.184.216.34":
+            tcp_connects.append((host, p))
+            return orig_connect_tcp(
+                self, "127.0.0.1", p, timeout=timeout, local_address=local_address, socket_options=socket_options
+            )
+        return orig_connect_tcp(
+            self, host, p, timeout=timeout, local_address=local_address, socket_options=socket_options
+        )
+
+    def tracking_policy_client(**kwargs):
+        client = orig_policy_client(**kwargs)
+        created_clients.append(client)
+        orig_close = client.close
+
+        def tracked_close():
+            closed_clients.append(client)
+            orig_close()
+
+        client.close = tracked_close
+        return client
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(httpcore.SyncBackend, "connect_tcp", fake_connect_tcp)
+    monkeypatch.setattr(network, "policy_client", tracking_policy_client)
+
+    route_handler = None
+    close_listeners: list[object] = []
+
+    class FakeContext:
+        def route(self, pattern, handler):
+            nonlocal route_handler
+            assert pattern == "**/*"
+            route_handler = handler
+
+        def route_web_socket(self, pattern, handler):
+            assert pattern == "**/*"
+            assert handler is enforce_playwright_websocket
+
+        def on(self, event, callback):
+            if event == "close":
+                close_listeners.append(callback)
+
+        def cookies(self, urls):
+            return [{"name": "ctx", "value": "base"}]
+
+        def close(self):
+            for cb in list(close_listeners):
+                cb(self)
+
+    def dispatch(path: str):
+        events: list[tuple[str, object]] = []
+        route = SimpleNamespace(
+            abort=lambda reason=None: events.append(("abort", reason)),
+            continue_=lambda: events.append(("continue", None)),
+            fulfill=lambda **kwargs: events.append(("fulfill", kwargs)),
+        )
+        req = SimpleNamespace(url=f"http://pw-cdn.example:{port}{path}", method="GET", headers={})
+        route_handler(route, req)
+        return events
+
+    try:
+        ctx = FakeContext()
+        configure_playwright_context(ctx)
+        assert len(created_clients) == 1
+        assert len(close_listeners) == 1
+
+        # 10 sequential subresources share 1 client, 1 TCP connect, 1 DNS lookup,
+        # and Set-Cookie from one subresource must never leak to the next.
+        for i in range(10):
+            events = dispatch(f"/asset/{i}")
+            assert len(events) == 1 and events[0][0] == "fulfill"
+            fulfilled = events[0][1]
+            assert fulfilled["body"] == f"OK:/asset/{i}".encode("utf-8")
+            assert fulfilled["headers"]["x-seen-cookie"] == "ctx=base"
+
+        assert len(created_clients) == 1
+        assert len(tcp_connects) == 1
+        assert hostname_dns_calls == ["pw-cdn.example"]
+
+        # Within a single subresource redirect chain, Set-Cookie from hop 1 reaches hop 2...
+        redir_events = dispatch("/redirect-cookie")
+        assert len(redir_events) == 1 and redir_events[0][0] == "fulfill"
+        assert redir_events[0][1]["headers"]["x-seen-cookie"] == "ctx=base; hop_tok=from-redirect"
+
+        # ...but does NOT leak into a subsequent unrelated subresource.
+        after_events = dispatch("/asset/after")
+        assert len(after_events) == 1 and after_events[0][0] == "fulfill"
+        assert after_events[0][1]["headers"]["x-seen-cookie"] == "ctx=base"
+
+        assert closed_clients == []
+        # Closing the Playwright context closes the pooled client idempotently.
+        ctx.close()
+        ctx.close()
+        assert len(closed_clients) == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
