@@ -262,11 +262,20 @@ fun MainScreen(viewModel: ExtractorViewModel) {
         ImageDialog(input, onDismiss = { imageInput = null }, onCopy = { copyToClipboard(context, it) })
     }
 
+    var audioInput by remember(state.inputText) { mutableStateOf<String?>(null) }
+    audioInput?.let { input ->
+        AudioDialog(input, onDismiss = { audioInput = null }, onCopy = { copyToClipboard(context, it) })
+    }
+
     MainScreenContent(
         state = state,
         onExtractImages = {
             viewModel.disablePreview()
             imageInput = state.inputText
+        },
+        onExtractAudio = {
+            viewModel.disablePreview()
+            audioInput = state.inputText
         },
         snackbarHostState = snackbarHostState,
         onClearLocalCookies = { viewModel.clearLocalCookies() },
@@ -336,6 +345,7 @@ internal fun MainScreenContent(
     onClearInput: () -> Unit = {},
     onStartExtract: () -> Unit = {},
     onExtractImages: () -> Unit = {},
+    onExtractAudio: () -> Unit = {},
     onEnablePreview: () -> Unit = {},
     onDisablePreview: () -> Unit = {},
     onDownload: () -> Unit = {},
@@ -452,6 +462,12 @@ internal fun MainScreenContent(
                     isLoading = false,
                     enabled = !state.isParsing,
                     onClick = onExtractImages,
+                )
+                LoadingActionButton(
+                    text = "提取音频",
+                    isLoading = false,
+                    enabled = !state.isParsing,
+                    onClick = onExtractAudio,
                 )
                 LoadingActionButton(
                     text = "提取视频",
