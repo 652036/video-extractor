@@ -209,7 +209,7 @@ internal object WebViewRequestProxy {
         client: OkHttpClient = HttpClients.webViewProxy,
         dns: Dns = client.dns,
         maxBodyBytes: Long = MAX_PROXIED_BODY_BYTES,
-        cookieReader: (String) -> String? = HttpClients::readWebViewCookiesFreshFor,
+        cookieReader: (String) -> String? = HttpClients::webViewCookiesFor,
         cookieWriter: (String, List<String>) -> Unit = HttpClients::writeWebViewSetCookies,
         nonGetPolicy: NonGetRequestPolicy = NonGetRequestPolicy.BlockAll,
     ): WebViewInterceptResult {
@@ -243,7 +243,7 @@ internal object WebViewRequestProxy {
         client: OkHttpClient = HttpClients.webViewProxy,
         dns: Dns = client.dns,
         maxBodyBytes: Long = MAX_PROXIED_BODY_BYTES,
-        cookieReader: (String) -> String? = HttpClients::readWebViewCookiesFreshFor,
+        cookieReader: (String) -> String? = HttpClients::webViewCookiesFor,
         cookieWriter: (String, List<String>) -> Unit = HttpClients::writeWebViewSetCookies,
         nonGetPolicy: NonGetRequestPolicy = NonGetRequestPolicy.BlockAll,
     ): WebViewInterceptResult {
@@ -295,10 +295,14 @@ internal object WebViewRequestProxy {
                 port == 443 &&
                 nonGetPolicy.isAllowedHost(host)
             return if (allowNative) {
+                HttpClients.invalidateCookieCache()
                 WebViewInterceptResult.AllowNative
             } else {
                 WebViewInterceptResult.Blocked("不支持非 GET/HEAD 请求", stopNavigation = isForMainFrame)
             }
+        }
+        if (isForMainFrame) {
+            HttpClients.invalidateCookieCache()
         }
 
         val requestBuilder = try {

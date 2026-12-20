@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import ipaddress
 import logging
 import socket
@@ -295,6 +296,10 @@ def _check_request(request: httpx.Request) -> None:
     ensure_allowed_url(str(request.url))
 
 
+def _check_request_static(request: httpx.Request) -> None:
+    ensure_allowed_url_static(str(request.url))
+
+
 async def _check_async_request(request: httpx.Request) -> None:
     await anyio.to_thread.run_sync(ensure_allowed_url, str(request.url))
 
@@ -306,12 +311,17 @@ async def _check_async_request_static(request: httpx.Request) -> None:
 def policy_client(**kwargs: Any) -> httpx.Client:
     """Build a client that checks the initial request and every redirect before sending."""
     hooks = dict(kwargs.pop("event_hooks", {}) or {})
-    hooks["request"] = [*hooks.get("request", []), _check_request]
     if kwargs.get("mounts") or kwargs.get("proxy"):
         raise ValueError("Outbound policy clients do not support proxy or transport mounts")
     if "transport" not in kwargs:
         transport_kwargs = {k: kwargs.pop(k) for k in _TRANSPORT_KWARGS if k in kwargs}
         kwargs["transport"] = _PolicyHTTPTransport(**transport_kwargs)
+    check_hook = (
+        _check_request_static
+        if isinstance(kwargs["transport"], _PolicyHTTPTransport)
+        else _check_request
+    )
+    hooks["request"] = [*hooks.get("request", []), check_hook]
     return httpx.Client(event_hooks=hooks, **kwargs)
 
 
@@ -410,7 +420,13 @@ def _merge_cookie_header(base: str | None, override: str | None) -> str | None:
     return "; ".join(f"{name}={val}" for name, val in ordered.items())
 
 
-def enforce_playwright_route(route: Any, request: Any, *, context: Any = None) -> None:
+def enforce_playwright_route(
+    route: Any,
+    request: Any,
+    *,
+    context: Any = None,
+    client: httpx.Client | None = None,
+) -> None:
     """Validate and fulfill a Playwright request via the DNS-pinned policy client.
 
     Never falls back to unpinned ``route.continue_()`` so Chromium cannot perform
@@ -418,7 +434,7 @@ def enforce_playwright_route(route: Any, request: Any, *, context: Any = None) -
     """
     url = str(getattr(request, "url", "") or "")
     try:
-        validate_and_resolve_url(url, require_resolution=True)
+        ensure_allowed_url_static(url)
     except BlockedUrlError:
         route.abort("blockedbyclient")
         return
@@ -432,10 +448,13 @@ def enforce_playwright_route(route: Any, request: Any, *, context: Any = None) -
         if key.lower() == "cookie":
             initial_cookie = headers.pop(key)
     initial_origin = _origin_of(url)
+    request_cookies = httpx.Cookies()
 
     def apply_scoped_cookies(req: httpx.Request) -> None:
         target = str(req.url)
-        ensure_allowed_url(target)
+        ensure_allowed_url_static(target)
+        req.headers.pop("Cookie", None)
+        request_cookies.set_cookie_header(req)
         jar_cookie = req.headers.get("cookie")
         if context is not None and callable(getattr(context, "cookies", None)):
             try:
@@ -461,22 +480,65 @@ def enforce_playwright_route(route: Any, request: Any, *, context: Any = None) -
         elif not jar_cookie:
             req.headers.pop("Cookie", None)
 
-    try:
-        with policy_client(
-            follow_redirects=True,
-            max_redirects=_PW_MAX_REDIRECTS,
+    client_cm = (
+        nullcontext(client)
+        if client is not None
+        else policy_client(
+            follow_redirects=False,
             timeout=_PW_ROUTE_TIMEOUT,
-            event_hooks={"request": [apply_scoped_cookies]},
-        ) as client:
-            # Playwright fulfill needs the whole payload in memory. Bound the
-            # decoded body even if the server does not advertise its size.
-            with client.stream(method, url, headers=headers, content=body) as resp:
-                payload = bytearray()
-                for chunk in resp.iter_bytes():
-                    if len(chunk) > _PW_MAX_RESPONSE_BYTES - len(payload):
-                        route.abort("failed")
-                        return
-                    payload.extend(chunk)
+            trust_env=False,
+        )
+    )
+
+    try:
+        with client_cm as active_client:
+            req = active_client.build_request(
+                method,
+                url,
+                headers=headers,
+                content=body,
+                timeout=_PW_ROUTE_TIMEOUT,
+            )
+            payload = bytearray()
+            status_code = 0
+            resp_headers: dict[str, str] = {}
+            for hop in range(_PW_MAX_REDIRECTS + 1):
+                apply_scoped_cookies(req)
+                resp = active_client.send(req, stream=True, follow_redirects=False)
+                try:
+                    request_cookies.extract_cookies(resp)
+                    client_cookies = getattr(active_client, "cookies", None)
+                    if client_cookies is not None and callable(getattr(client_cookies, "clear", None)):
+                        client_cookies.clear()
+                    if resp.has_redirect_location:
+                        if hop >= _PW_MAX_REDIRECTS:
+                            raise httpx.TooManyRedirects(
+                                "Exceeded maximum allowed redirects.", request=req
+                            )
+                        next_req = resp.next_request
+                        if next_req is None:
+                            route.abort("failed")
+                            return
+                        drained = 0
+                        for chunk in resp.iter_bytes():
+                            drained += len(chunk)
+                            if drained > 64 * 1024:
+                                break
+                        req = next_req
+                        continue
+
+                    # Playwright fulfill needs the whole payload in memory. Bound the
+                    # decoded body even if the server does not advertise its size.
+                    for chunk in resp.iter_bytes():
+                        if len(chunk) > _PW_MAX_RESPONSE_BYTES - len(payload):
+                            route.abort("failed")
+                            return
+                        payload.extend(chunk)
+                    status_code = resp.status_code
+                    resp_headers = _format_playwright_response_headers(resp)
+                    break
+                finally:
+                    resp.close()
     except BlockedUrlError:
         route.abort("blockedbyclient")
         return
@@ -485,8 +547,8 @@ def enforce_playwright_route(route: Any, request: Any, *, context: Any = None) -
         return
 
     route.fulfill(
-        status=resp.status_code,
-        headers=_format_playwright_response_headers(resp),
+        status=status_code,
+        headers=resp_headers,
         body=bytes(payload),
     )
 
@@ -498,12 +560,42 @@ def enforce_playwright_websocket(ws: Any) -> None:
 
 def configure_playwright_context(ctx: Any) -> None:
     """Register pinned HTTP(S) routing and WebSocket blocking on a Playwright context."""
-    ctx.route("**/*", lambda route, request: enforce_playwright_route(route, request, context=ctx))
-    route_ws = getattr(ctx, "route_web_socket", None)
-    if callable(route_ws):
-        route_ws("**/*", enforce_playwright_websocket)
-    else:
-        log.warning("Playwright context missing route_web_socket; WebSocket interception unavailable")
+    client = policy_client(
+        follow_redirects=False,
+        timeout=_PW_ROUTE_TIMEOUT,
+        trust_env=False,
+    )
+    closed = False
+
+    def close_client(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal closed
+        if closed:
+            return
+        closed = True
+        try:
+            client.close()
+        except Exception:
+            pass
+
+    try:
+        on_event = getattr(ctx, "on", None)
+        if callable(on_event):
+            on_event("close", close_client)
+
+        ctx.route(
+            "**/*",
+            lambda route, request: enforce_playwright_route(
+                route, request, context=ctx, client=client
+            ),
+        )
+        route_ws = getattr(ctx, "route_web_socket", None)
+        if callable(route_ws):
+            route_ws("**/*", enforce_playwright_websocket)
+        else:
+            log.warning("Playwright context missing route_web_socket; WebSocket interception unavailable")
+    except Exception:
+        close_client()
+        raise
 
 
 def blocked_result_url(result: dict) -> tuple[str, str] | None:
