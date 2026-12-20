@@ -14,6 +14,7 @@ import org.json.JSONObject
 import org.json.JSONTokener
 
 object DouyinExtractor {
+    private const val MAX_HTML_BYTES = 2L * 1024 * 1024
     private val ROUTER_DATA_RE = Regex("""window\._ROUTER_DATA\s*=\s*(\{.*?\})\s*;?\s*</script>""", RegexOption.DOT_MATCHES_ALL)
     private val TTWID_VALUE_RE = Regex("""^[^\s;\r\n]+$""")
     internal const val TTWID_REGISTER_URL = "https://ttwid.bytedance.com/ttwid/union/register/"
@@ -263,7 +264,7 @@ object DouyinExtractor {
                 client.newCall(reqBuilder.build()).execute().use { resp ->
                     val setTtwid = extractTtwidFromSetCookies(resp.headers("Set-Cookie"))
                     val parsed = if (resp.isSuccessful) {
-                        parseShareHtml(resp.body?.string().orEmpty(), url)
+                        parseShareHtml(HttpClients.readBoundedString(resp, MAX_HTML_BYTES), url)
                     } else null
                     parsed to setTtwid
                 }
