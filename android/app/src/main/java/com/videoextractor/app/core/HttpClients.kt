@@ -22,7 +22,11 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.ProtocolException
 import java.net.Proxy
+import java.net.UnknownHostException
+import java.util.Locale
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 
 object HttpClients {
@@ -124,27 +128,38 @@ object HttpClients {
             runCatching { previousManager!!.unregisterNetworkCallback(previousCallback!!) }
         }
         retired?.close()
+        systemClients.invalidateDnsCache()
         if (manager == null) return
 
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 var staleClients: NetworkClients? = null
+                var activeVpn: NetworkClients? = null
+                var networkChanged = false
                 synchronized(this@HttpClients) {
                     if (networkCallback !== this) return
                     if (networkSnapshot.network != network) {
+                        networkChanged = true
                         networkSnapshot = NetworkSnapshot(network = network, isVpn = false, routes = emptyList())
                         if (vpnClients?.first != network) {
                             staleClients = vpnClients?.second
                             vpnClients = null
+                        } else {
+                            activeVpn = vpnClients?.second
                         }
                     }
                 }
                 staleClients?.close()
+                if (networkChanged) {
+                    activeVpn?.invalidateDnsCache()
+                    systemClients.invalidateDnsCache()
+                }
             }
 
             override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
                 val isVpn = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
                 var staleClients: NetworkClients? = null
+                var activeVpn: NetworkClients? = null
                 synchronized(this@HttpClients) {
                     if (networkCallback !== this) return
                     val current = networkSnapshot
@@ -155,6 +170,7 @@ object HttpClients {
                             isVpn = true,
                             routes = if (current.network == network) current.routes else emptyList(),
                         )
+                        activeVpn = vpnClients?.second
                     } else {
                         networkSnapshot = NetworkSnapshot(network = network, isVpn = false, routes = emptyList())
                         if (vpnClients != null) {
@@ -164,10 +180,13 @@ object HttpClients {
                     }
                 }
                 staleClients?.close()
+                activeVpn?.invalidateDnsCache()
+                systemClients.invalidateDnsCache()
             }
 
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                 val routes = linkProperties.routes.toList()
+                var activeVpn: NetworkClients? = null
                 synchronized(this@HttpClients) {
                     if (networkCallback !== this) return
                     val current = networkSnapshot
@@ -177,22 +196,31 @@ object HttpClients {
                         isVpn = if (current.network == network) current.isVpn else false,
                         routes = routes,
                     )
+                    activeVpn = vpnClients?.second
                 }
+                activeVpn?.invalidateDnsCache()
+                systemClients.invalidateDnsCache()
             }
 
             override fun onLost(network: Network) {
                 var staleClients: NetworkClients? = null
+                var shouldInvalidateSystem = false
                 synchronized(this@HttpClients) {
                     if (networkCallback !== this) return
                     if (networkSnapshot.network == network) {
                         networkSnapshot = NetworkSnapshot()
+                        shouldInvalidateSystem = true
                     }
                     if (vpnClients?.first == network) {
                         staleClients = vpnClients?.second
                         vpnClients = null
+                        shouldInvalidateSystem = true
                     }
                 }
                 staleClients?.close()
+                if (shouldInvalidateSystem) {
+                    systemClients.invalidateDnsCache()
+                }
             }
         }
 
@@ -243,7 +271,10 @@ object HttpClients {
             } else {
                 null
             }
-            retired?.close()
+            if (retired != null) {
+                retired.close()
+                systemClients.invalidateDnsCache()
+            }
             return systemClients
         }
         vpnClients?.let { (bound, clients) -> if (bound == state.network) return clients }
@@ -268,7 +299,12 @@ object HttpClients {
                 }
             }
         }
-        retired?.close()
+        if (retired != null) {
+            retired.close()
+            if (selected === systemClients) {
+                systemClients.invalidateDnsCache()
+            }
+        }
         return selected
     }
 
@@ -391,7 +427,12 @@ object HttpClients {
         }
         val downloadH1: OkHttpClient get() = downloadH1Lazy.value
 
+        fun invalidateDnsCache() {
+            dns.invalidateCache()
+        }
+
         fun close() {
+            dns.invalidateCache()
             for (clientLazy in arrayOf(defaultLazy, downloadLazy, downloadH1Lazy)) {
                 if (clientLazy.isInitialized()) {
                     val client = clientLazy.value
@@ -462,6 +503,12 @@ object HttpClients {
         if (wroteAny) {
             invalidateCookieCache()
         }
+    }
+
+    /** Clears all cached DNS lookups on active system and VPN clients. */
+    internal fun invalidateDnsCaches() {
+        systemClients.invalidateDnsCache()
+        vpnClients?.second?.invalidateDnsCache()
     }
 
     /** Clears all cached WebView cookie lookups immediately. */
@@ -545,8 +592,29 @@ private fun ConnectivityManager.isVpn(network: Network): Boolean =
 internal class PublicOnlyDns(
     private val delegate: Dns = Dns.SYSTEM,
     private val allowLoopbackFixture: Boolean = false,
+    private val ttlMs: Long = DEFAULT_CACHE_TTL_MS,
+    private val maxEntries: Int = DEFAULT_MAX_CACHE_ENTRIES,
+    private val clockMs: () -> Long = { HttpClients.clockMs() },
     private val canUseSyntheticAddress: (InetAddress) -> Boolean = { false },
 ) : Dns {
+    private data class CacheEntry(
+        val addresses: List<InetAddress>,
+        val expiresAtMs: Long,
+    )
+
+    private class CacheBucket {
+        val entries = ConcurrentHashMap<String, CacheEntry>()
+        val inFlight = ConcurrentHashMap<String, CompletableFuture<List<InetAddress>>>()
+    }
+
+    @Volatile
+    private var bucket = CacheBucket()
+
+    internal fun invalidateCache() {
+        // Retire the current bucket so pre-invalidation in-flight lookups cannot populate the new cache.
+        bucket = CacheBucket()
+    }
+
     override fun lookup(hostname: String): List<InetAddress> {
         if (BuildConfig.ALLOW_LOOPBACK_FIXTURES && allowLoopbackFixture && hostname == "127.0.0.1") {
             return listOf(InetAddress.getByAddress("127.0.0.1", byteArrayOf(127, 0, 0, 1)))
@@ -554,6 +622,52 @@ internal class PublicOnlyDns(
         if (hostname.isBlank() || UrlUtils.isNonPublicHost(hostname)) {
             throw BlockedUrlException(UrlUtils.NON_PUBLIC_HOST_ERROR)
         }
+        if (ttlMs <= 0L || maxEntries <= 0) {
+            return resolveAndValidate(hostname)
+        }
+
+        val cacheKey = hostname.trim().lowercase(Locale.ROOT)
+        val currentBucket = bucket
+        val now = clockMs()
+        currentBucket.entries[cacheKey]?.let { cached ->
+            if (now < cached.expiresAtMs) {
+                return cached.addresses
+            }
+            currentBucket.entries.remove(cacheKey, cached)
+        }
+
+        var isLeader = false
+        val future = currentBucket.inFlight.computeIfAbsent(cacheKey) {
+            isLeader = true
+            CompletableFuture()
+        }
+        if (!isLeader) {
+            return awaitInFlight(future)
+        }
+
+        try {
+            val validated = resolveAndValidate(hostname)
+            if (validated.isNotEmpty()) {
+                val storeNow = clockMs()
+                if (currentBucket.entries.size >= maxEntries) {
+                    currentBucket.entries.entries.removeIf { it.value.expiresAtMs <= storeNow }
+                    if (currentBucket.entries.size >= maxEntries) {
+                        currentBucket.entries.clear()
+                    }
+                }
+                currentBucket.entries[cacheKey] = CacheEntry(validated, storeNow + ttlMs)
+            }
+            currentBucket.inFlight.remove(cacheKey, future)
+            future.complete(validated)
+            return validated
+        } catch (error: Throwable) {
+            currentBucket.inFlight.remove(cacheKey, future)
+            future.completeExceptionally(error)
+            throw error
+        }
+    }
+
+    private fun resolveAndValidate(hostname: String): List<InetAddress> {
         val addresses = delegate.lookup(hostname)
         val blockedAddresses = addresses.filter { address ->
             UrlUtils.isNonPublicAddress(address) &&
@@ -567,12 +681,28 @@ internal class PublicOnlyDns(
             }
             throw BlockedUrlException(message)
         }
-        return addresses
+        return addresses.toList()
+    }
+
+    private fun awaitInFlight(future: CompletableFuture<List<InetAddress>>): List<InetAddress> {
+        return try {
+            future.get()
+        } catch (e: ExecutionException) {
+            throw (e.cause ?: e)
+        } catch (e: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw UnknownHostException("DNS lookup interrupted").apply { initCause(e) }
+        }
     }
 
     private fun isBenchmarkAddress(address: InetAddress): Boolean {
         val bytes = address.address
         return bytes.size == 4 && (bytes[0].toInt() and 0xff) == 198 && bytes[1].toInt() in 18..19
+    }
+
+    internal companion object {
+        internal const val DEFAULT_CACHE_TTL_MS = 15_000L
+        internal const val DEFAULT_MAX_CACHE_ENTRIES = 128
     }
 }
 
