@@ -31,6 +31,8 @@ from .config import (
     DOWNLOAD_RESPONSE_TIMEOUT,
     DOWNLOAD_TIMEOUT,
     MAX_DOWNLOAD_BYTES,
+    MAX_PREVIEW_BYTES,
+    PREVIEW_TIMEOUT,
     STATIC_DIR,
     get_allowed_hosts,
     parse_host_header,
@@ -40,15 +42,17 @@ from .cookies import (
     MAX_COOKIE_FILE_BYTES,
     cookie_scope,
     current,
+    httpx_cookie_jar,
     resolve_local_path,
     save_uploaded_cookies,
     validate_browser,
 )
 from .download import DownloadLimitExceeded, DownloadTimedOut, cleanup_job_artifacts, materialize
+from .engines.ytdlp import YtDlpEngine
 from .extract import engines_status, extract_media, normalize_input
 from .jobs import STORE, JobStore
-from .network import async_blocked_result_url
-from .preview import ManagedStreamingResponse, stream_local_file
+from .network import async_blocked_result_url, ensure_allowed_url, policy_async_client
+from .preview import ManagedStreamingResponse, _open_upstream, stream_local_file
 from .preview import close_client as close_preview_client, router as preview_router
 from .redaction import redact_exception, redact_text
 from .resources import (
@@ -60,13 +64,14 @@ from .resources import (
     EXTRACT_PROCESS_WORK,
     PARSE_ADMISSION,
     PARSE_RATE,
+    PREVIEW_ADMISSION,
     PREVIEW_RATE,
     Lease,
     ResourceBusy,
 )
 from .util import hostname_of, sanitize_filename
 
-from . import __version__, images
+from . import __version__, audio, images
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("video_extractor")
@@ -94,12 +99,22 @@ class _ParseBodyLimitMiddleware:
         if (
             scope.get("type") != "http"
             or scope.get("method") != "POST"
-            or path not in {"/api/parse", "/api/images", "/api/download/prepare"}
+            or path not in {
+                "/api/parse",
+                "/api/images",
+                "/api/audio",
+                "/api/audio/download/prepare",
+                "/api/download/prepare",
+            }
         ):
             await self.app(scope, receive, send)
             return
 
-        max_body_size = self.max_body_size if path == "/api/parse" else MAX_DOWNLOAD_PREPARE_BODY_BYTES
+        max_body_size = (
+            self.max_body_size
+            if path in {"/api/parse", "/api/audio"}
+            else MAX_DOWNLOAD_PREPARE_BODY_BYTES
+        )
         if path == "/api/images":
             max_body_size = 64 * 1024
         for name, value in scope.get("headers", ()):
@@ -121,7 +136,7 @@ class _ParseBodyLimitMiddleware:
             if message.get("type") == "http.request":
                 received += len(message.get("body", b""))
                 if received > max_body_size:
-                    if path in {"/api/download/prepare", "/api/images"}:
+                    if path in {"/api/download/prepare", "/api/audio/download/prepare", "/api/images"}:
                         raise HTTPException(413, "请求体过大")
                     raise _ParseBodyTooLarge("请求体过大")
             return message
@@ -141,6 +156,7 @@ async def _lifespan(_app: FastAPI):
         while True:
             await asyncio.sleep(CLEANUP_INTERVAL)
             _IMAGE_JOBS.cleanup()
+            await asyncio.to_thread(_AUDIO_JOBS.cleanup)
             await asyncio.to_thread(STORE.cleanup)
             await asyncio.to_thread(STORE.cleanup_orphans)
 
@@ -155,6 +171,7 @@ async def _lifespan(_app: FastAPI):
         await DOWNLOAD_PROCESS_WORK.close()
         await close_preview_client()
         _IMAGE_JOBS.close()
+        await anyio.to_thread.run_sync(_AUDIO_JOBS.close)
         await anyio.to_thread.run_sync(STORE.close)
         await asyncio.to_thread(STORE.cleanup_orphans)
 
@@ -206,7 +223,17 @@ class _TrustedHostMiddleware:
 
 
 _CROSS_ORIGIN_GUARDED_PATHS = frozenset(
-    {"/api/parse", "/api/images", "/api/download", "/api/download/prepare", "/api/preview"}
+    {
+        "/api/parse",
+        "/api/images",
+        "/api/audio",
+        "/api/audio/download/prepare",
+        "/api/audio/download",
+        "/api/audio/preview",
+        "/api/download",
+        "/api/download/prepare",
+        "/api/preview",
+    }
 )
 
 
@@ -678,6 +705,403 @@ async def get_image(
         raise
 
 
+# Separate short-lived job store for extracted audio jobs so audio IDs cannot be
+# confused with video or image job endpoints.
+_AUDIO_JOBS = JobStore(max_jobs=48, ttl=900)
+
+
+class AudioBody(BaseModel):
+    url: str = Field(..., min_length=1, max_length=8000)
+    format: str = Field(default="original", max_length=16)
+    cookies_from_browser: str | None = Field(default=None, max_length=80)
+    cookies_path: str | None = Field(default=None, max_length=512)
+
+
+def _extract_audio_worker(url: str, target_format: str) -> dict:
+    direct = audio.probe_direct_audio(url)
+    if direct is not None:
+        return direct
+    if audio._is_direct_audio_url(url):
+        return {"ok": False, "error": "无法读取该直链音频，请确认链接可公开访问且为有效音频文件"}
+    return YtDlpEngine().extract_audio(url, target_format=target_format)
+
+
+async def _parse_audio_request(request: Request):
+    ctype = (request.headers.get("content-type") or "").lower()
+    is_local = _is_loopback_client(request)
+    uploaded_path: str | None = None
+    try:
+        if _PARSE_INPUT_SLOTS.locked():
+            return _empty_fail("请求过多，请稍后重试", status_code=429)
+        await _PARSE_INPUT_SLOTS.acquire()
+        try:
+            if "multipart/form-data" in ctype:
+                try:
+                    form = await request.form()
+                except StarletteHTTPException as exc:
+                    if exc.status_code == 400 and exc.detail == "请求体过大":
+                        raise _ParseBodyTooLarge("请求体过大") from exc
+                    raise
+                try:
+                    url_text = str(form.get("url") or "")
+                    target_format = audio.normalize_audio_format(str(form.get("format") or "original"))
+                    browser = str(form.get("cookies_from_browser") or "") or None
+                    path = str(form.get("cookies_path") or "") or None
+                    upload = form.get("cookies_file")
+                    if upload is not None and hasattr(upload, "read"):
+                        data = await upload.read(MAX_COOKIE_FILE_BYTES + 1)
+                        if data:
+                            uploaded_path = await anyio.to_thread.run_sync(save_uploaded_cookies, data)
+                finally:
+                    await form.close()
+                opts = await anyio.to_thread.run_sync(
+                    functools.partial(
+                        _merge_cookie_opts,
+                        cookies_from_browser=browser,
+                        cookies_path=path,
+                        uploaded=uploaded_path,
+                        is_local=is_local,
+                    )
+                )
+            else:
+                body = AudioBody.model_validate(await request.json())
+                url_text = body.url
+                target_format = audio.normalize_audio_format(body.format)
+                opts = await anyio.to_thread.run_sync(
+                    functools.partial(
+                        _merge_cookie_opts,
+                        cookies_from_browser=body.cookies_from_browser,
+                        cookies_path=body.cookies_path,
+                        uploaded=None,
+                        is_local=is_local,
+                    )
+                )
+        finally:
+            _PARSE_INPUT_SLOTS.release()
+
+        url, err = normalize_input(url_text)
+        if err:
+            await _unlink_uploaded(uploaded_path)
+            return _empty_fail(err)
+
+        try:
+            result = await EXTRACT_PROCESS_WORK.run(
+                _extract_audio_worker,
+                url,
+                target_format,
+                timeout=35.0,
+                cookie_opts=opts,
+            )
+        except ResourceBusy as exc:
+            await _unlink_uploaded(uploaded_path)
+            return _empty_fail(str(exc), status_code=429)
+        except asyncio.TimeoutError:
+            await _unlink_uploaded(uploaded_path)
+            return _empty_fail("音频解析超时，请稍后重试")
+        except Exception as exc:
+            await _unlink_uploaded(uploaded_path)
+            log.warning("audio parse failed error_type=%s", redact_exception(exc))
+            return _empty_fail("音频解析失败，请检查链接是否可公开访问")
+
+        if not result.get("ok"):
+            await _unlink_uploaded(uploaded_path)
+            return _empty_fail(
+                redact_text(result.get("error") or "未找到可提取的音频", max_len=400),
+                needs_cookie=bool(result.get("needs_cookie")),
+                platform=result.get("platform"),
+            )
+        if result.get("_url_policy_checked") is not True:
+            violation = await async_blocked_result_url(result)
+            if violation:
+                _, blocked = violation
+                await _unlink_uploaded(uploaded_path)
+                return _empty_fail(f"不支持会员/DRM 平台：{blocked}")
+
+        has_ffmpeg = audio.ffmpeg_available()
+        needs_ffmpeg = bool(result.get("needs_ffmpeg"))
+        preview_available = bool(result.get("preview_available"))
+        audio_job, evicted = _AUDIO_JOBS.create_with_evicted(
+            page_url=result.get("page_url") or url,
+            title=result.get("title") or "audio",
+            ext=result.get("ext") or "m4a",
+            filesize=result.get("filesize"),
+            thumbnail=result.get("thumbnail"),
+            extractor=result.get("extractor") or "yt-dlp",
+            platform=result.get("platform") or hostname_of(url),
+            direct_url=result.get("direct_url"),
+            needs_merge=False,
+            extra={
+                "cookiefile": opts.cookiefile,
+                "cookies_from_browser": opts.cookies_from_browser,
+                "uploaded_cookiefile": uploaded_path,
+                "http_headers": result.get("http_headers") or {},
+                "source_ext": result.get("source_ext") or result.get("ext") or "m4a",
+                "audio_only": bool(result.get("audio_only")),
+                "needs_ffmpeg": needs_ffmpeg,
+                "requested_format": target_format,
+                "preview_available": preview_available,
+            },
+        )
+        if evicted:
+            await anyio.to_thread.run_sync(_AUDIO_JOBS.cleanup_jobs, evicted)
+
+        hint = None
+        if needs_ffmpeg and not has_ffmpeg:
+            if target_format == "mp3":
+                hint = "当前环境未安装 ffmpeg，无法转码为 MP3；请改选「原声直出」"
+            else:
+                hint = "该平台仅提供音视频混合流，当前环境未安装 ffmpeg，暂无法剥离纯音频"
+        elif not preview_available:
+            hint = "当前音频流不支持网页内直接预览，可直接点击下载"
+
+        return {
+            "ok": True,
+            "media_type": "audio",
+            "job": audio_job.id,
+            "title": audio_job.title,
+            "ext": audio_job.ext,
+            "source_ext": audio_job.extra["source_ext"],
+            "format": target_format,
+            "audio_only": bool(result.get("audio_only")),
+            "needs_ffmpeg": needs_ffmpeg,
+            "ffmpeg_available": has_ffmpeg,
+            "filesize": audio_job.filesize,
+            "thumbnail": audio_job.thumbnail,
+            "extractor": audio_job.extractor,
+            "platform": audio_job.platform,
+            "direct_url": audio_job.direct_url,
+            "download_url": f"/api/audio/download?job={audio_job.id}",
+            "download_prepare_url": "/api/audio/download/prepare",
+            "preview_url": f"/api/audio/preview?job={audio_job.id}" if preview_available else None,
+            "hint": hint,
+        }
+    except PermissionError as exc:
+        await _unlink_uploaded(uploaded_path)
+        return _empty_fail(redact_text(str(exc), max_len=400), status_code=403)
+    except ValueError as exc:
+        await _unlink_uploaded(uploaded_path)
+        return _empty_fail(redact_text(str(exc), max_len=400))
+
+
+@app.post("/api/audio")
+async def parse_audio(request: Request):
+    if not PARSE_RATE.allow(_principal(request)):
+        return _empty_fail("请求过于频繁，请稍后重试", status_code=429)
+    lease = PARSE_ADMISSION.try_acquire()
+    if lease is None:
+        return _empty_fail("服务繁忙，请稍后重试", status_code=429)
+    try:
+        return await _parse_audio_request(request)
+    finally:
+        lease.release()
+
+
+@app.get("/api/audio/preview")
+async def preview_audio(request: Request, job: str = Query(..., min_length=8, max_length=64)):
+    if not PREVIEW_RATE.allow(_principal(request)):
+        raise HTTPException(429, "请求过于频繁，请稍后重试")
+    item, expired = _AUDIO_JOBS.get_with_expired(job)
+    if expired is not None:
+        await anyio.to_thread.run_sync(_AUDIO_JOBS.cleanup_jobs, [expired])
+    if item is None:
+        raise HTTPException(404, "音频任务不存在或已过期，请重新提取")
+    extra = item.extra or {}
+    if not extra.get("preview_available") or not item.direct_url:
+        raise HTTPException(404, "当前音频不支持在线预览")
+    lease = PREVIEW_ADMISSION.try_acquire()
+    if lease is None:
+        raise HTTPException(429, "预览连接过多，请稍后重试")
+    opts = CookieOpts(
+        cookiefile=extra.get("cookiefile"),
+        cookies_from_browser=extra.get("cookies_from_browser"),
+    )
+    if not opts.configured():
+        opts = await anyio.to_thread.run_sync(current)
+    client = None
+    resp = None
+    try:
+        await anyio.to_thread.run_sync(ensure_allowed_url, item.direct_url)
+        headers = audio._dl_headers(item.direct_url, item.page_url, extra.get("http_headers"))
+        raw_range = request.headers.get("range")
+        if raw_range:
+            headers["Range"] = raw_range
+        headers["Accept-Encoding"] = "identity"
+        with cookie_scope(opts):
+            cookies = httpx.Cookies(httpx_cookie_jar())
+        client = policy_async_client(
+            follow_redirects=False,
+            timeout=PREVIEW_TIMEOUT,
+        )
+        resp = await _open_upstream(client, item.direct_url, headers, cookies)
+        if resp is None or resp.status_code not in {200, 206}:
+            raise HTTPException(502, "音频源返回异常状态")
+        chunks = resp.aiter_bytes(64 * 1024)
+        first = await anext(chunks, b"")
+        if not first:
+            raise HTTPException(502, "音频源返回空内容")
+        kind = audio.audio_kind(
+            first[:4096],
+            resp.headers.get("content-type", ""),
+            allow_video_container=bool(extra.get("audio_only")) and item.extractor != "direct-audio",
+        )
+        if kind not in set(audio.AUDIO_EXTENSIONS) | {"webm"}:
+            raise HTTPException(502, "音频源未返回受支持的音频内容")
+        resp_headers = {"Accept-Ranges": resp.headers.get("accept-ranges") or "bytes"}
+        for name in ("content-length", "content-range"):
+            val = resp.headers.get(name)
+            if val:
+                resp_headers[name.title()] = val
+        media_type = audio.audio_mime_for(extra.get("source_ext") or item.ext)
+
+        async def _stream():
+            sent = 0
+            try:
+                sent += len(first)
+                if sent > MAX_PREVIEW_BYTES:
+                    return
+                yield first
+                async for chunk in chunks:
+                    sent += len(chunk)
+                    if sent > MAX_PREVIEW_BYTES:
+                        break
+                    yield chunk
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await chunks.aclose()
+                    if resp is not None:
+                        await resp.aclose()
+                    if client is not None:
+                        await client.aclose()
+
+        return ManagedStreamingResponse(
+            _stream(),
+            status_code=resp.status_code,
+            media_type=media_type,
+            headers=resp_headers,
+            background=BackgroundTask(lease.release),
+        )
+    except HTTPException:
+        with anyio.CancelScope(shield=True):
+            if resp is not None:
+                await resp.aclose()
+            if client is not None:
+                await client.aclose()
+        lease.release()
+        raise
+    except Exception:
+        with anyio.CancelScope(shield=True):
+            if resp is not None:
+                await resp.aclose()
+            if client is not None:
+                await client.aclose()
+        lease.release()
+        raise HTTPException(502, "音频预览失败")
+
+
+async def _materialize_audio_item(item, principal: str) -> Path:
+    cached = await anyio.to_thread.run_sync(_cached_download_path, item)
+    if cached is not None:
+        return cached
+    if not DOWNLOAD_MATERIALIZE_RATE.allow(principal):
+        raise HTTPException(429, "准备下载请求过于频繁，请稍后重试")
+    extra = item.extra or {}
+    opts = CookieOpts(
+        cookiefile=extra.get("cookiefile"),
+        cookies_from_browser=extra.get("cookies_from_browser"),
+    )
+    if not opts.configured():
+        opts = await anyio.to_thread.run_sync(current)
+    try:
+        path = await DOWNLOAD_PROCESS_WORK.run(
+            audio.materialize_audio,
+            item,
+            timeout=DOWNLOAD_TIMEOUT + 30.0,
+            cookie_opts=opts,
+        )
+        path = Path(path)
+        item.ext = path.suffix.lstrip(".").lower() or item.ext
+        _AUDIO_JOBS.set_path(item.id, path)
+        return path
+    except ResourceBusy as exc:
+        raise HTTPException(429, str(exc)) from exc
+    except asyncio.TimeoutError as exc:
+        await anyio.to_thread.run_sync(audio.cleanup_audio_artifacts, item)
+        raise HTTPException(504, "音频下载超时") from exc
+    except Exception as exc:
+        await anyio.to_thread.run_sync(audio.cleanup_audio_artifacts, item)
+        msg = str(exc)
+        if "ffmpeg" in msg.lower() or "未安装" in msg:
+            raise HTTPException(400, redact_text(msg, max_len=240)) from exc
+        if "超时" in msg:
+            raise HTTPException(504, "音频下载超时") from exc
+        if "文件过大" in msg or "容量上限" in msg or "空间不足" in msg:
+            raise HTTPException(502, "音频下载失败：文件过大或存储空间不足") from exc
+        log.warning("audio download failed job=%s error_type=%s", item.id, redact_exception(exc))
+        raise HTTPException(502, "音频下载失败") from exc
+
+
+@app.post("/api/audio/download/prepare")
+async def audio_download_prepare(
+    request: Request,
+    body: DownloadPrepareBody | None = None,
+    job: str | None = Query(default=None, min_length=8, max_length=64),
+):
+    job_id = body.job if body is not None else job
+    if not job_id:
+        raise HTTPException(422, "缺少有效的任务 ID")
+    principal = _principal(request)
+    if not DOWNLOAD_PREPARE_RATE.allow(principal):
+        raise HTTPException(429, "请求过于频繁，请稍后重试")
+    item, expired = _AUDIO_JOBS.get_with_expired(job_id)
+    if expired is not None:
+        await anyio.to_thread.run_sync(_AUDIO_JOBS.cleanup_jobs, [expired])
+    if item is None:
+        raise HTTPException(404, "音频任务不存在或已过期，请重新提取")
+    transfer_lease = DOWNLOAD_TRANSFER_ADMISSION.try_acquire()
+    if transfer_lease is None:
+        raise HTTPException(429, "下载连接过多，请稍后重试")
+    try:
+        path = await _materialize_audio_item(item, principal)
+        filename = sanitize_filename(item.title) + "." + (path.suffix.lstrip(".") or item.ext or "m4a")
+        filesize = (await anyio.to_thread.run_sync(path.stat)).st_size
+        if filesize <= 0 or filesize > MAX_DOWNLOAD_BYTES:
+            raise HTTPException(502, "音频文件大小无效")
+        return {
+            "ok": True,
+            "download_url": f"/api/audio/download?job={item.id}",
+            "filename": filename,
+            "filesize": filesize,
+        }
+    finally:
+        transfer_lease.release()
+
+
+@app.get("/api/audio/download")
+async def audio_download(request: Request, job: str = Query(..., min_length=8, max_length=64)):
+    principal = _principal(request)
+    if not DOWNLOAD_RATE.allow(principal):
+        raise HTTPException(429, "请求过于频繁，请稍后重试")
+    item, expired = _AUDIO_JOBS.get_with_expired(job)
+    if expired is not None:
+        await anyio.to_thread.run_sync(_AUDIO_JOBS.cleanup_jobs, [expired])
+    if item is None:
+        raise HTTPException(404, "音频任务不存在或已过期，请重新提取")
+    transfer_lease = DOWNLOAD_TRANSFER_ADMISSION.try_acquire()
+    if transfer_lease is None:
+        raise HTTPException(429, "下载连接过多，请稍后重试")
+    try:
+        path = await _materialize_audio_item(item, principal)
+    except BaseException:
+        transfer_lease.release()
+        raise
+    filename = sanitize_filename(item.title) + "." + (path.suffix.lstrip(".") or item.ext or "m4a")
+    try:
+        return await _download_response(path, filename, request.headers.get("range"), transfer_lease)
+    except BaseException:
+        transfer_lease.release()
+        raise
+
+
 def _cached_download_path(item) -> Path | None:
     if not item.filepath:
         return None
@@ -828,7 +1252,13 @@ async def _download_response(path: Path, filename: str, raw_range: str | None, l
     }
     if partial:
         headers["Content-Range"] = f"bytes {start}-{end}/{total}"
-    media = "video/mp4" if path.suffix.lower() in {".mp4", ".m4v"} else "application/octet-stream"
+    ext = path.suffix.lower()
+    if ext in {".mp4", ".m4v"}:
+        media = "video/mp4"
+    elif ext.lstrip(".") in audio.AUDIO_CONTENT_TYPES:
+        media = audio.audio_mime_for(ext)
+    else:
+        media = "application/octet-stream"
 
     return ManagedStreamingResponse(
         stream_local_file(path, start, length, DOWNLOAD_RESPONSE_TIMEOUT, lease),

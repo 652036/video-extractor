@@ -268,12 +268,21 @@ def _format_for(url: str) -> str:
     return "bv*[ext=mp4]+ba[ext=m4a]/bv*+ba/best"
 
 
+def _audio_format_for(target_format: str = "original") -> str:
+    fmt = (target_format or "original").strip().lower()
+    if fmt == "m4a":
+        return "ba[ext=m4a]/ba[acodec^=mp4a]/ba/bestaudio/best"
+    return "ba[ext=m4a]/ba[acodec^=mp4a]/ba/bestaudio/best"
+
+
 def _ydl_opts(
     url: str,
     *,
     download: bool = False,
     outtmpl: str | None = None,
     proxy_url: str | None = None,
+    audio_only: bool = False,
+    audio_format: str = "original",
 ) -> dict:
     opts: dict = {
         "quiet": True,
@@ -281,8 +290,7 @@ def _ydl_opts(
         "noprogress": True,
         "noplaylist": True,
         "skip_download": not download,
-        "format": _format_for(url),
-        "merge_output_format": "mp4",
+        "format": _audio_format_for(audio_format) if audio_only else _format_for(url),
         "socket_timeout": 15,
         "retries": 2,
         "http_headers": {"User-Agent": UA},
@@ -295,6 +303,8 @@ def _ydl_opts(
         },
         "extractor_args": {"twitter": {"api": ["syndication", "legacy"]}},
     }
+    if not audio_only:
+        opts["merge_output_format"] = "mp4"
     if proxy_url:
         opts["proxy"] = proxy_url
     cookie_opts = ytdlp_cookie_opts(current())
@@ -406,6 +416,114 @@ class YtDlpEngine:
             "page_url": url,
         }
 
+    def extract_audio(self, url: str, target_format: str = "original") -> dict:
+        requested_fmt = (target_format or "original").strip().lower()
+        try:
+            ensure_allowed_url(url)
+            with yt_dlp.YoutubeDL(
+                _ydl_opts(url, audio_only=True, audio_format=requested_fmt)
+            ) as ydl:
+                _install_policy_request_handler(ydl)
+                info = ydl.extract_info(url, download=False)
+        except BlockedUrlError as exc:
+            return {"ok": False, "error": _short_err(str(exc))}
+        except yt_dlp.utils.DownloadError as exc:
+            msg = str(exc)
+            if looks_like_login_error(msg):
+                return {"ok": False, "error": _short_err(msg), "needs_cookie": True}
+            return {"ok": False, "error": _short_err(msg)}
+        except Exception as exc:
+            msg = str(exc)
+            if looks_like_login_error(msg):
+                return {"ok": False, "error": _short_err(msg), "needs_cookie": True}
+            return {"ok": False, "error": _short_err(msg)}
+
+        if not info:
+            return {"ok": False, "error": "yt-dlp 未返回信息"}
+        if info.get("_type") == "playlist" and info.get("entries"):
+            info = info["entries"][0] or {}
+
+        requested = info.get("requested_downloads") or []
+        fmt = requested[0] if requested else info
+        req_formats = fmt.get("requested_formats") or info.get("requested_formats") or []
+        if not fmt.get("url") and req_formats:
+            audio_candidates = [
+                f for f in req_formats if isinstance(f, dict) and _format_is_audio_only(f)
+            ]
+            if audio_candidates:
+                fmt = audio_candidates[0]
+        direct = fmt.get("url") or info.get("url")
+        if not direct and not info.get("formats"):
+            return {"ok": False, "error": "未找到可提取的音频"}
+        acodec = fmt.get("acodec") or info.get("acodec")
+        vcodec = fmt.get("vcodec") or info.get("vcodec")
+        audio_only = _is_none_codec(vcodec) or _format_is_audio_only(fmt, info)
+        if _is_none_codec(acodec) and not audio_only:
+            return {"ok": False, "error": "该视频未包含音频轨道"}
+        source_ext = (fmt.get("ext") or info.get("ext") or "m4a").lstrip(".").lower()
+        filesize = (
+            fmt.get("filesize")
+            or fmt.get("filesize_approx")
+            or info.get("filesize")
+            or info.get("filesize_approx")
+        )
+        needs_ffmpeg = (
+            (not audio_only)
+            or (requested_fmt == "mp3" and source_ext != "mp3")
+            or (requested_fmt == "m4a" and source_ext != "m4a")
+        )
+        out_ext = (
+            "mp3"
+            if requested_fmt == "mp3"
+            else ("m4a" if requested_fmt == "m4a" or not audio_only else source_ext)
+        )
+        non_progressive = _is_non_progressive(direct, fmt, info)
+        preview_available = bool(direct and audio_only and not non_progressive)
+        http_headers = _extract_headers(fmt, info, req_formats)
+        ie = info.get("extractor_key") or info.get("ie_key") or info.get("extractor") or "yt-dlp"
+        title = info.get("title") or info.get("fulltitle") or "audio"
+        thumb = info.get("thumbnail")
+        if not thumb and info.get("thumbnails"):
+            thumb = (info["thumbnails"][-1] or {}).get("url")
+        return {
+            "ok": True,
+            "media_type": "audio",
+            "title": title,
+            "ext": out_ext or "m4a",
+            "source_ext": source_ext or "m4a",
+            "filesize": int(filesize) if filesize else None,
+            "thumbnail": thumb,
+            "extractor": self.name,
+            "extractor_key": ie,
+            "platform": platform_of(url, ie),
+            "direct_url": direct,
+            "http_headers": http_headers,
+            "audio_only": audio_only,
+            "needs_ffmpeg": needs_ffmpeg,
+            "preview_available": preview_available,
+            "requested_format": requested_fmt,
+            "page_url": url,
+            "_url_policy_checked": True,
+        }
+
+    def download_audio_to(
+        self,
+        url: str,
+        outtmpl: str,
+        *,
+        target_format: str = "original",
+        max_bytes: int,
+        max_seconds: float,
+    ) -> str | None:
+        return self.download_to(
+            url,
+            outtmpl,
+            max_bytes=max_bytes,
+            max_seconds=max_seconds,
+            audio_only=True,
+            audio_format=target_format,
+        )
+
     def download_to(
         self,
         url: str,
@@ -413,6 +531,8 @@ class YtDlpEngine:
         *,
         max_bytes: int,
         max_seconds: float,
+        audio_only: bool = False,
+        audio_format: str = "original",
     ) -> str | None:
         ensure_allowed_url(url)
         proxy = get_egress_proxy()
@@ -427,6 +547,8 @@ class YtDlpEngine:
                     max_bytes=max_bytes,
                     max_seconds=max_seconds,
                     proxy_url=proxy.proxy_url,
+                    audio_only=audio_only,
+                    audio_format=audio_format,
                 )
             return _download_in_subprocess(
                 url,
@@ -434,6 +556,8 @@ class YtDlpEngine:
                 max_bytes=max_bytes,
                 max_seconds=max_seconds,
                 proxy_url=proxy.proxy_url,
+                audio_only=audio_only,
+                audio_format=audio_format,
             )
         except BaseException:
             _cleanup_download_artifacts(outtmpl)
@@ -447,8 +571,17 @@ def _download_in_process(
     max_bytes: int,
     max_seconds: float,
     proxy_url: str,
+    audio_only: bool = False,
+    audio_format: str = "original",
 ) -> str | None:
-    opts = _ydl_opts(url, download=True, outtmpl=outtmpl, proxy_url=proxy_url)
+    opts = _ydl_opts(
+        url,
+        download=True,
+        outtmpl=outtmpl,
+        proxy_url=proxy_url,
+        audio_only=audio_only,
+        audio_format=audio_format,
+    )
     opts["skip_download"] = False
     budget = _DownloadBudget(max_bytes=max_bytes, max_seconds=max_seconds)
     opts["max_filesize"] = max_bytes
@@ -477,6 +610,8 @@ def _download_in_subprocess(
     max_bytes: int,
     max_seconds: float,
     proxy_url: str,
+    audio_only: bool = False,
+    audio_format: str = "original",
 ) -> str | None:
     """Run yt-dlp download in an isolated subprocess with proxy_subprocess_env."""
     cookie_opts = current()
@@ -488,6 +623,8 @@ def _download_in_subprocess(
         "proxy_url": proxy_url,
         "cookiefile": cookie_opts.cookiefile,
         "cookies_from_browser": cookie_opts.cookies_from_browser,
+        "audio_only": audio_only,
+        "audio_format": audio_format,
     }
     child_env = proxy_subprocess_env(proxy_url)
     repo_root = str(Path(__file__).resolve().parents[2])
@@ -542,6 +679,8 @@ def _run_download_cli() -> None:
                 max_bytes=int(payload["max_bytes"]),
                 max_seconds=float(payload["max_seconds"]),
                 proxy_url=payload["proxy_url"],
+                audio_only=bool(payload.get("audio_only")),
+                audio_format=str(payload.get("audio_format") or "original"),
             )
     except BaseException as exc:
         _cleanup_download_artifacts(payload.get("outtmpl", ""))

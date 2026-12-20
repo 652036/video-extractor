@@ -176,6 +176,26 @@ footer { margin-top: 8px; }
 }
 .cookie-opt code { color: var(--accent); }
 
+.audio-opts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+.audio-opts label { margin: 0; font-size: 13px; color: var(--muted); }
+.audio-opts select {
+  background: #0d1118;
+  color: var(--text);
+  border: 1px solid var(--control-border);
+  border-radius: 10px;
+  padding: 6px 10px;
+  max-width: 100%;
+}
+.audio-preview-wrap { margin: 12px 0; }
+audio#audioPreview { width: 100%; max-width: 100%; }
 #galleryTitle { margin: 0; font-size: 18px; }
 #imageView {
   display: block; max-width: 100%; max-height: 60vh; object-fit: contain;
