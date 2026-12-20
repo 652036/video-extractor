@@ -358,12 +358,11 @@ class YtDlpEngine:
                 filesize = sum(int(s) for s in sizes)
         formats = info.get("formats") or []
         vcodec = fmt.get("vcodec") or info.get("vcodec")
-        acodec = fmt.get("acodec") or info.get("acodec")
         has_audio_in_formats = _formats_have_audio(formats)
         video_only_with_audio_available = (
             not _is_none_codec(vcodec)
-            and ((_is_none_codec(acodec) and has_audio_in_formats)
-                 or (not _has_codec(acodec) and _formats_have_separate_audio(formats)))
+            and ((_format_has_no_audio(fmt, info) and has_audio_in_formats)
+                 or (not _format_has_audio(fmt, info) and _formats_have_separate_audio(formats)))
         )
         audio_only = _is_none_codec(vcodec) or _format_is_audio_only(fmt, info)
         non_progressive = _is_non_progressive(direct, fmt, info)
@@ -659,21 +658,41 @@ def _positive_number(value: object) -> bool:
     return math.isfinite(num) and num > 0
 
 
-def _format_has_audio(fmt: object) -> bool:
+def _format_has_no_audio(fmt: object, info: object = None) -> bool:
     if not isinstance(fmt, dict):
         return False
-    acodec = fmt.get("acodec")
-    if _is_none_codec(acodec):
+    info_dict = info if isinstance(info, dict) else {}
+    acodec = fmt.get("acodec") or info_dict.get("acodec")
+    audio_ext = fmt.get("audio_ext") or info_dict.get("audio_ext")
+    if _has_codec(acodec) or _has_codec(audio_ext):
         return False
-    if _has_codec(acodec) or _has_codec(fmt.get("audio_ext")):
+    if _is_none_codec(acodec) or _is_none_codec(audio_ext):
         return True
-    ext = str(fmt.get("ext") or "").strip().lower().lstrip(".")
+    return False
+
+
+def _format_has_audio(fmt: object, info: object = None) -> bool:
+    if not isinstance(fmt, dict):
+        return False
+    if _format_has_no_audio(fmt, info):
+        return False
+    info_dict = info if isinstance(info, dict) else {}
+    acodec = fmt.get("acodec") or info_dict.get("acodec")
+    audio_ext = fmt.get("audio_ext") or info_dict.get("audio_ext")
+    if _has_codec(acodec) or _has_codec(audio_ext):
+        return True
+    ext = str(fmt.get("ext") or info_dict.get("ext") or "").strip().lower().lstrip(".")
     if ext in _AUDIO_ONLY_EXTS:
         return True
-    resolution = fmt.get("resolution")
+    resolution = fmt.get("resolution") or info_dict.get("resolution")
     if isinstance(resolution, str) and resolution.strip().lower() == "audio only":
         return True
-    if _positive_number(fmt.get("abr")) or _positive_number(fmt.get("asr")):
+    if (
+        _positive_number(fmt.get("abr"))
+        or _positive_number(info_dict.get("abr"))
+        or _positive_number(fmt.get("asr"))
+        or _positive_number(info_dict.get("asr"))
+    ):
         return True
     return False
 
@@ -776,12 +795,11 @@ def _pick_preview_format(formats: list) -> tuple[str | None, dict[str, str]]:
         if is_mp4 < 0:
             continue
         vc = f.get("vcodec")
-        ac = f.get("acodec")
         if _is_none_codec(vc) or _format_is_audio_only(f):
             continue
         if _format_has_video(f) and _format_has_audio(f):
             tier = 2
-        elif not _is_none_codec(ac):
+        elif not _format_has_no_audio(f):
             if has_separate_audio:
                 continue
             tier = 1
