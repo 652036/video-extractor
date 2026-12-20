@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.webkit.ScriptHandler
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.engine.DouyinExtractor
@@ -86,6 +87,10 @@ fun InteractiveWebViewDialog(
     var capturedVideo by remember { mutableStateOf<ExtractedVideo?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var scopedBridgeRef by remember { mutableStateOf<ScopedWebViewBridge?>(null) }
+    var wsBlockScriptRef by remember { mutableStateOf<ScriptHandler?>(null) }
+    val interactiveNonGetPolicy = remember(initialUrl) {
+        WebViewRequestProxy.interactiveNonGetPolicyFor(initialUrl)
+    }
     val observedHlsMediaPlaylistUrls = remember { LinkedHashSet<String>() }
     var coordinatorRef by remember { mutableStateOf<WebViewSessionCoordinator?>(null) }
     val latestTitleRef = remember { AtomicReference("内置浏览器嗅探") }
@@ -287,6 +292,7 @@ fun InteractiveWebViewDialog(
                                 }
                                 scopedBridge.attach(this)
                                 scopedBridgeRef = scopedBridge
+                                wsBlockScriptRef = WebViewRequestProxy.installWebSocketBlocker(this)
 
                                 webChromeClient = object : WebChromeClient() {
                                     override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -393,7 +399,10 @@ fun InteractiveWebViewDialog(
                                         request: WebResourceRequest?,
                                     ): WebResourceResponse? {
                                         val reqUrl = request?.url?.toString()
-                                        val result = WebViewRequestProxy.interceptRequest(request = request)
+                                        val result = WebViewRequestProxy.interceptRequest(
+                                            request = request,
+                                            nonGetPolicy = interactiveNonGetPolicy,
+                                        )
                                         return when (result) {
                                             is WebViewInterceptResult.Blocked -> {
                                                 if (result.stopNavigation) {
@@ -448,6 +457,8 @@ fun InteractiveWebViewDialog(
                             }
                         },
                         onRelease = { wv ->
+                            runCatching { wsBlockScriptRef?.remove() }
+                            wsBlockScriptRef = null
                             coordinatorRef?.cancel()
                             coordinatorRef = null
                             scopedBridgeRef?.detach(wv)

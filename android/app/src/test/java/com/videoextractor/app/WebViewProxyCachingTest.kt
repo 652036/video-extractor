@@ -4,6 +4,7 @@ import com.videoextractor.app.core.BlockedUrlException
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.PolicyRedirectInterceptor
 import com.videoextractor.app.core.PublicOnlyDns
+import com.videoextractor.app.engine.NonGetRequestPolicy
 import com.videoextractor.app.engine.WebViewInterceptResult
 import com.videoextractor.app.engine.WebViewRequestProxy
 import okhttp3.Dns
@@ -381,6 +382,7 @@ class WebViewProxyCachingTest {
             method = "POST",
             isForMainFrame = false,
             client = client,
+            nonGetPolicy = NonGetRequestPolicy.AllowNativeForHosts(setOf("public.example")),
         )
         assertEquals(WebViewInterceptResult.AllowNative, postRes)
 
