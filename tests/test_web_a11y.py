@@ -582,3 +582,112 @@ def test_reflow_320px_long_dynamic_text_no_horizontal_overflow(
         )
     )
 
+
+def test_gallery_axe_wcag22_and_320px_error_reflow(
+    page: Page,
+    offline_web_server: str,
+    a11y_report: WebA11yReportCollector,
+) -> None:
+    """Scan #gallery loaded/error states with axe-core WCAG 2.2 A/AA and verify 320x640 reflow."""
+    import json
+    from tests.test_images import PNG
+
+    long_error_url = (
+        "上游图片加载失败（HTTP 502）：https://cdn.example.invalid/"
+        "very_long_unspaced_image_path_0123456789abcdefghijklmnopqrstuvwxyz/preview.png"
+    )
+    img_mode = {"fail": False}
+
+    def handle_gallery(route):
+        if route.request.method == "POST":
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "ok": True,
+                        "media_type": "image",
+                        "source": "gallery",
+                        "images": [
+                            {"index": 1, "download_url": "/api/images?job=a11y_gallery_1&index=1"},
+                            {"index": 2, "download_url": "/api/images?job=a11y_gallery_1&index=2"},
+                        ],
+                    }
+                ),
+            )
+            return
+        if img_mode["fail"]:
+            route.fulfill(
+                status=502,
+                content_type="application/json",
+                body=json.dumps({"detail": long_error_url}),
+            )
+        else:
+            route.fulfill(status=200, content_type="image/png", body=PNG)
+
+    page.route("**/api/images*", handle_gallery)
+    page.goto(offline_web_server, wait_until="networkidle")
+
+    # 1. Loaded gallery state: axe-core WCAG 2.2 A/AA + ghost border contrast
+    page.fill("#url", "https://example.com/post/gallery")
+    page.click("#parseImages")
+    page.wait_for_selector("#gallery:not([hidden])")
+    page.wait_for_selector("#imageView:not([hidden])")
+    loaded_scan = run_axe_scan(page, "gallery-loaded", collector=a11y_report)
+    assert_no_unexpected_axe_violations(loaded_scan)
+    next_contrast = assert_control_border_contrast(page, ["#imageNext"])
+    assert not next_contrast[0]["skipped"]
+
+    # 2. Gallery error state: axe-core WCAG 2.2 A/AA + #imageReparse border contrast
+    img_mode["fail"] = True
+    page.click("#imageNext")
+    page.wait_for_selector("#imageErrorActions:not([hidden])")
+    error_scan = run_axe_scan(page, "gallery-error", collector=a11y_report)
+    assert_no_unexpected_axe_violations(error_scan)
+    reparse_contrast = assert_control_border_contrast(page, ["#imagePrev", "#imageReparse"])
+    for item in reparse_contrast:
+        assert not item["skipped"], f"Expected {item['selector']} to be visible and checked"
+
+    # 3. 320x640 reflow with long unspaced error text in #imageError (plus #galleryTitle/#imageStatus)
+    page.set_viewport_size({"width": 320, "height": 640})
+    err_metrics = assert_no_horizontal_overflow(
+        page,
+        selectors=["#gallery", "#galleryTitle", "#imageErrorBox", "#imageError"],
+    )
+    img_err_item = next(c for c in err_metrics["containers"] if c["selector"] == "#imageError")
+    assert img_err_item["overflowX"] != "hidden"
+    assert img_err_item["textOverflow"] != "ellipsis"
+
+    page.evaluate(
+        """() => {
+            document.getElementById("galleryTitle").textContent =
+                "VeryLongUnspacedGalleryTitle_0123456789abcdefghijklmnopqrstuvwxyz_0123456789";
+            document.getElementById("imageStatus").textContent =
+                "VeryLongUnspacedGalleryStatus_0123456789abcdefghijklmnopqrstuvwxyz_0123456789";
+        }"""
+    )
+    text_metrics = assert_no_horizontal_overflow(
+        page,
+        selectors=["#gallery", "#galleryTitle", "#imageStatus"],
+    )
+    for sel in ("#galleryTitle", "#imageStatus"):
+        item = next(c for c in text_metrics["containers"] if c["selector"] == sel)
+        assert item["overflowX"] != "hidden"
+        assert item["textOverflow"] != "ellipsis"
+
+    page.unroute("**/api/images*")
+
+    a11y_report.add_flow_check(
+        FlowCheckResult(
+            flow_id="gallery-a11y",
+            step="Gallery loaded/error states pass axe WCAG 2.2 A/AA, border contrast, and 320x640 reflow",
+            wcag_criteria=["SC 1.4.10 (C32, C33)", "SC 1.4.11 (G209)", "SC 3.3.3", "SC 4.1.3 (ARIA19, ARIA22)"],
+            status="passed",
+            details=(
+                f"errorScrollWidth={err_metrics['docScrollWidth']}, "
+                f"textScrollWidth={text_metrics['docScrollWidth']}"
+            ),
+        )
+    )
+
+
