@@ -27,6 +27,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -39,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.takeOrElse
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -179,7 +181,7 @@ fun LoadingActionButton(
     loadingStateDescription: String = "正在处理中",
     shape: Shape = RoundedCornerShape(12.dp),
     colors: ButtonColors = ButtonDefaults.buttonColors(),
-    textColor: Color = MaterialTheme.colorScheme.onPrimary,
+    textColor: Color = Color.Unspecified,
     border: BorderStroke? = null,
 ) {
     Button(
@@ -200,7 +202,7 @@ fun LoadingActionButton(
                 modifier = Modifier
                     .size(18.dp)
                     .clearAndSetSemantics {},
-                color = textColor,
+                color = textColor.takeOrElse { LocalContentColor.current },
                 strokeWidth = 2.dp,
             )
         } else {
