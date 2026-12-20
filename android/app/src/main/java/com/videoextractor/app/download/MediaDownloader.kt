@@ -1410,20 +1410,25 @@ object MediaDownloader {
 
     internal fun openOutputStream(context: Context, displayName: String, mimeType: String): OutputTarget? {
         val images = mimeType.startsWith("image/")
-        val directory = if (images) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES
+        val audio = mimeType.startsWith("audio/")
+        val directory = when {
+            images -> Environment.DIRECTORY_PICTURES
+            audio -> Environment.DIRECTORY_MUSIC
+            else -> Environment.DIRECTORY_MOVIES
+        }
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
-                    put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
-                    put(MediaStore.Video.Media.MIME_TYPE, mimeType)
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "$directory/$GALLERY_SUBDIR")
-                    put(MediaStore.Video.Media.IS_PENDING, 1)
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "$directory/$GALLERY_SUBDIR")
+                    put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
                 val resolver = context.contentResolver
-                val collection = if (images) {
-                    MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-                } else {
-                    MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val collection = when {
+                    images -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    audio -> MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                    else -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
                 }
                 val uri = synchronized(pendingRowsLock) {
                     val pendingUri = resolver.insert(collection, values) ?: return null

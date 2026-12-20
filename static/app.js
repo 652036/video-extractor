@@ -18,6 +18,9 @@ async function loadHealth() {
       li.className = "on";
       li.textContent = "ffmpeg";
       ul.appendChild(li);
+    } else {
+      const mp3Opt = document.querySelector('#audioFormat option[value="mp3"]');
+      if (mp3Opt) mp3Opt.textContent = "MP3（未检测到 ffmpeg）";
     }
     if (data.cookies && data.cookies.file_configured) {
       const li = document.createElement("li");
@@ -45,6 +48,10 @@ function fmtSize(n) {
 
 let lastDirectUrl = "";
 let currentJob = "";
+let currentAudioJob = "";
+let currentAudioDirectUrl = "";
+let currentAudioExt = "m4a";
+let activeAudioDownload = null;
 let currentThumbnail = "";
 let previewCollapsed = false;
 let isParsing = false;
@@ -486,19 +493,109 @@ $("imageReparse").onclick = () => {
     return;
   }
   $("parseImages").focus();
-  parseMedia(true);
+  parseMedia("image");
 };
-$("parseImages").onclick = () => parseMedia(true);
-$("parse").onclick = () => parseMedia(false);
+$("parseImages").onclick = () => parseMedia("image");
+$("parseAudio").onclick = () => parseMedia("audio");
+$("parse").onclick = () => parseMedia("video");
 
-async function parseMedia(images) {
+function resetAudioResult() {
+  activeAudioDownload?.abort();
+  activeAudioDownload = null;
+  currentAudioJob = "";
+  currentAudioDirectUrl = "";
+  currentAudioExt = "m4a";
+  const preview = $("audioPreview");
+  preview.onerror = null;
+  preview.pause();
+  preview.removeAttribute("src");
+  preview.setAttribute("aria-label", "音频预览");
+  preview.load();
+  preview.hidden = true;
+  $("audioPreviewHint").textContent = "";
+  $("audioCopyDirect").hidden = true;
+  const dl = $("audioDl");
+  dl.removeAttribute("aria-busy");
+  dl.removeAttribute("aria-disabled");
+  dl.textContent = "下载音频";
+  $("audioDlStatus").textContent = "";
+  $("audioDlErrorBox").classList.remove("visible");
+  $("audioDlError").textContent = "";
+  $("audioResult").hidden = true;
+}
+
+$("audioCopyDirect").onclick = async () => {
+  if (!currentAudioDirectUrl) return;
+  const btn = $("audioCopyDirect");
+  try {
+    await navigator.clipboard.writeText(currentAudioDirectUrl);
+    btn.textContent = "已复制";
+    announceStatus("ok", "已复制音频直链");
+    setTimeout(() => { btn.textContent = "复制直链"; }, 1500);
+  } catch {
+    btn.textContent = "复制失败";
+    announceStatus("info", "复制失败，请手动复制");
+    setTimeout(() => { btn.textContent = "复制直链"; }, 1500);
+  }
+};
+
+$("audioDl").onclick = async () => {
+  if (!currentAudioJob || activeAudioDownload) return;
+  const dl = $("audioDl");
+  const statusEl = $("audioDlStatus");
+  const errBox = $("audioDlErrorBox");
+  const errEl = $("audioDlError");
+  const controller = new AbortController();
+  activeAudioDownload = controller;
+  dl.setAttribute("aria-busy", "true");
+  dl.setAttribute("aria-disabled", "true");
+  dl.textContent = "正在准备音频…";
+  errBox.classList.remove("visible");
+  errEl.textContent = "";
+  setLiveText(statusEl, "正在获取音频文件…");
+  try {
+    const r = await fetch("/api/audio/download/prepare", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ job: currentAudioJob }),
+      signal: controller.signal,
+    });
+    let data;
+    try { data = await r.json(); } catch { data = {}; }
+    if (!r.ok || !data.ok) {
+      const detail = data.detail || data.error || `音频下载失败（HTTP ${r.status}）`;
+      errBox.classList.add("visible");
+      setLiveText(errEl, detail);
+      setLiveText(statusEl, "");
+      return;
+    }
+    triggerAttachmentDownload(data.download_url || `/api/audio/download?job=${encodeURIComponent(currentAudioJob)}`, data.filename || `audio.${currentAudioExt}`);
+    setLiveText(statusEl, `已开始下载：${data.filename || "audio"}（${fmtSize(data.filesize)}）`);
+  } catch (err) {
+    if (!controller.signal.aborted) {
+      errBox.classList.add("visible");
+      setLiveText(errEl, "音频下载请求失败：" + err);
+      setLiveText(statusEl, "");
+    }
+  } finally {
+    if (activeAudioDownload === controller) activeAudioDownload = null;
+    dl.removeAttribute("aria-busy");
+    dl.removeAttribute("aria-disabled");
+    dl.textContent = "下载音频";
+  }
+};
+
+async function parseMedia(mode) {
   if (isParsing) return;
+  const images = mode === "image";
+  const audioMode = mode === "audio";
   const url = $("url").value.trim();
   const result = $("result");
-  const parseBtn = $(images ? "parseImages" : "parse");
+  const parseBtn = $(images ? "parseImages" : (audioMode ? "parseAudio" : "parse"));
   clearImage();
   gallery = [];
   $("gallery").hidden = true;
+  resetAudioResult();
   result.hidden = true;
   lastDirectUrl = "";
   currentJob = "";
@@ -516,24 +613,29 @@ async function parseMedia(images) {
   const t0 = performance.now();
   isParsing = true;
   $("parse").setAttribute("aria-disabled", "true");
+  $("parseAudio").setAttribute("aria-disabled", "true");
   $("parseImages").setAttribute("aria-disabled", "true");
   parseBtn.setAttribute("aria-busy", "true");
-  announceStatus("progress", images ? "正在查找公开图片…" : "正在并行解析…");
+  announceStatus("progress", images ? "正在查找公开图片…" : (audioMode ? "正在提取音频…" : "正在并行解析…"));
   try {
     const file = $("cookiesFile").files && $("cookiesFile").files[0];
     const browser = $("cookiesBrowser").value;
+    const audioFormat = $("audioFormat").value || "original";
+    const endpoint = images ? "/api/images" : (audioMode ? "/api/audio" : "/api/parse");
     let r;
     if (!images && (file || browser)) {
       const fd = new FormData();
       fd.append("url", url);
+      if (audioMode) fd.append("format", audioFormat);
       if (browser) fd.append("cookies_from_browser", browser);
       if (file) fd.append("cookies_file", file, file.name);
-      r = await fetch("/api/parse", { method: "POST", body: fd });
+      r = await fetch(endpoint, { method: "POST", body: fd });
     } else {
-      r = await fetch(images ? "/api/images" : "/api/parse", {
+      const payload = audioMode ? { url, format: audioFormat } : { url };
+      r = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url }),
+        body: JSON.stringify(payload),
       });
     }
     let data;
@@ -561,6 +663,36 @@ async function parseMedia(images) {
       $("galleryTitle").focus();
       announceStatus("ok", `找到 ${gallery.length} 张候选图片（${elapsed}s）`);
       showImage(0, { deferStatus: true });
+      return;
+    }
+    if (audioMode) {
+      currentAudioJob = data.job || "";
+      currentAudioDirectUrl = data.direct_url || "";
+      currentAudioExt = data.ext || "m4a";
+      $("audioPlatform").textContent = data.platform || "未知平台";
+      $("audioEngine").textContent = data.extractor || "";
+      $("audioTitle").textContent = data.title || "未命名音频";
+      const trackLabel = data.audio_only ? "纯音频流" : "需从视频轨剥离";
+      $("audioInfo").textContent = `${currentAudioExt.toUpperCase()} · ${trackLabel} · ${fmtSize(data.filesize)}`;
+      if (currentAudioDirectUrl) $("audioCopyDirect").hidden = false;
+      const aPreview = $("audioPreview");
+      const aHint = $("audioPreviewHint");
+      aPreview.setAttribute("aria-label", data.title ? `音频预览：${data.title}` : "音频预览");
+      aPreview.onerror = () => {
+        aPreview.hidden = true;
+        setLiveText(aHint, "当前音频地址无法在线预览，可尝试直接下载");
+      };
+      if (data.preview_url) {
+        aPreview.src = data.preview_url;
+        aPreview.hidden = false;
+        aHint.textContent = data.hint || "";
+      } else {
+        aPreview.hidden = true;
+        aHint.textContent = data.hint || "当前音频不支持在线预览，可直接点击下载";
+      }
+      $("audioResult").hidden = false;
+      $("audioTitle").focus();
+      announceStatus("ok", data.hint ? `${data.hint}（${elapsed}s）` : `已提取音频信息（${elapsed}s）`);
       return;
     }
     const verificationText = data.media_verification === "header"
@@ -647,6 +779,7 @@ async function parseMedia(images) {
   } finally {
     isParsing = false;
     $("parse").removeAttribute("aria-disabled");
+    $("parseAudio").removeAttribute("aria-disabled");
     $("parseImages").removeAttribute("aria-disabled");
     parseBtn.removeAttribute("aria-busy");
   }
