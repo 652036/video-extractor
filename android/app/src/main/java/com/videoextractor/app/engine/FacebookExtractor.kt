@@ -12,6 +12,7 @@ import okhttp3.Request
  * Extracts `browser_native_hd_url` / `playable_url_quality_hd` / `browser_native_sd_url` / `og:video`.
  */
 object FacebookExtractor {
+    private const val MAX_HTML_BYTES = 2L * 1024 * 1024
     private val MEDIA_FIELDS = listOf("browser_native_hd_url", "playable_url_quality_hd", "hd_src_no_ratelimit", "hd_src",
         "browser_native_sd_url", "playable_url", "sd_src_no_ratelimit", "sd_src")
     private val ID_FIELDS = listOf("id", "video_id", "videoId")
@@ -84,7 +85,7 @@ object FacebookExtractor {
                 val requestedId = UrlUtils.facebookVideoIdOf(url)
                 val finalId = UrlUtils.facebookVideoIdOf(finalUrl)
                 if (requestedId != null && finalId != null && requestedId != finalId) return null
-                parseHtml(resp.body?.string().orEmpty(), if (requestedId != null) url else finalUrl)
+                parseHtml(HttpClients.readBoundedString(resp, MAX_HTML_BYTES), if (requestedId != null) url else finalUrl)
             }
         } catch (_: Exception) {
             null

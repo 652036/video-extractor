@@ -10,6 +10,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 object KuaishouExtractor {
+    private const val MAX_HTML_BYTES = 2L * 1024 * 1024
     private val STATE_RE = Regex(
         """window\.(?:__APOLLO_STATE__|INIT_STATE|__INITIAL_STATE__)\s*=\s*(\{.*?\})\s*;?\s*</script>""",
         RegexOption.DOT_MATCHES_ALL,
@@ -235,7 +236,7 @@ object KuaishouExtractor {
             val hit = try {
                 client.newCall(reqBuilder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) null
-                    else parseShareHtml(resp.body?.string().orEmpty(), url)
+                    else parseShareHtml(HttpClients.readBoundedString(resp, MAX_HTML_BYTES), url)
                 }
             } catch (_: Exception) {
                 null
