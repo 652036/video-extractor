@@ -14,6 +14,7 @@ import kotlin.math.PI
  * Picks the highest-bitrate MP4 stream without requiring login for public posts.
  */
 object XTwitterExtractor {
+    private const val MAX_JSON_BYTES = 1L * 1024 * 1024
 
     fun syndicationToken(tweetId: String): String {
         val num = tweetId.toDoubleOrNull() ?: return "0"
@@ -128,7 +129,7 @@ object XTwitterExtractor {
         try {
             client.newCall(synReq).execute().use { resp ->
                 if (resp.isSuccessful) {
-                    val body = resp.body?.string().orEmpty()
+                    val body = HttpClients.readBoundedString(resp, MAX_JSON_BYTES)
                     if (body.startsWith("{")) {
                         parseSyndicationPayload(JSONObject(body), pageUrl)?.let { return it }
                     }
@@ -147,7 +148,7 @@ object XTwitterExtractor {
         return try {
             client.newCall(fxReq).execute().use { resp ->
                 if (!resp.isSuccessful) return null
-                parseFxTwitterPayload(JSONObject(resp.body?.string().orEmpty()), pageUrl)
+                parseFxTwitterPayload(JSONObject(HttpClients.readBoundedString(resp, MAX_JSON_BYTES)), pageUrl)
             }
         } catch (_: Exception) {
             null

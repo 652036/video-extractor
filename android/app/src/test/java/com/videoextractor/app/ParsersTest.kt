@@ -787,4 +787,140 @@ class ParsersTest {
                 )
             }
     }
+
+    @Test
+    fun platformExtractorsBoundOversizedResponseStreams() {
+        val totalBytes = 6L * 1024L * 1024L
+        val htmlCap = 2L * 1024L * 1024L
+        val jsonCap = 1L * 1024L * 1024L
+        val bufferSlack = 65_536L
+
+        fun countingBody(contentType: String, counter: AtomicLong): okhttp3.ResponseBody {
+            val countingSource = object : Source {
+                private var emitted = 0L
+                override fun read(sink: Buffer, byteCount: Long): Long {
+                    if (emitted >= totalBytes) return -1L
+                    val toEmit = minOf(byteCount, totalBytes - emitted).toInt()
+                    val chunk = ByteArray(toEmit) { 'a'.code.toByte() }
+                    sink.write(chunk)
+                    emitted += toEmit
+                    counter.addAndGet(toEmit.toLong())
+                    return toEmit.toLong()
+                }
+
+                override fun timeout(): Timeout = Timeout.NONE
+                override fun close() = Unit
+            }
+            return countingSource.buffer().asResponseBody(contentType.toMediaType(), totalBytes)
+        }
+
+        data class ExtractorCase(
+            val name: String,
+            val contentType: String,
+            val capBytes: Long,
+            val minReadResponses: Int = 1,
+            val run: (OkHttpClient) -> ExtractResult?,
+        )
+
+        val cases = listOf(
+            ExtractorCase("DouyinExtractor", "text/html; charset=utf-8", htmlCap) { client ->
+                DouyinExtractor.extract("https://www.douyin.com/video/7321000000000000001", client)
+            },
+            ExtractorCase("KuaishouExtractor", "text/html; charset=utf-8", htmlCap) { client ->
+                KuaishouExtractor.extract("https://www.kuaishou.com/short-video/3xabc123def", client)
+            },
+            ExtractorCase("XiaohongshuExtractor", "text/html; charset=utf-8", htmlCap) { client ->
+                XiaohongshuExtractor.extract("https://www.xiaohongshu.com/explore/65a1b2c3000000001e023456", client)
+            },
+            ExtractorCase("TikTokExtractor", "text/html; charset=utf-8", htmlCap) { client ->
+                TikTokExtractor.extract("https://www.tiktok.com/@user/video/7321000000000000001", client)
+            },
+            ExtractorCase("InstagramExtractor", "text/html; charset=utf-8", htmlCap) { client ->
+                InstagramExtractor.extract("https://www.instagram.com/reel/C1234567890/", client)
+            },
+            ExtractorCase("FacebookExtractor", "text/html; charset=utf-8", htmlCap) { client ->
+                FacebookExtractor.extract("https://www.facebook.com/reel/123456789012345", client)
+            },
+            ExtractorCase("XianyuExtractor", "application/json; charset=utf-8", jsonCap) { client ->
+                XianyuExtractor.extract("https://www.goofish.com/item?id=123456789012", client)
+            },
+            ExtractorCase("BilibiliExtractor(view)", "application/json; charset=utf-8", jsonCap) { client ->
+                BilibiliExtractor.extract("https://www.bilibili.com/video/BV1xx411c7mD", client)
+            },
+            ExtractorCase("YouTubeExtractor", "application/json; charset=utf-8", jsonCap) { client ->
+                YouTubeExtractor.extract("https://www.youtube.com/watch?v=dQw4w9WgXcQ", client)
+            },
+            ExtractorCase("XTwitterExtractor", "application/json; charset=utf-8", jsonCap, minReadResponses = 2) { client ->
+                XTwitterExtractor.extract("https://x.com/user/status/1732100000000000001", client)
+            },
+            ExtractorCase("RedditExtractor", "application/json; charset=utf-8", jsonCap) { client ->
+                RedditExtractor.extract("https://www.reddit.com/r/videos/comments/abc123/test_post/", client)
+            },
+            ExtractorCase("VimeoExtractor", "application/json; charset=utf-8", jsonCap) { client ->
+                VimeoExtractor.extract("https://vimeo.com/123456789", client)
+            },
+        )
+
+        for (testCase in cases) {
+            val perResponseBytes = mutableListOf<AtomicLong>()
+            val client = OkHttpClient.Builder().addInterceptor { chain ->
+                val counter = AtomicLong(0L)
+                perResponseBytes.add(counter)
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", testCase.contentType)
+                    .body(countingBody(testCase.contentType, counter))
+                    .build()
+            }.build()
+
+            testCase.run(client)
+
+            val readCounts = perResponseBytes.map { it.get() }.filter { it > 0L }
+            assertTrue(
+                "${testCase.name}: expected at least ${testCase.minReadResponses} bounded response read(s), got $readCounts",
+                readCounts.size >= testCase.minReadResponses,
+            )
+            for (read in readCounts) {
+                assertTrue(
+                    "${testCase.name}: expected bounded read in ${testCase.capBytes}..${testCase.capBytes + bufferSlack}, got $read",
+                    read in testCase.capBytes..(testCase.capBytes + bufferSlack),
+                )
+            }
+        }
+
+        // Also verify BilibiliExtractor's second HTTP call site (playurl endpoint).
+        val playUrlBytes = AtomicLong(0L)
+        val bilibiliPlayClient = OkHttpClient.Builder().addInterceptor { chain ->
+            val req = chain.request()
+            if (req.url.encodedPath.contains("/x/web-interface/view")) {
+                val viewJson = """{"code":0,"data":{"bvid":"BV1xx411c7mD","cid":12345,"title":"Bounded Bilibili"}}"""
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .body(viewJson.toResponseBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+            } else {
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .header("Content-Type", "application/json; charset=utf-8")
+                    .body(countingBody("application/json; charset=utf-8", playUrlBytes))
+                    .build()
+            }
+        }.build()
+
+        BilibiliExtractor.extract("https://www.bilibili.com/video/BV1xx411c7mD", bilibiliPlayClient)
+        assertTrue(
+            "BilibiliExtractor(playurl): expected bounded read in $jsonCap..${jsonCap + bufferSlack}, got ${playUrlBytes.get()}",
+            playUrlBytes.get() in jsonCap..(jsonCap + bufferSlack),
+        )
+    }
 }
