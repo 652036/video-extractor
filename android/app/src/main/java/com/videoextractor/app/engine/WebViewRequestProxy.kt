@@ -140,7 +140,7 @@ internal sealed class WebViewInterceptResult {
  * - Routes HTTPS `GET` and `HEAD` requests through a `PublicOnlyDns`-backed OkHttp client
  *   preserving `Proxy.NO_PROXY`, `PolicyRedirectInterceptor`, bounded body size/timeouts,
  *   verified-origin `CookieManager` bridging, and a restrictive `Content-Security-Policy`
- *   on HTML responses blocking `ws:`/`wss:` connections.
+ *   on HTML, JavaScript/Web Worker, and SVG/XML responses blocking `ws:`/`wss:` connections.
  * - Fails closed on non-GET/HEAD requests by default, allowing native fallback only when an
  *   explicit [NonGetRequestPolicy.AllowNativeForHosts] allowlist permits the validated HTTPS
  *   platform origin and `PublicOnlyDns` succeeds.
@@ -150,7 +150,23 @@ internal object WebViewRequestProxy {
     internal const val CSP_HEADER_NAME = "Content-Security-Policy"
     internal const val WEBVIEW_CONNECT_SRC_CSP = "connect-src https:"
     internal val SAFE_NON_NETWORK_SCHEMES = setOf("about", "data", "blob")
-    private val HTML_CSP_MIME_TYPES = setOf("text/html", "application/xhtml+xml")
+    internal val CSP_ENFORCED_MIME_TYPES = setOf(
+        "text/html",
+        "application/xhtml+xml",
+        // Remote Web Workers do not inherit parent HTML CSP; enforce connect-src https: on script responses.
+        "application/javascript",
+        "text/javascript",
+        "application/x-javascript",
+        "text/x-javascript",
+        "application/ecmascript",
+        "text/ecmascript",
+        "application/x-ecmascript",
+        "text/x-ecmascript",
+        // SVG and XML documents can execute embedded scripts in Chromium WebView.
+        "image/svg+xml",
+        "application/xml",
+        "text/xml",
+    )
 
     internal const val DISABLE_WEBSOCKET_JS = """
         (function() {
@@ -175,6 +191,13 @@ internal object WebViewRequestProxy {
             });
             if ('MozWebSocket' in window) {
               Object.defineProperty(window, 'MozWebSocket', {
+                value: BlockedWebSocket,
+                writable: false,
+                configurable: false
+              });
+            }
+            if ('WebSocketStream' in window) {
+              Object.defineProperty(window, 'WebSocketStream', {
                 value: BlockedWebSocket,
                 writable: false,
                 configurable: false
@@ -421,8 +444,8 @@ internal object WebViewRequestProxy {
             val existing = responseHeaders[headerName]
             responseHeaders[headerName] = if (existing == null) headerValue else "$existing, $headerValue"
         }
-        if (mimeType.lowercase() in HTML_CSP_MIME_TYPES) {
-            enforceHtmlConnectSrcCsp(responseHeaders)
+        if (mimeType.lowercase() in CSP_ENFORCED_MIME_TYPES) {
+            enforceConnectSrcCsp(responseHeaders)
         }
 
         val bodyStream: InputStream = if (
@@ -446,7 +469,7 @@ internal object WebViewRequestProxy {
         )
     }
 
-    private fun enforceHtmlConnectSrcCsp(responseHeaders: MutableMap<String, String>) {
+    private fun enforceConnectSrcCsp(responseHeaders: MutableMap<String, String>) {
         val existingCspKeys = responseHeaders.keys.filter {
             it.equals(CSP_HEADER_NAME, ignoreCase = true)
         }

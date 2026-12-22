@@ -425,7 +425,79 @@ class WebViewProxySecurityTest {
             assertNull(mergedRes.responseHeaders["content-security-policy"])
         }
 
-        // 4) Non-HTML responses do not have CSP injected.
+        // 4) JavaScript / Web Worker MIME types also receive connect-src https: (workers do not inherit parent HTML CSP).
+        val workerScriptMimeTypes = listOf(
+            "application/javascript",
+            "text/javascript",
+            "application/x-javascript",
+            "text/x-javascript",
+            "application/ecmascript",
+            "text/ecmascript",
+            "application/x-ecmascript",
+            "text/x-ecmascript",
+        )
+        for (jsMime in workerScriptMimeTypes) {
+            val jsRes = WebViewRequestProxy.intercept(
+                url = "https://public.example/worker.js",
+                method = "GET",
+                isForMainFrame = false,
+                client = stubClient("$jsMime; charset=utf-8"),
+                dns = publicDns,
+                cookieReader = { null },
+            ) as WebViewInterceptResult.Proxied
+            jsRes.body.use {
+                assertEquals(
+                    "Expected connect-src https: CSP on $jsMime",
+                    "connect-src https:",
+                    jsRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME],
+                )
+            }
+        }
+
+        // Upstream CSP on JS worker responses is preserved and intersected.
+        val mergedWorkerRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/strict-worker.js",
+            method = "GET",
+            isForMainFrame = false,
+            client = stubClient(
+                "application/javascript; charset=utf-8",
+                listOf("Content-Security-Policy" to "default-src 'self'"),
+            ),
+            dns = publicDns,
+            cookieReader = { null },
+        ) as WebViewInterceptResult.Proxied
+        mergedWorkerRes.body.use {
+            assertEquals(
+                "default-src 'self', connect-src https:",
+                mergedWorkerRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME],
+            )
+        }
+
+        // 5) Active SVG/XML document MIME types also receive connect-src https:.
+        val xmlSvgMimeTypes = listOf(
+            "image/svg+xml",
+            "application/xml",
+            "text/xml",
+        )
+        for (xmlMime in xmlSvgMimeTypes) {
+            val xmlRes = WebViewRequestProxy.intercept(
+                url = "https://public.example/doc.svg",
+                method = "GET",
+                isForMainFrame = true,
+                client = stubClient("$xmlMime; charset=utf-8"),
+                dns = publicDns,
+                cookieReader = { null },
+            ) as WebViewInterceptResult.Proxied
+            xmlRes.body.use {
+                assertEquals(
+                    "Expected connect-src https: CSP on $xmlMime",
+                    "connect-src https:",
+                    xmlRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME],
+                )
+            }
+        }
+
+        // 6) Non-active responses do not have CSP injected.
         val jsonRes = WebViewRequestProxy.intercept(
             url = "https://public.example/data.json",
             method = "GET",
@@ -437,6 +509,17 @@ class WebViewProxySecurityTest {
         jsonRes.body.use {
             assertNull(jsonRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME])
         }
+    }
+
+    @Test
+    fun disableWebSocketJsNeutralizesWebSocketMozWebSocketAndWebSocketStream() {
+        val script = WebViewRequestProxy.DISABLE_WEBSOCKET_JS
+        assertTrue("Expected DISABLE_WEBSOCKET_JS to block window.WebSocket", script.contains("'WebSocket'"))
+        assertTrue("Expected DISABLE_WEBSOCKET_JS to block window.MozWebSocket", script.contains("'MozWebSocket'"))
+        assertTrue("Expected DISABLE_WEBSOCKET_JS to block window.WebSocketStream", script.contains("'WebSocketStream'"))
+        assertTrue("Expected DISABLE_WEBSOCKET_JS to freeze properties as non-writable", script.contains("writable: false"))
+        assertTrue("Expected DISABLE_WEBSOCKET_JS to freeze properties as non-configurable", script.contains("configurable: false"))
+        assertTrue("Expected DISABLE_WEBSOCKET_JS to throw SecurityError", script.contains("SecurityError"))
     }
 
     @Test
