@@ -1,6 +1,6 @@
 # video-extractor Android
 
-纯手机本地运行的 Android 视频与图片提取应用（Kotlin + Jetpack Compose + OkHttp + 内置 WebView 嗅探 + Media3 ExoPlayer），**不依赖外部服务器**。
+纯手机本地运行的 Android 视频、音频与图片提取应用（Kotlin + Jetpack Compose + OkHttp + 内置 WebView 嗅探 + Media3 ExoPlayer），**不依赖外部服务器**。
 
 解析、下载和媒体预览的 HTTP 客户端直接连接公开地址，并校验实际使用的 DNS 结果和每次重定向。依赖 Android 系统 HTTP 代理的网络可能无法使用这些功能。内置浏览器可拦截回调中可见的非公开地址和不安全链接，Chromium 自行解析 DNS 并管理网络连接。
 
@@ -24,6 +24,10 @@
 - **多线程加速 & 后台保活下载**：支持 HTTP Range 3～6 线程并发分片下载、实时速度显示、Android 前台服务后台/锁屏继续下载、通知栏进度与一键取消（自动中断连接并清理残余临时文件/未完成相册条目）
 - **按需预览 & 直存相册**：封面按需点击启动 ExoPlayer 预览（不与下载抢带宽和连接数），一键保存到系统相册 `Movies/VideoExtractor`
 - **仅公开 UGC**：同样内置 VIP / DRM 与微信视频号拒绝列表，不破解会员、不绕过验证码
+
+## 提取音频（1.5.0）
+
+粘贴公开且有权保存的 HTTPS 链接，点「提取音频」。支持直接保存音频文件，或从可下载的视频文件中提取音轨。手机端暂不支持从 HLS 或 DASH 分段流中单独提取音频。
 
 ## 提取图片（1.4.0）
 

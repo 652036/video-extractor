@@ -1,6 +1,6 @@
 # video-extractor
 
-粘贴公开分享口令或链接，提取视频，或预览并逐张保存图片。提供**独立安卓 App** 和**电脑端 Web / API 服务**两种用法。
+粘贴公开分享口令或链接，提取视频、音频，或预览并逐张保存图片。提供**独立安卓 App** 和**电脑端 Web / API 服务**两种用法。
 
 <p align="center">
   <a href="README.md">简体中文</a> ·
@@ -19,7 +19,7 @@
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.141-009688.svg)](https://fastapi.tiangolo.com/)
 
-**仅支持公开、你有权保存的视频和图片。** 腾讯视频、爱奇艺、优酷、芒果TV、Netflix、Disney+、HBO、Prime Video、Spotify、Hulu 等会员 / DRM 平台以及微信视频号会在解析前直接拦截，不做会员破解、Cookie 窃取或抓包绕过。
+**仅支持公开且你有权保存的视频、音频和图片。** 腾讯视频、爱奇艺、优酷、芒果TV、Netflix、Disney+、HBO、Prime Video、Spotify、Hulu 等会员 / DRM 平台以及微信视频号会在解析前直接拦截，不做会员破解、Cookie 窃取或抓包绕过。
 
 ## 安卓端（手机本地直接跑）
 
@@ -34,6 +34,10 @@
 ## 电脑端 Web / API
 
 视频模式并行调用多个解析引擎（`share-page`、`douyin-browser`、`xianyu`、`yt-dlp`、`videofetch`、`you-get`、`webparser`、`lux`），谁先拿到结果就用谁，其余自动取消。
+
+### 提取音频
+
+粘贴公开且有权保存的媒体链接，选择输出格式，点击 **提取音频**。有预览时可以先试听，再下载。直接保存原音频无需转码，导出 MP3 需要在服务端安装 FFmpeg。
 
 ### 提取图片
 
@@ -96,6 +100,7 @@ winget install --id Gyan.FFmpeg -e
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
+| `POST` | `/api/audio` | JSON `{"url":"...","format":"original"}`，按返回的预览和下载地址获取音频 |
 | `POST` | `/api/images` | JSON `{"url":"..."}`，查找公开图片，不使用 Cookie |
 | `GET` | `/api/images?job=...&index=1` | 按返回的 `download_url` 获取对应图片，序号从 1 开始 |
 | `POST` | `/api/parse` | JSON `{"url":"..."}` 或 multipart 表单（`url`，可选 `cookies_file`、`cookies_from_browser`） |

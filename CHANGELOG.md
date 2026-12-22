@@ -4,6 +4,18 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)规范。
 
+## [1.5.0] - 2026-12-22
+
+### Android
+
+- 新增「提取音频」，可下载公开音频直链，或从支持的视频文件中提取音轨。手机端暂不支持从 HLS 和 DASH 分段流中分离音频。
+- 改进下载取消、图片重试、小屏布局和 TalkBack 焦点，限制内置浏览器和解析器的网络请求。
+
+### Web / API
+
+- 新增「提取音频」和 `POST /api/audio`，支持预览和下载。导出 MP3 需要安装 FFmpeg。
+- 保留浏览器捕获的 HLS 主播放列表，改进图片读取和网络连接复用。
+
 ## [1.4.0] - 2026-12-17
 
 ### Android

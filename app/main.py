@@ -177,7 +177,7 @@ async def _lifespan(_app: FastAPI):
         await asyncio.to_thread(STORE.cleanup_orphans)
 
 
-app = FastAPI(title="公开视频与图片提取 · video-extractor", version=__version__, docs_url="/api/docs", lifespan=_lifespan)
+app = FastAPI(title="公开视频、音频与图片提取 · video-extractor", version=__version__, docs_url="/api/docs", lifespan=_lifespan)
 _TRUSTED_UI_ORIGINS = {
     "http://127.0.0.1:8787",
     "http://localhost:8787",
