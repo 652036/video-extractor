@@ -10,6 +10,7 @@ import com.videoextractor.app.engine.WebViewInterceptResult
 import com.videoextractor.app.engine.WebViewRequestProxy
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
@@ -356,7 +357,7 @@ class WebViewProxySecurityTest {
     fun proxiedHtmlResponsesEnforceConnectSrcCspWithoutWeakeningUpstreamPolicy() {
         val publicDns = fakeDns { listOf(publicV4) }
 
-        fun stubClient(contentType: String, extraHeaders: List<Pair<String, String>> = emptyList()): OkHttpClient {
+        fun stubClient(contentType: String?, extraHeaders: List<Pair<String, String>> = emptyList()): OkHttpClient {
             return OkHttpClient.Builder()
                 .proxy(Proxy.NO_PROXY)
                 .dns(PublicOnlyDns(publicDns))
@@ -369,11 +370,13 @@ class WebViewProxySecurityTest {
                         .protocol(Protocol.HTTP_1_1)
                         .code(200)
                         .message("OK")
-                        .header("Content-Type", contentType)
+                    if (contentType != null) {
+                        builder.header("Content-Type", contentType)
+                    }
                     for ((k, v) in extraHeaders) {
                         builder.addHeader(k, v)
                     }
-                    builder.body("<html><body>ok</body></html>".toResponseBody(contentType.toMediaType())).build()
+                    builder.body("<html><body>ok</body></html>".toResponseBody(contentType?.toMediaTypeOrNull())).build()
                 }
                 .build()
         }
@@ -425,16 +428,24 @@ class WebViewProxySecurityTest {
             assertNull(mergedRes.responseHeaders["content-security-policy"])
         }
 
-        // 4) JavaScript / Web Worker MIME types also receive connect-src https: (workers do not inherit parent HTML CSP).
+        // 4) All 16 WHATWG JavaScript / Web Worker MIME types receive connect-src https: (workers do not inherit parent HTML CSP).
         val workerScriptMimeTypes = listOf(
-            "application/javascript",
-            "text/javascript",
-            "application/x-javascript",
-            "text/x-javascript",
             "application/ecmascript",
-            "text/ecmascript",
+            "application/javascript",
             "application/x-ecmascript",
+            "application/x-javascript",
+            "text/ecmascript",
+            "text/javascript",
+            "text/javascript1.0",
+            "text/javascript1.1",
+            "text/javascript1.2",
+            "text/javascript1.3",
+            "text/javascript1.4",
+            "text/javascript1.5",
+            "text/jscript",
+            "text/livescript",
             "text/x-ecmascript",
+            "text/x-javascript",
         )
         for (jsMime in workerScriptMimeTypes) {
             val jsRes = WebViewRequestProxy.intercept(
@@ -473,11 +484,16 @@ class WebViewProxySecurityTest {
             )
         }
 
-        // 5) Active SVG/XML document MIME types also receive connect-src https:.
+        // 5) Active SVG/XML document MIME types (including unlisted XML types) also receive connect-src https:.
         val xmlSvgMimeTypes = listOf(
             "image/svg+xml",
             "application/xml",
             "text/xml",
+            "application/rss+xml",
+            "application/atom+xml",
+            "application/mathml+xml",
+            "application/xslt+xml",
+            "text/xsl",
         )
         for (xmlMime in xmlSvgMimeTypes) {
             val xmlRes = WebViewRequestProxy.intercept(
@@ -497,7 +513,7 @@ class WebViewProxySecurityTest {
             }
         }
 
-        // 6) Non-active responses do not have CSP injected.
+        // 6) Non-active responses also carry connect-src https: and preserve any upstream CSP header.
         val jsonRes = WebViewRequestProxy.intercept(
             url = "https://public.example/data.json",
             method = "GET",
@@ -507,7 +523,51 @@ class WebViewProxySecurityTest {
             cookieReader = { null },
         ) as WebViewInterceptResult.Proxied
         jsonRes.body.use {
-            assertNull(jsonRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME])
+            assertEquals("connect-src https:", jsonRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME])
+        }
+
+        val jsonWithUpstreamCspRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/strict-data.json",
+            method = "GET",
+            isForMainFrame = false,
+            client = stubClient(
+                "application/json",
+                listOf("content-security-policy" to "default-src 'none'"),
+            ),
+            dns = publicDns,
+            cookieReader = { null },
+        ) as WebViewInterceptResult.Proxied
+        jsonWithUpstreamCspRes.body.use {
+            assertEquals(
+                "default-src 'none', connect-src https:",
+                jsonWithUpstreamCspRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME],
+            )
+            assertNull(jsonWithUpstreamCspRes.responseHeaders["content-security-policy"])
+        }
+
+        // 7) Responses with missing or malformed Content-Type headers still receive connect-src https:.
+        val missingContentTypeRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/no-ct",
+            method = "GET",
+            isForMainFrame = false,
+            client = stubClient(null),
+            dns = publicDns,
+            cookieReader = { null },
+        ) as WebViewInterceptResult.Proxied
+        missingContentTypeRes.body.use {
+            assertEquals("connect-src https:", missingContentTypeRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME])
+        }
+
+        val malformedContentTypeRes = WebViewRequestProxy.intercept(
+            url = "https://public.example/bad-ct",
+            method = "GET",
+            isForMainFrame = false,
+            client = stubClient("not-a-valid-mime-type;;;"),
+            dns = publicDns,
+            cookieReader = { null },
+        ) as WebViewInterceptResult.Proxied
+        malformedContentTypeRes.body.use {
+            assertEquals("connect-src https:", malformedContentTypeRes.responseHeaders[WebViewRequestProxy.CSP_HEADER_NAME])
         }
     }
 
