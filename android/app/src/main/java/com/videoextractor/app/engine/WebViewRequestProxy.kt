@@ -140,7 +140,7 @@ internal sealed class WebViewInterceptResult {
  * - Routes HTTPS `GET` and `HEAD` requests through a `PublicOnlyDns`-backed OkHttp client
  *   preserving `Proxy.NO_PROXY`, `PolicyRedirectInterceptor`, bounded body size/timeouts,
  *   verified-origin `CookieManager` bridging, and a restrictive `Content-Security-Policy`
- *   on HTML, JavaScript/Web Worker, and SVG/XML responses blocking `ws:`/`wss:` connections.
+ *   (`connect-src https:`) enforced on all proxied responses blocking `ws:`/`wss:` connections.
  * - Fails closed on non-GET/HEAD requests by default, allowing native fallback only when an
  *   explicit [NonGetRequestPolicy.AllowNativeForHosts] allowlist permits the validated HTTPS
  *   platform origin and `PublicOnlyDns` succeeds.
@@ -150,23 +150,6 @@ internal object WebViewRequestProxy {
     internal const val CSP_HEADER_NAME = "Content-Security-Policy"
     internal const val WEBVIEW_CONNECT_SRC_CSP = "connect-src https:"
     internal val SAFE_NON_NETWORK_SCHEMES = setOf("about", "data", "blob")
-    internal val CSP_ENFORCED_MIME_TYPES = setOf(
-        "text/html",
-        "application/xhtml+xml",
-        // Remote Web Workers do not inherit parent HTML CSP; enforce connect-src https: on script responses.
-        "application/javascript",
-        "text/javascript",
-        "application/x-javascript",
-        "text/x-javascript",
-        "application/ecmascript",
-        "text/ecmascript",
-        "application/x-ecmascript",
-        "text/x-ecmascript",
-        // SVG and XML documents can execute embedded scripts in Chromium WebView.
-        "image/svg+xml",
-        "application/xml",
-        "text/xml",
-    )
 
     internal const val DISABLE_WEBSOCKET_JS = """
         (function() {
@@ -444,9 +427,7 @@ internal object WebViewRequestProxy {
             val existing = responseHeaders[headerName]
             responseHeaders[headerName] = if (existing == null) headerValue else "$existing, $headerValue"
         }
-        if (mimeType.lowercase() in CSP_ENFORCED_MIME_TYPES) {
-            enforceConnectSrcCsp(responseHeaders)
-        }
+        enforceConnectSrcCsp(responseHeaders)
 
         val bodyStream: InputStream = if (
             normalizedMethod == "HEAD" ||
