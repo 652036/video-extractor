@@ -529,3 +529,116 @@ def test_lux_rejects_unstable_verification_metadata(monkeypatch, tmp_path, chang
     assert lux._lux_verified_fingerprint(path) is None
     assert not lux._LUX_READY_CACHE
     assert lux._lux_ready(path)
+
+
+def test_audio_preview_offloads_cookie_jar_and_reuses_shared_client(monkeypatch, tmp_path: Path):
+    from app.network import policy_async_client
+    from app.resources import CapacityLimiter
+
+    mp3_payload = b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"\x00" * 64
+    cookie_path = tmp_path / "audio_cookies.txt"
+    cookie_path.write_bytes(NETSCAPE_COOKIES)
+
+    async def scenario():
+        loop_thread = threading.current_thread()
+        cookie_calls: list[tuple[threading.Thread, str | None]] = []
+        clients: list[httpx.AsyncClient] = []
+
+        store = JobStore(ttl=3600.0, max_jobs=10, download_dir=tmp_path, cookie_upload_dir=tmp_path)
+        monkeypatch.setattr(main_mod, "_AUDIO_JOBS", store)
+        monkeypatch.setattr(main_mod, "PREVIEW_RATE", SlidingWindowRateLimiter(limit=100, window=60.0))
+        monkeypatch.setattr(main_mod, "PREVIEW_ADMISSION", CapacityLimiter(4))
+        monkeypatch.setattr(main_mod, "ensure_allowed_url", lambda _url: None)
+        monkeypatch.setattr(preview_mod, "_CLIENT", None)
+
+        orig_cookie_jar = main_mod.httpx_cookie_jar
+
+        def tracked_cookie_jar(opts=None, *args, **kwargs):
+            cookiefile = opts.cookiefile if opts is not None else None
+            cookie_calls.append((threading.current_thread(), cookiefile))
+            if cookiefile:
+                time.sleep(0.05)
+            return orig_cookie_jar(opts, *args, **kwargs)
+
+        monkeypatch.setattr(main_mod, "httpx_cookie_jar", tracked_cookie_jar)
+
+        def handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                206,
+                headers={
+                    "Content-Type": "audio/mpeg",
+                    "Content-Range": f"bytes 0-{len(mp3_payload) - 1}/{len(mp3_payload)}",
+                    "Content-Length": str(len(mp3_payload)),
+                },
+                content=mp3_payload,
+            )
+
+        def new_client(**kwargs):
+            client = policy_async_client(transport=httpx.MockTransport(handler), **kwargs)
+            clients.append(client)
+            return client
+
+        monkeypatch.setattr(preview_mod, "policy_async_client", new_client)
+
+        auth_job = store.create(
+            page_url="https://www.example.com/audio/1",
+            title="Auth Audio",
+            ext="mp3",
+            filesize=len(mp3_payload),
+            thumbnail=None,
+            extractor="direct-audio",
+            platform="example.com",
+            direct_url="https://cdn.example.com/auth.mp3",
+            extra={
+                "source_ext": "mp3",
+                "audio_only": True,
+                "preview_available": True,
+                "cookiefile": str(cookie_path),
+                "http_headers": {},
+            },
+        )
+        anon_job = store.create(
+            page_url="https://www.example.com/audio/2",
+            title="Anon Audio",
+            ext="mp3",
+            filesize=len(mp3_payload),
+            thumbnail=None,
+            extractor="direct-audio",
+            platform="example.com",
+            direct_url="https://cdn.example.com/anon.mp3",
+            extra={
+                "source_ext": "mp3",
+                "audio_only": True,
+                "preview_available": True,
+                "http_headers": {},
+            },
+        )
+
+        transport = httpx.ASGITransport(app=main_mod.app)
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+                resp1, lag1, ticks1 = await _measure_loop_lag(
+                    client.get(f"/api/audio/preview?job={auth_job.id}", headers={"Range": "bytes=0-31"})
+                )
+                resp2, lag2, ticks2 = await _measure_loop_lag(
+                    client.get(f"/api/audio/preview?job={auth_job.id}", headers={"Range": "bytes=32-63"})
+                )
+                anon_resp = await client.get(f"/api/audio/preview?job={anon_job.id}", headers={"Range": "bytes=0-31"})
+
+            assert resp1.status_code == 206 and resp1.content == mp3_payload
+            assert resp2.status_code == 206 and resp2.content == mp3_payload
+            assert anon_resp.status_code == 206 and anon_resp.content == mp3_payload
+
+            assert len(clients) == 1
+            assert not clients[0].is_closed
+            assert len(cookie_calls) == 3
+            assert cookie_calls[0][0] is not loop_thread and cookie_calls[0][1] == str(cookie_path)
+            assert cookie_calls[1][0] is not loop_thread and cookie_calls[1][1] == str(cookie_path)
+            assert cookie_calls[2][0] is loop_thread and cookie_calls[2][1] is None
+            assert ticks1 >= 2 and lag1 < 40.0
+            assert ticks2 >= 2 and lag2 < 40.0
+        finally:
+            await preview_mod.close_client()
+
+    asyncio.run(scenario())
+
