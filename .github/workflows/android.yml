@@ -122,7 +122,7 @@ jobs:
     name: Instrumented ATF and TalkBack hierarchy checks
     needs: revision
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    continue-on-error: true
+    continue-on-error: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 35
     steps:
@@ -166,14 +166,16 @@ jobs:
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           script: |
-            status=0
-            (cd android && ./gradlew :app:assembleDebug :app:connectedDebugAndroidTest --stacktrace) || status=$?
+            atf_status=0
+            hierarchy_status=0
+            (cd android && ./gradlew :app:assembleDebug :app:connectedDebugAndroidTest --stacktrace) || atf_status=$?
             mkdir -p android/app/build/reports/a11y
             adb pull /sdcard/Android/data/com.videoextractor.app/files/a11y/android_atf_report.json android/app/build/reports/a11y/android_atf_report.json 2>/dev/null || true
-            if [ "$status" -eq 0 ]; then
-              timeout 120s bash "$HIERARCHY_SCRIPT" || status=$?
+            timeout 120s bash "$HIERARCHY_SCRIPT" || hierarchy_status=$?
+            if [ "$atf_status" -ne 0 ]; then
+              exit "$atf_status"
             fi
-            exit "$status"
+            exit "$hierarchy_status"
 
       - name: Upload Android emulator accessibility reports
         if: always()
