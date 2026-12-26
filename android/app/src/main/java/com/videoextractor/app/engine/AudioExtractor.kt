@@ -12,7 +12,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
 import okhttp3.Request
+import okio.Buffer
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -41,6 +43,7 @@ internal object AudioExtractor {
     private const val SNIFF_BYTES = 4096
     private const val COPY_BUFFER_BYTES = 64 * 1024
     private const val DEFAULT_SAMPLE_BUFFER_BYTES = 256 * 1024
+    private val CONTENT_RANGE_PREFIX_RE = Regex("""^bytes\s+0-(\d+)/(\d+|\*)$""", RegexOption.IGNORE_CASE)
 
     internal val AUDIO_EXTENSIONS = setOf("m4a", "mp3", "opus", "aac", "ogg", "weba", "flac", "wav")
 
@@ -143,10 +146,29 @@ internal object AudioExtractor {
         return segment.substringBeforeLast('.').takeIf { it.isNotBlank() }?.take(64) ?: "audio"
     }
 
-    private fun probeDirectAudio(url: String): AudioSource? {
+    private fun parse206ContentRangeTotal(header: String?): Long? {
+        val trimmed = header?.trim().orEmpty()
+        val match = CONTENT_RANGE_PREFIX_RE.matchEntire(trimmed)
+            ?: throw AudioError("音频服务器返回了错误的分段范围")
+        val end = match.groupValues[1].toLongOrNull()
+            ?: throw AudioError("音频服务器返回了错误的分段范围")
+        val totalStr = match.groupValues[2]
+        if (totalStr == "*") return null
+        val total = totalStr.toLongOrNull()
+            ?: throw AudioError("音频服务器返回了错误的分段范围")
+        if (total <= end) {
+            throw AudioError("音频服务器返回了错误的分段范围")
+        }
+        return total
+    }
+
+    internal fun probeDirectAudio(
+        url: String,
+        httpClient: OkHttpClient = HttpClients.default,
+    ): AudioSource? {
         val hintExt = directAudioExtension(url) ?: return null
         if (!allowed(url)) throw AudioError("不支持该链接或地址不安全")
-        val client = HttpClients.default.newBuilder()
+        val client = httpClient.newBuilder()
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .build()
@@ -154,11 +176,16 @@ internal object AudioExtractor {
             .url(url)
             .header("Accept", "audio/*,*/*;q=0.8")
             .header("Accept-Encoding", "identity")
+            .header("Range", "bytes=0-${SNIFF_BYTES - 1}")
             .get()
             .build()
         client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) {
+            if (resp.code !in setOf(200, 206)) {
                 throw AudioError("无法读取音频直链（HTTP ${resp.code}）")
+            }
+            val len = when (resp.code) {
+                206 -> parse206ContentRangeTotal(resp.header("Content-Range"))
+                else -> resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0 }
             }
             val finalUrl = resp.request.url.toString()
             if (!allowed(finalUrl)) {
@@ -166,13 +193,20 @@ internal object AudioExtractor {
             }
             val body = resp.body ?: throw AudioError("音频响应为空")
             val source = body.source()
-            source.request(SNIFF_BYTES.toLong())
-            val peek = source.buffer.clone()
-            val prefix = peek.readByteArray(minOf(peek.size, SNIFF_BYTES.toLong()))
+            val prefixBuffer = Buffer()
+            var remaining = SNIFF_BYTES.toLong()
+            while (remaining > 0L) {
+                val read = source.read(prefixBuffer, remaining)
+                if (read == -1L) break
+                remaining -= read
+            }
+            if (resp.code == 206 && remaining == 0L) {
+                source.read(Buffer(), 1L)
+            }
+            val prefix = prefixBuffer.readByteArray()
             val kind = classifyAudioPrefix(prefix, resp.header("Content-Type"))
                 ?: throw AudioError("链接未返回受支持的音频文件")
             val ext = if (kind.first == "ogg" && hintExt == "opus") "opus" else kind.first
-            val len = resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0 }
             return AudioSource(
                 title = titleFromUrl(finalUrl),
                 url = finalUrl,
@@ -187,7 +221,14 @@ internal object AudioExtractor {
         }
     }
 
-    suspend fun extract(appContext: Context, rawInput: String): AudioSource {
+    suspend fun extract(
+        appContext: Context,
+        rawInput: String,
+        httpClient: OkHttpClient = HttpClients.default,
+        videoExtractor: suspend (String) -> ExtractResult = { resolvedUrl ->
+            VideoExtractorEngine(appContext).extractResolved(resolvedUrl)
+        },
+    ): AudioSource {
         val extracted = UrlUtils.extractUrl(rawInput)
             ?: throw AudioError("未在输入内容中识别到 http(s) 链接，请粘贴完整分享口令或链接")
         val upgraded = UrlUtils.upgradeKnownPlatformHttp(extracted)
@@ -196,7 +237,7 @@ internal object AudioExtractor {
         }
         UrlUtils.checkBlocked(upgraded)?.let { throw AudioError(it) }
 
-        val resolved = withContext(Dispatchers.IO) { UrlUtils.expandShareUrl(upgraded) }
+        val resolved = withContext(Dispatchers.IO) { UrlUtils.expandShareUrl(upgraded, httpClient) }
         if (!UrlUtils.isHttpsUrl(resolved)) {
             throw AudioError("链接跳转到了不安全的 HTTP 地址，已停止解析")
         }
@@ -204,11 +245,11 @@ internal object AudioExtractor {
 
         if (directAudioExtension(resolved) != null) {
             return withContext(Dispatchers.IO) {
-                probeDirectAudio(resolved) ?: throw AudioError("无法识别该直链音频")
+                probeDirectAudio(resolved, httpClient) ?: throw AudioError("无法识别该直链音频")
             }
         }
 
-        return when (val res = VideoExtractorEngine(appContext).extract(rawInput)) {
+        return when (val res = videoExtractor(resolved)) {
             is ExtractResult.Success -> {
                 val video = res.video
                 if (video.isHls || video.isDash) {
