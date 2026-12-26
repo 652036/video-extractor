@@ -31,9 +31,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.download.MediaDownloader
@@ -48,6 +51,165 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal const val AUDIO_PREVIEW_ERROR_STATUS = "无法在线试听，可直接点击保存音频"
+
+internal interface AudioPreviewPlayer {
+    val playbackState: Int
+    var playWhenReady: Boolean
+    fun setMediaUrl(url: String)
+    fun prepare()
+    fun pause()
+    fun seekTo(positionMs: Long)
+    fun release()
+    fun addListener(listener: Player.Listener)
+}
+
+private class ExoAudioPreviewPlayer(
+    private val player: ExoPlayer,
+) : AudioPreviewPlayer {
+    override val playbackState: Int
+        get() = player.playbackState
+
+    override var playWhenReady: Boolean
+        get() = player.playWhenReady
+        set(value) {
+            player.playWhenReady = value
+        }
+
+    override fun setMediaUrl(url: String) {
+        player.setMediaItem(MediaItem.fromUri(url))
+    }
+
+    override fun prepare() {
+        player.prepare()
+    }
+
+    override fun pause() {
+        player.pause()
+    }
+
+    override fun seekTo(positionMs: Long) {
+        player.seekTo(positionMs)
+    }
+
+    override fun release() {
+        player.release()
+    }
+
+    override fun addListener(listener: Player.Listener) {
+        player.addListener(listener)
+    }
+}
+
+@OptIn(UnstableApi::class)
+internal fun buildAudioPreviewPlayer(
+    context: Context,
+    source: AudioSource,
+    loadControl: LoadControl = buildPreviewLoadControl(),
+): ExoPlayer {
+    val factory = OkHttpDataSource.Factory(HttpClients.playbackCallFactory(source.url)).apply {
+        if (source.headers.isNotEmpty()) {
+            setDefaultRequestProperties(source.headers)
+        }
+    }
+    return ExoPlayer.Builder(context)
+        .setLoadControl(loadControl)
+        .setMediaSourceFactory(DefaultMediaSourceFactory(factory))
+        .build()
+}
+
+@OptIn(UnstableApi::class)
+internal class AudioPreviewController(
+    private val onPlayingChanged: (Boolean) -> Unit,
+    private val onError: (String) -> Unit,
+    private val createLoadControl: () -> LoadControl = ::buildPreviewLoadControl,
+    private val playerFactory: (AudioSource, LoadControl) -> AudioPreviewPlayer,
+) {
+    private var player: AudioPreviewPlayer? = null
+    private var activeSourceUrl: String? = null
+    private var playing: Boolean = false
+
+    fun toggle(source: AudioSource) {
+        if (playing) {
+            player?.pause()
+            playing = false
+            onPlayingChanged(false)
+            return
+        }
+
+        val existing = player
+        if (existing != null && activeSourceUrl == source.url) {
+            runCatching {
+                if (existing.playbackState == Player.STATE_ENDED) {
+                    existing.seekTo(0L)
+                }
+                existing.playWhenReady = true
+                playing = true
+                onPlayingChanged(true)
+            }.onFailure {
+                release()
+                onError(AUDIO_PREVIEW_ERROR_STATUS)
+            }
+            return
+        }
+
+        if (existing != null) {
+            release()
+        }
+
+        var created: AudioPreviewPlayer? = null
+        runCatching {
+            val loadControl = createLoadControl()
+            val instance = playerFactory(source, loadControl)
+            created = instance
+            player = instance
+            activeSourceUrl = source.url
+            instance.addListener(
+                object : Player.Listener {
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        if (player !== instance) return
+                        if (playbackState == Player.STATE_ENDED) {
+                            playing = false
+                            onPlayingChanged(false)
+                        }
+                    }
+
+                    override fun onPlayerError(error: PlaybackException) {
+                        if (player !== instance) return
+                        release()
+                        onError(AUDIO_PREVIEW_ERROR_STATUS)
+                    }
+                },
+            )
+            instance.setMediaUrl(source.url)
+            instance.prepare()
+            if (player === instance) {
+                instance.playWhenReady = true
+                playing = true
+                onPlayingChanged(true)
+            }
+        }.onFailure {
+            if (player === created) {
+                release()
+            } else {
+                created?.release()
+                playing = false
+                onPlayingChanged(false)
+            }
+            onError(AUDIO_PREVIEW_ERROR_STATUS)
+        }
+    }
+
+    fun release() {
+        val current = player
+        player = null
+        activeSourceUrl = null
+        playing = false
+        current?.release()
+        onPlayingChanged(false)
+    }
+}
 
 internal fun saveAudio(context: Context, file: File, source: AudioSource) {
     val safeExt = source.extension.ifBlank { "m4a" }
@@ -76,12 +238,19 @@ internal fun AudioDialog(input: String, onDismiss: () -> Unit, onCopy: (String) 
     var status by remember { mutableStateOf("正在解析音频…") }
     var saving by remember { mutableStateOf(false) }
     var playing by remember { mutableStateOf(false) }
-    var player by remember { mutableStateOf<ExoPlayer?>(null) }
+    val previewController = remember {
+        AudioPreviewController(
+            onPlayingChanged = { playing = it },
+            onError = { status = it },
+            playerFactory = { current, loadControl ->
+                ExoAudioPreviewPlayer(buildAudioPreviewPlayer(context, current, loadControl))
+            },
+        )
+    }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(input) {
         onDispose {
-            player?.release()
-            player = null
+            previewController.release()
         }
     }
 
@@ -102,30 +271,7 @@ internal fun AudioDialog(input: String, onDismiss: () -> Unit, onCopy: (String) 
 
     fun togglePreview() {
         val current = source ?: return
-        if (playing) {
-            player?.stop()
-            player?.release()
-            player = null
-            playing = false
-            return
-        }
-        runCatching {
-            val factory = OkHttpDataSource.Factory(HttpClients.playbackCallFactory(current.url)).apply {
-                if (current.headers.isNotEmpty()) {
-                    setDefaultRequestProperties(current.headers)
-                }
-            }
-            val exo = ExoPlayer.Builder(context)
-                .setMediaSourceFactory(DefaultMediaSourceFactory(factory))
-                .build()
-            exo.setMediaItem(MediaItem.fromUri(current.url))
-            exo.prepare()
-            exo.playWhenReady = true
-            player = exo
-            playing = true
-        }.onFailure {
-            status = "无法在线试听，可直接点击保存音频"
-        }
+        previewController.toggle(current)
     }
 
     fun save() {
