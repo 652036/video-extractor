@@ -22,6 +22,7 @@ import com.videoextractor.app.model.ExtractedVideo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.DisposableHandle
+import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -38,6 +39,7 @@ import okhttp3.Response
 import okhttp3.ResponseBody
 import java.io.Closeable
 import java.io.File
+import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
@@ -107,7 +109,7 @@ internal class MediaDownloaderEngine(
 object MediaDownloader {
     private const val IO_BUF_SIZE = 128 * 1024
     private const val COPY_BUF_SIZE = 256 * 1024
-    private const val MIN_PARALLEL_BYTES = 512_000L
+    internal const val MIN_PARALLEL_BYTES = 512_000L
     internal const val MEDIA_PREFIX_BYTES = 4096
     // Keep aligned with the product limit used by app/config.py and app/download.py.
     internal const val MAX_DOWNLOAD_BYTES = 800L * 1024L * 1024L
@@ -122,8 +124,8 @@ object MediaDownloader {
     private val activeTempFiles = ConcurrentHashMap.newKeySet<String>()
     private val activePendingUris = ConcurrentHashMap.newKeySet<String>()
 
-    private class HttpStatusException(val code: Int, message: String) : IOException(message)
-    private class InvalidMediaException(message: String) : IOException(message)
+    internal class HttpStatusException(val code: Int, message: String) : IOException(message)
+    internal class InvalidMediaException(message: String) : IOException(message)
 
     data class ProbeInfo(
         val resolvedUrl: String,
@@ -158,9 +160,13 @@ object MediaDownloader {
      * Splits [totalBytes] into adaptive work-stealing segments (512 KB – 2 MB) so fast
      * TCP connections automatically pick up remaining segments if one CDN connection slows down.
      */
-    fun computeSegments(totalBytes: Long, threads: Int): List<LongRange> {
+    fun computeSegments(
+        totalBytes: Long,
+        threads: Int,
+        maxBytes: Long = MAX_DOWNLOAD_BYTES,
+    ): List<LongRange> {
         if (totalBytes <= 0L) return emptyList()
-        require(totalBytes <= MAX_DOWNLOAD_BYTES) { "Media exceeds download limit" }
+        require(totalBytes <= maxBytes) { "Media exceeds download limit" }
         val n = threads.coerceIn(1, 8)
         val targetSegmentSize = if (n == 1) {
             totalBytes
@@ -170,13 +176,16 @@ object MediaDownloader {
         return SegmentList(totalBytes, targetSegmentSize)
     }
 
-    fun parseContentRange(header: String?): Triple<Long, Long, Long>? {
+    fun parseContentRange(
+        header: String?,
+        maxBytes: Long = MAX_DOWNLOAD_BYTES,
+    ): Triple<Long, Long, Long>? {
         if (header.isNullOrBlank()) return null
         val m = CONTENT_RANGE_RE.matchEntire(header.trim()) ?: return null
         val start = m.groupValues[1].toLongOrNull() ?: return null
         val end = m.groupValues[2].toLongOrNull() ?: return null
         val total = m.groupValues[3].toLongOrNull() ?: return null
-        if (start > end || total <= end || total > MAX_DOWNLOAD_BYTES) return null
+        if (start > end || total <= end || total > maxBytes) return null
         return Triple(start, end, total)
     }
 
@@ -187,8 +196,9 @@ object MediaDownloader {
         expectedStart: Long,
         expectedEnd: Long,
         expectedTotal: Long,
+        maxBytes: Long = MAX_DOWNLOAD_BYTES,
     ): Boolean {
-        val actual = parseContentRange(header) ?: return false
+        val actual = parseContentRange(header, maxBytes = maxBytes) ?: return false
         return actual.first == expectedStart && actual.second == expectedEnd && actual.third == expectedTotal
     }
 
@@ -200,18 +210,19 @@ object MediaDownloader {
         rangeHeader: String?,
         bodyLength: Long,
         expectedTotalBytes: Long = -1L,
+        maxBytes: Long = MAX_DOWNLOAD_BYTES,
     ): Boolean {
         if (code == 200) {
-            if (bodyLength in 1L..MAX_DOWNLOAD_BYTES) {
+            if (bodyLength in 1L..maxBytes) {
                 return expectedTotalBytes <= 0L || bodyLength == expectedTotalBytes
             }
             if (bodyLength < 0L) {
-                return expectedTotalBytes in 1L..MAX_DOWNLOAD_BYTES
+                return expectedTotalBytes in 1L..maxBytes
             }
             return false
         }
         if (code != 206) return false
-        val range = parseContentRange(rangeHeader) ?: return false
+        val range = parseContentRange(rangeHeader, maxBytes = maxBytes) ?: return false
         return range.first == 0L && range.second == range.third - 1L &&
             (bodyLength < 0L || bodyLength == range.third) &&
             (expectedTotalBytes <= 0L || range.third == expectedTotalBytes)
@@ -222,15 +233,16 @@ object MediaDownloader {
         rangeHeader: String?,
         bodyLength: Long,
         probeTotalBytes: Long,
+        maxBytes: Long = MAX_DOWNLOAD_BYTES,
     ): Long {
         val fromResponse = when (code) {
-            206 -> parseContentRange(rangeHeader)?.third ?: -1L
-            200 -> if (bodyLength in 1L..MAX_DOWNLOAD_BYTES) bodyLength else -1L
+            206 -> parseContentRange(rangeHeader, maxBytes = maxBytes)?.third ?: -1L
+            200 -> if (bodyLength in 1L..maxBytes) bodyLength else -1L
             else -> -1L
         }
         return when {
-            fromResponse in 1L..MAX_DOWNLOAD_BYTES -> fromResponse
-            probeTotalBytes in 1L..MAX_DOWNLOAD_BYTES -> probeTotalBytes
+            fromResponse in 1L..maxBytes -> fromResponse
+            probeTotalBytes in 1L..maxBytes -> probeTotalBytes
             else -> -1L
         }
     }
@@ -299,37 +311,44 @@ object MediaDownloader {
 
     /**
      * Sweeps orphaned `ve_dl_*.tmp` cache files and `IS_PENDING = 1` MediaStore rows under
-     * `Movies/VideoExtractor` and `Pictures/VideoExtractor` (API 29+) off the main thread without touching active downloads
-     * or completed (`IS_PENDING = 0`) files.
+     * `Movies/VideoExtractor`, `Pictures/VideoExtractor`, and `Music/VideoExtractor` (API 29+)
+     * off the main thread without touching active downloads or completed (`IS_PENDING = 0`) files.
      */
     suspend fun recoverOrphanedArtifacts(context: Context) = withContext(Dispatchers.IO) {
         cleanupStaleTempFiles(context, minAgeMs = 0L)
-        cleanupOrphanedPendingMediaStoreRows(context, images = false)
-        cleanupOrphanedPendingMediaStoreRows(context, images = true)
+        cleanupOrphanedPendingMediaStoreRows(context, MediaStoreKind.VIDEO)
+        cleanupOrphanedPendingMediaStoreRows(context, MediaStoreKind.IMAGE)
+        cleanupOrphanedPendingMediaStoreRows(context, MediaStoreKind.AUDIO)
     }
+
+    private enum class MediaStoreKind { VIDEO, IMAGE, AUDIO }
 
     private val pendingRowsLock = Any()
 
-    private fun cleanupOrphanedPendingMediaStoreRows(context: Context, images: Boolean) = synchronized(pendingRowsLock) {
+    private fun cleanupOrphanedPendingMediaStoreRows(context: Context, kind: MediaStoreKind) = synchronized(pendingRowsLock) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@synchronized
         runCatching {
             val resolver = context.contentResolver
-            val collection = if (images) {
-                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            } else {
-                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val collection = when (kind) {
+                MediaStoreKind.VIDEO -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                MediaStoreKind.IMAGE -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                MediaStoreKind.AUDIO -> MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             }
-            val directory = if (images) Environment.DIRECTORY_PICTURES else Environment.DIRECTORY_MOVIES
+            val directory = when (kind) {
+                MediaStoreKind.VIDEO -> Environment.DIRECTORY_MOVIES
+                MediaStoreKind.IMAGE -> Environment.DIRECTORY_PICTURES
+                MediaStoreKind.AUDIO -> Environment.DIRECTORY_MUSIC
+            }
             val projection = arrayOf(
-                MediaStore.Video.Media._ID,
-                MediaStore.Video.Media.IS_PENDING,
+                MediaStore.MediaColumns._ID,
+                MediaStore.MediaColumns.IS_PENDING,
             )
             val relativePathWithSlash = "$directory/$GALLERY_SUBDIR/"
             val relativePathNoSlash = "$directory/$GALLERY_SUBDIR"
             val selection =
-                "${MediaStore.Video.Media.IS_PENDING} = 1 AND " +
-                    "${MediaStore.Video.Media.OWNER_PACKAGE_NAME} = ? AND " +
-                    "(${MediaStore.Video.Media.RELATIVE_PATH} = ? OR ${MediaStore.Video.Media.RELATIVE_PATH} = ?)"
+                "${MediaStore.MediaColumns.IS_PENDING} = 1 AND " +
+                    "${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} = ? AND " +
+                    "(${MediaStore.MediaColumns.RELATIVE_PATH} = ? OR ${MediaStore.MediaColumns.RELATIVE_PATH} = ?)"
             val selectionArgs = arrayOf(context.packageName, relativePathWithSlash, relativePathNoSlash)
 
             val cursor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -347,8 +366,8 @@ object MediaDownloader {
 
             val urisToDelete = mutableListOf<Uri>()
             cursor?.use { c ->
-                val idCol = c.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
-                val pendingCol = c.getColumnIndex(MediaStore.Video.Media.IS_PENDING)
+                val idCol = c.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
+                val pendingCol = c.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
                 while (c.moveToNext()) {
                     if (pendingCol >= 0 && c.getInt(pendingCol) != 1) continue
                     val id = c.getLong(idCol)
@@ -410,22 +429,26 @@ object MediaDownloader {
         }
     }
 
-    private data class ProbeResult(
+    internal data class ProbeResult(
         val info: ProbeInfo,
         val openResponse: CancellableResponse? = null,
     )
 
-    private suspend fun openCancellable(
+    @OptIn(InternalCoroutinesApi::class)
+    internal fun bindCallCancellation(job: Job?, call: Call): DisposableHandle? =
+        job?.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
+            if (cause != null) {
+                call.cancel()
+            }
+        }
+
+    internal suspend fun openCancellable(
         client: OkHttpClient,
         req: Request,
     ): CancellableResponse {
         coroutineContext.ensureActive()
         val call: Call = client.newCall(req)
-        val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) {
-                call.cancel()
-            }
-        }
+        val handle = bindCallCancellation(coroutineContext[Job], call)
         return try {
             val resp = call.execute()
             try {
@@ -456,11 +479,7 @@ object MediaDownloader {
     ): T {
         coroutineContext.ensureActive()
         val call: Call = client.newCall(req)
-        val handle = coroutineContext[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) {
-                call.cancel()
-            }
-        }
+        val handle = bindCallCancellation(coroutineContext[Job], call)
         return try {
             call.execute().use { resp ->
                 coroutineContext.ensureActive()
@@ -480,10 +499,26 @@ object MediaDownloader {
         client: OkHttpClient,
         video: ExtractedVideo,
         cookieHeader: String?,
+    ): ProbeResult = probe(
+        client = client,
+        url = video.directUrl,
+        headers = video.headers,
+        cookieHeader = cookieHeader,
+        maxBytes = MAX_DOWNLOAD_BYTES,
+        prefixValidator = ::mediaPrefixError,
+    )
+
+    internal suspend fun probe(
+        client: OkHttpClient,
+        url: String,
+        headers: Map<String, String>,
+        cookieHeader: String?,
+        maxBytes: Long = MAX_DOWNLOAD_BYTES,
+        prefixValidator: (ByteArray, String?) -> String? = ::mediaPrefixError,
     ): ProbeResult {
         var openResp: CancellableResponse? = null
         return try {
-            val req = baseRequestBuilder(video.directUrl, video.headers, cookieHeader)
+            val req = baseRequestBuilder(url, headers, cookieHeader)
                 .header("Range", "bytes=0-${MEDIA_PREFIX_BYTES - 1}")
                 .get()
                 .build()
@@ -504,7 +539,7 @@ object MediaDownloader {
             }
             if (resp.code == 200 || resp.code == 206) {
                 val prefix = resp.body?.let(::responsePrefix) ?: byteArrayOf()
-                mediaPrefixError(prefix, ct)?.let { reason ->
+                prefixValidator(prefix, ct)?.let { reason ->
                     return ProbeResult(
                         ProbeInfo(
                             resolvedUrl = finalUrl,
@@ -517,10 +552,16 @@ object MediaDownloader {
             }
             when (resp.code) {
                 206 -> {
-                    val range = parseContentRange(resp.header("Content-Range"))
+                    val range = parseContentRange(resp.header("Content-Range"), maxBytes = Long.MAX_VALUE)
                         ?.takeIf { it.first == 0L && it.second == minOf(MEDIA_PREFIX_BYTES - 1L, it.third - 1L) }
                     val total = range?.third ?: -1L
-                    ProbeResult(ProbeInfo(resolvedUrl = finalUrl, totalBytes = total, supportsRange = total > 0L))
+                    ProbeResult(
+                        ProbeInfo(
+                            resolvedUrl = finalUrl,
+                            totalBytes = total,
+                            supportsRange = total in 1L..maxBytes,
+                        )
+                    )
                 }
                 200 -> {
                     val total = resp.header("Content-Length")?.toLongOrNull() ?: -1L
@@ -538,7 +579,7 @@ object MediaDownloader {
             throw ce
         } catch (_: Exception) {
             coroutineContext.ensureActive()
-            ProbeResult(ProbeInfo(resolvedUrl = video.directUrl, totalBytes = -1L, supportsRange = false))
+            ProbeResult(ProbeInfo(resolvedUrl = url, totalBytes = -1L, supportsRange = false))
         } finally {
             // Only a successful 200 response transfers ownership to the caller.
             openResp?.close()
@@ -793,12 +834,12 @@ object MediaDownloader {
         )
     }
 
-    private class ParallelDownloadResult(
+    internal class ParallelDownloadResult(
         val prefix: ByteArray,
         val contentType: String?,
     )
 
-    private suspend fun downloadParallelToTarget(
+    internal suspend fun downloadParallelToTarget(
         client: OkHttpClient,
         retryDelayMs: (Int) -> Long,
         targetUrl: String,
@@ -808,9 +849,11 @@ object MediaDownloader {
         threads: Int,
         target: RandomAccessTarget,
         onProgress: (DownloadState.Downloading) -> Unit,
+        maxBytes: Long = MAX_DOWNLOAD_BYTES,
+        prefixValidator: (ByteArray, String?) -> String? = ::mediaPrefixError,
     ): ParallelDownloadResult {
-        if (totalBytes !in 1L..MAX_DOWNLOAD_BYTES) throw IOException("Media exceeds download limit")
-        val segments = computeSegments(totalBytes, threads)
+        if (totalBytes !in 1L..maxBytes) throw IOException("Media exceeds download limit")
+        val segments = computeSegments(totalBytes, threads, maxBytes = maxBytes)
         val nextIndex = AtomicInteger(0)
         val downloaded = AtomicLong(0L)
         val lastReportTime = AtomicLong(System.currentTimeMillis())
@@ -848,7 +891,7 @@ object MediaDownloader {
                                         if (resp.code != 206) {
                                             throw HttpStatusException(resp.code, "HTTP ${resp.code} on range $offset-$end")
                                         }
-                                        if (!contentRangeMatches(resp.header("Content-Range"), offset, end, totalBytes)) {
+                                        if (!contentRangeMatches(resp.header("Content-Range"), offset, end, totalBytes, maxBytes = maxBytes)) {
                                             throw IOException("Range mismatch: expected bytes $offset-$end/$totalBytes")
                                         }
                                         val body = resp.body ?: throw IOException("Empty chunk body")
@@ -862,7 +905,7 @@ object MediaDownloader {
                                         }
                                         if (offset == 0L) {
                                             val prefix = responsePrefix(body)
-                                            mediaPrefixError(prefix, contentType)?.let {
+                                            prefixValidator(prefix, contentType)?.let {
                                                 throw InvalidMediaException(it)
                                             }
                                             capturedPrefix.set(prefix)
@@ -1006,6 +1049,14 @@ object MediaDownloader {
         },
         retryDelayMs: (Int) -> Long = { attempt -> 300L * attempt },
         firstResponse: CancellableResponse? = null,
+        maxBytes: Long = MAX_DOWNLOAD_BYTES,
+        prefixValidator: (ByteArray, String?) -> String? = ::mediaPrefixError,
+        allowUnknownLength: Boolean = false,
+        sizeLimitErrorMessage: String = "视频超过 800 MB 下载上限",
+        openOutputErrorMessage: String = "无法创建系统相册视频文件（请检查存储权限）",
+        shouldValidateIsoBmff: (ByteArray, String?) -> Boolean = { prefix, ct ->
+            MediaContent.classify(prefix, ct) == MediaContent.MediaKind.MP4
+        },
     ): DownloadState = withContext(Dispatchers.IO) {
         var pendingFirstResponse = firstResponse
         var lastFailure = DownloadState.Failed("网络下载失败：未知错误")
@@ -1046,21 +1097,40 @@ object MediaDownloader {
                     }
                     val body = resp.body ?: return@executeCancellable DownloadState.Failed("响应体为空")
                     val declaredLength = body.contentLength()
-                    if (declaredLength > MAX_DOWNLOAD_BYTES || expectedTotalBytes > MAX_DOWNLOAD_BYTES) {
-                        return@executeCancellable DownloadState.Failed("视频超过 800 MB 下载上限")
+                    if (declaredLength > maxBytes || expectedTotalBytes > maxBytes) {
+                        return@executeCancellable DownloadState.Failed(sizeLimitErrorMessage)
                     }
                     val rangeHeader = resp.header("Content-Range")
-                    if (!isCompleteSingleResponse(resp.code, rangeHeader, declaredLength, expectedTotalBytes)) {
+                    val hasKnownLength = isCompleteSingleResponse(
+                        code = resp.code,
+                        rangeHeader = rangeHeader,
+                        bodyLength = declaredLength,
+                        expectedTotalBytes = expectedTotalBytes,
+                        maxBytes = maxBytes,
+                    )
+                    val isAllowedUnknownLength = allowUnknownLength && resp.code == 200 &&
+                        declaredLength < 0L && expectedTotalBytes <= 0L
+                    if (!hasKnownLength && !isAllowedUnknownLength) {
                         return@executeCancellable DownloadState.Failed("服务器只返回了部分视频内容或未提供文件大小，已停止保存，请重新解析")
                     }
-                    val total = resolveExpectedTotalBytes(resp.code, rangeHeader, declaredLength, expectedTotalBytes)
-                    if (total !in 1L..MAX_DOWNLOAD_BYTES) {
-                        return@executeCancellable DownloadState.Failed("无法确认视频总大小，已停止保存，请重新解析")
+                    val total = if (hasKnownLength) {
+                        resolveExpectedTotalBytes(
+                            code = resp.code,
+                            rangeHeader = rangeHeader,
+                            bodyLength = declaredLength,
+                            probeTotalBytes = expectedTotalBytes,
+                            maxBytes = maxBytes,
+                        ).also { resolved ->
+                            if (resolved !in 1L..maxBytes) {
+                                return@executeCancellable DownloadState.Failed("无法确认视频总大小，已停止保存，请重新解析")
+                            }
+                        }
+                    } else {
+                        -1L
                     }
                     val prefix = responsePrefix(body)
-                    val mediaKind = MediaContent.classify(prefix, ct)
-                    if (!MediaContent.isSingleFile(mediaKind)) {
-                        return@executeCancellable DownloadState.Failed(INVALID_MEDIA_PREFIX_MSG)
+                    prefixValidator(prefix, ct)?.let { reason ->
+                        return@executeCancellable DownloadState.Failed(reason)
                     }
                     val outTarget = try {
                         openOutput()
@@ -1069,10 +1139,11 @@ object MediaDownloader {
                     } catch (_: Exception) {
                         coroutineContext.ensureActive()
                         null
-                    } ?: return@executeCancellable DownloadState.Failed("无法创建系统相册视频文件（请检查存储权限）")
+                    } ?: return@executeCancellable DownloadState.Failed(openOutputErrorMessage)
                     target = outTarget
                     networkIo = false
 
+                    var finalReadTotal = 0L
                     outTarget.stream.use { os ->
                         body.byteStream().use { input ->
                             val buf = ByteArray(IO_BUF_SIZE)
@@ -1086,24 +1157,28 @@ object MediaDownloader {
                                 val n = input.read(buf)
                                 networkIo = false
                                 if (n <= 0) break
-                                if (readTotal > MAX_DOWNLOAD_BYTES - n.toLong()) {
-                                    return@executeCancellable DownloadState.Failed("视频超过 800 MB 下载上限，已自动清理残余文件")
+                                if (readTotal > maxBytes - n.toLong()) {
+                                    return@executeCancellable DownloadState.Failed("$sizeLimitErrorMessage，已自动清理残余文件")
                                 }
-                                if (readTotal + n.toLong() > total) {
+                                if (total > 0L && readTotal + n.toLong() > total) {
                                     return@executeCancellable DownloadState.Failed("下载字节数超出预期（已收 ${readTotal + n} / $total 字节），已自动清理残余文件")
                                 }
                                 os.write(buf, 0, n)
                                 readTotal += n
                                 val now = System.currentTimeMillis()
                                 val dt = now - lastTime
-                                if (dt >= 250L || readTotal >= total) {
+                                if (dt >= 250L || (total > 0L && readTotal >= total)) {
                                     if (dt >= 250L) {
                                         val instant = ((readTotal - lastBytes) * 1000.0) / dt
                                         emaSpeed = if (emaSpeed <= 0.0) instant else (0.3 * instant + 0.7 * emaSpeed)
                                         lastTime = now
                                         lastBytes = readTotal
                                     }
-                                    val progress = (readTotal.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                                    val progress = if (total > 0L) {
+                                        (readTotal.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                                    } else {
+                                        -1f
+                                    }
                                     onProgress(
                                         DownloadState.Downloading(
                                             progress = progress,
@@ -1117,15 +1192,19 @@ object MediaDownloader {
                                 }
                             }
                             os.flush()
-                            if (readTotal != total) {
+                            if (readTotal <= 0L) {
+                                return@executeCancellable DownloadState.Failed("下载内容为空")
+                            }
+                            if (total > 0L && readTotal != total) {
                                 retryFailure = DownloadState.Failed("下载中断（已收 $readTotal / $total 字节），已自动清理残余文件")
                                 return@executeCancellable null
                             }
+                            finalReadTotal = readTotal
                         }
                     }
                     coroutineContext.ensureActive()
-                    if (mediaKind == MediaContent.MediaKind.MP4) {
-                        val validation = validateIsoBmff(outTarget, total)
+                    if (shouldValidateIsoBmff(prefix, ct)) {
+                        val validation = validateIsoBmff(outTarget, finalReadTotal)
                         if (validation is IsoBmffValidator.ValidationResult.Invalid) {
                             return@executeCancellable DownloadState.Failed("视频文件结构不完整或已截断，已自动清理残余文件，请重试")
                         }
@@ -1309,7 +1388,7 @@ object MediaDownloader {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val uri = target.uri ?: throw IOException("系统相册未能完成文件发布")
             val doneValues = ContentValues().apply {
-                put(MediaStore.Video.Media.IS_PENDING, 0)
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
             if (context.contentResolver.update(uri, doneValues, null, null) != 1) {
                 throw IOException("系统相册未能完成文件发布")
@@ -1337,6 +1416,13 @@ object MediaDownloader {
         override val cleanup: () -> Unit,
     ) : GalleryTarget
 
+    internal class LegacyFileTarget(
+        override val uri: Uri?,
+        override val uriString: String = uri?.toString().orEmpty(),
+        override val legacyFile: File,
+        override val cleanup: () -> Unit,
+    ) : GalleryTarget
+
     internal class RandomAccessTarget(
         val channel: FileChannel,
         override val uri: Uri?,
@@ -1344,6 +1430,7 @@ object MediaDownloader {
         override val legacyFile: File? = null,
         private val closeAction: () -> Unit,
         override val cleanup: () -> Unit,
+        val fileDescriptor: FileDescriptor? = null,
     ) : GalleryTarget, Closeable {
         private val closed = AtomicBoolean(false)
 
@@ -1357,18 +1444,29 @@ object MediaDownloader {
     internal fun supportsPendingGalleryWrites(sdk: Int): Boolean = sdk >= Build.VERSION_CODES.Q
 
     internal fun openRandomAccessOutput(context: Context, displayName: String, mimeType: String): RandomAccessTarget? {
-        // Legacy public Movies files have no IS_PENDING isolation. Use the existing
+        // Legacy public media files have no IS_PENDING isolation. Use the existing
         // sequential fallback instead of exposing an unvalidated sparse target.
         if (!supportsPendingGalleryWrites(Build.VERSION.SDK_INT)) return null
+        val images = mimeType.startsWith("image/")
+        val audio = mimeType.startsWith("audio/")
+        val directory = when {
+            images -> Environment.DIRECTORY_PICTURES
+            audio -> Environment.DIRECTORY_MUSIC
+            else -> Environment.DIRECTORY_MOVIES
+        }
+        val collection = when {
+            images -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            audio -> MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            else -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        }
         return try {
             val values = ContentValues().apply {
-                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
-                put(MediaStore.Video.Media.MIME_TYPE, mimeType)
-                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/$GALLERY_SUBDIR")
-                put(MediaStore.Video.Media.IS_PENDING, 1)
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "$directory/$GALLERY_SUBDIR")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
             val resolver = context.contentResolver
-            val collection = MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
             val uri = synchronized(pendingRowsLock) {
                 val pendingUri = resolver.insert(collection, values) ?: return null
                 registerActivePendingUri(pendingUri.toString())
@@ -1402,7 +1500,34 @@ object MediaDownloader {
                     runCatching { resolver.delete(uri, null, null) }
                     synchronized(pendingRowsLock) { unregisterActivePendingUri(uriStr) }
                 },
+                fileDescriptor = pfd?.fileDescriptor,
             )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun openLegacyMediaFile(displayName: String, mimeType: String): LegacyFileTarget? {
+        val images = mimeType.startsWith("image/")
+        val audio = mimeType.startsWith("audio/")
+        val directory = when {
+            images -> Environment.DIRECTORY_PICTURES
+            audio -> Environment.DIRECTORY_MUSIC
+            else -> Environment.DIRECTORY_MOVIES
+        }
+        return try {
+            @Suppress("DEPRECATION")
+            val dir = File(
+                Environment.getExternalStoragePublicDirectory(directory),
+                GALLERY_SUBDIR,
+            )
+            if (!dir.exists()) dir.mkdirs()
+            val file = File(dir, displayName)
+            val uri = Uri.fromFile(file)
+            LegacyFileTarget(uri = uri, uriString = uri.toString(), legacyFile = file) {
+                runCatching { file.delete() }
+                Unit
+            }
         } catch (_: Exception) {
             null
         }

@@ -5,17 +5,26 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.Build
 import com.videoextractor.app.core.HttpClients
+import com.videoextractor.app.core.IsoBmffValidator
 import com.videoextractor.app.core.UrlUtils
+import com.videoextractor.app.download.MediaDownloader
+import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractResult
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.Closeable
 import java.io.File
+import java.io.FileDescriptor
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -36,11 +45,53 @@ internal data class AudioSource(
     val filesizeBytes: Long? = null,
 )
 
+internal interface AudioOutputStore {
+    fun openOutputStream(displayName: String, mimeType: String): MediaDownloader.OutputTarget?
+    fun openRandomAccess(displayName: String, mimeType: String): MediaDownloader.RandomAccessTarget?
+    fun openMuxTarget(displayName: String, mimeType: String): MediaDownloader.GalleryTarget?
+    fun markComplete(target: MediaDownloader.GalleryTarget, mimeType: String)
+}
+
+internal class AndroidAudioOutputStore(private val context: Context) : AudioOutputStore {
+    override fun openOutputStream(displayName: String, mimeType: String): MediaDownloader.OutputTarget? =
+        MediaDownloader.openOutputStream(context, displayName, mimeType)
+
+    override fun openRandomAccess(displayName: String, mimeType: String): MediaDownloader.RandomAccessTarget? =
+        MediaDownloader.openRandomAccessOutput(context, displayName, mimeType)
+
+    override fun openMuxTarget(displayName: String, mimeType: String): MediaDownloader.GalleryTarget? =
+        if (MediaDownloader.supportsPendingGalleryWrites(Build.VERSION.SDK_INT)) {
+            MediaDownloader.openRandomAccessOutput(context, displayName, mimeType)
+        } else {
+            MediaDownloader.openLegacyMediaFile(displayName, mimeType)
+        }
+
+    override fun markComplete(target: MediaDownloader.GalleryTarget, mimeType: String) {
+        MediaDownloader.markMediaStoreComplete(context, target, mimeType)
+    }
+}
+
+internal class AudioDownloadConfig(
+    val httpClient: OkHttpClient = HttpClients.downloadH1,
+    val singleStreamClient: OkHttpClient = HttpClients.download,
+    val cookieProvider: (String) -> String? = HttpClients::webViewCookiesFor,
+    val availableBytesProvider: (File) -> Long = MediaDownloader::availableBytesAt,
+    val tempDirProvider: () -> File,
+    val audioStore: AudioOutputStore,
+    val urlValidator: (String) -> Boolean = AudioExtractor::allowed,
+    val retryDelayMs: (Int) -> Long = { attempt -> 300L * attempt },
+    val muxerRunner: suspend (File, MediaDownloader.GalleryTarget) -> Unit = { src, dest ->
+        AudioExtractor.extractAudioTrackToM4a(src, dest)
+    },
+)
+
 internal object AudioExtractor {
     internal const val MAX_AUDIO_BYTES = 128L * 1024L * 1024L
     private const val SNIFF_BYTES = 4096
-    private const val COPY_BUFFER_BYTES = 64 * 1024
     private const val DEFAULT_SAMPLE_BUFFER_BYTES = 256 * 1024
+    private const val CACHE_RESERVE_BYTES = 10L * 1024L * 1024L
+    private const val AUDIO_SIZE_LIMIT_MSG = "文件超过 128 MiB 上限，已取消"
+    private const val INVALID_AUDIO_PREFIX_MSG = "下载地址未返回受支持的音频文件"
 
     internal val AUDIO_EXTENSIONS = setOf("m4a", "mp3", "opus", "aac", "ogg", "weba", "flac", "wav")
 
@@ -111,6 +162,9 @@ internal object AudioExtractor {
         return null
     }
 
+    internal fun audioPrefixError(prefix: ByteArray, contentType: String?): String? =
+        if (classifyAudioPrefix(prefix, contentType) != null) null else INVALID_AUDIO_PREFIX_MSG
+
     private fun looksLikeMp3Frame(prefix: ByteArray): Boolean {
         if (prefix.size < 4) return false
         val b0 = prefix[0].toInt() and 0xFF
@@ -134,16 +188,25 @@ internal object AudioExtractor {
         return sampleRate != 0x0F
     }
 
-    private fun allowed(url: String): Boolean =
+    internal fun allowed(url: String): Boolean =
         url.length <= 8192 && UrlUtils.isHttpsUrl(url) && !UrlUtils.isNonPublicUrl(url) &&
             UrlUtils.checkBlocked(url) == null
+
+    private fun sanitizeHeaders(headers: Map<String, String>): Map<String, String> =
+        headers.filter { (k, v) ->
+            k.isNotBlank() && v.isNotBlank() &&
+                !k.equals("Host", ignoreCase = true) &&
+                !k.equals("Accept-Encoding", ignoreCase = true) &&
+                !k.equals("Content-Length", ignoreCase = true) &&
+                !k.equals("Cookie", ignoreCase = true)
+        }
 
     private fun titleFromUrl(url: String): String {
         val segment = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
         return segment.substringBeforeLast('.').takeIf { it.isNotBlank() }?.take(64) ?: "audio"
     }
 
-    private fun probeDirectAudio(url: String): AudioSource? {
+    private suspend fun probeDirectAudio(url: String): AudioSource? {
         val hintExt = directAudioExtension(url) ?: return null
         if (!allowed(url)) throw AudioError("不支持该链接或地址不安全")
         val client = HttpClients.default.newBuilder()
@@ -156,7 +219,7 @@ internal object AudioExtractor {
             .header("Accept-Encoding", "identity")
             .get()
             .build()
-        client.newCall(req).execute().use { resp ->
+        return MediaDownloader.executeCancellable(client, req) { resp ->
             if (!resp.isSuccessful) {
                 throw AudioError("无法读取音频直链（HTTP ${resp.code}）")
             }
@@ -173,7 +236,7 @@ internal object AudioExtractor {
                 ?: throw AudioError("链接未返回受支持的音频文件")
             val ext = if (kind.first == "ogg" && hintExt == "opus") "opus" else kind.first
             val len = resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0 }
-            return AudioSource(
+            AudioSource(
                 title = titleFromUrl(finalUrl),
                 url = finalUrl,
                 pageUrl = url,
@@ -238,97 +301,337 @@ internal object AudioExtractor {
         }
     }
 
-    suspend fun downloadToAudioFile(
+    suspend fun saveToMusic(
         context: Context,
         source: AudioSource,
         onStatus: (String) -> Unit = {},
-    ): File = withContext(Dispatchers.IO) {
-        if (!allowed(source.url)) {
+    ) {
+        saveToMusic(
+            config = AudioDownloadConfig(
+                tempDirProvider = { context.cacheDir },
+                audioStore = AndroidAudioOutputStore(context),
+            ),
+            source = source,
+            onStatus = onStatus,
+        )
+    }
+
+    internal suspend fun saveToMusic(
+        config: AudioDownloadConfig,
+        source: AudioSource,
+        onStatus: (String) -> Unit = {},
+    ) = withContext(Dispatchers.IO) {
+        if (!config.urlValidator(source.url)) {
             throw AudioError("音频地址不安全或不受支持")
         }
-        val cacheDir = context.cacheDir
-        val token = UUID.randomUUID().toString()
-        val srcExt = if (source.isAudioOnly) source.extension else "mp4"
-        val tempFile = File(cacheDir, "ve_audio_src_$token.$srcExt")
-        val outFile = if (source.isAudioOnly) tempFile else File(cacheDir, "ve_audio_$token.m4a")
+        val cleanHeaders = sanitizeHeaders(source.headers)
+        if (source.isAudioOnly) {
+            onStatus("正在下载音频…")
+            val safeExt = source.extension.ifBlank { "m4a" }
+            val displayName = "Audio_${UUID.randomUUID()}.$safeExt"
+            val mimeType = source.mime.ifBlank { mimeForExtension(safeExt) }
+            downloadWithSharedEngine(
+                config = config,
+                sourceUrl = source.url,
+                headers = cleanHeaders,
+                displayName = displayName,
+                prefixValidator = ::audioPrefixError,
+                openRandomAccess = { config.audioStore.openRandomAccess(displayName, mimeType) },
+                openOutput = { config.audioStore.openOutputStream(displayName, mimeType) },
+                markComplete = { target -> config.audioStore.markComplete(target, mimeType) },
+                openOutputErrorMessage = "无法创建音乐目录文件",
+            )
+            return@withContext
+        }
+
+        onStatus("正在下载媒体以无损抽取音轨…")
+        val cacheDir = config.tempDirProvider()
+        val tempFile = File(cacheDir, "${MediaDownloader.TMP_PREFIX}audio_src_${UUID.randomUUID()}.tmp")
+        MediaDownloader.registerActiveTempFile(tempFile)
+        var destTarget: MediaDownloader.GalleryTarget? = null
+        var completed = false
         try {
-            onStatus(if (source.isAudioOnly) "正在下载音频…" else "正在下载媒体以无损抽取音轨…")
-            val parsedUrl = source.url.toHttpUrlOrNull()
-                ?: throw AudioError("无效的音频链接")
-            val client = HttpClients.playback(source.url)
-            val reqBuilder = Request.Builder()
-                .url(parsedUrl)
-                .header("Accept-Encoding", "identity")
-                .get()
-            source.headers.forEach { (k, v) ->
-                if (k.isNotBlank() && v.isNotBlank() && !k.equals("Host", true) &&
-                    !k.equals("Accept-Encoding", true) && !k.equals("Content-Length", true)
-                ) {
-                    reqBuilder.header(k, v)
+            downloadWithSharedEngine(
+                config = config,
+                sourceUrl = source.url,
+                headers = cleanHeaders,
+                displayName = tempFile.name,
+                prefixValidator = MediaDownloader::mediaPrefixError,
+                openRandomAccess = {
+                    runCatching {
+                        val raf = RandomAccessFile(tempFile, "rw")
+                        val closeAction = {
+                            runCatching { raf.close() }
+                            Unit
+                        }
+                        MediaDownloader.RandomAccessTarget(
+                            channel = raf.channel,
+                            uri = null,
+                            uriString = tempFile.absolutePath,
+                            legacyFile = tempFile,
+                            closeAction = closeAction,
+                            cleanup = {
+                                closeAction()
+                                runCatching { tempFile.delete() }
+                                Unit
+                            },
+                            fileDescriptor = raf.fd,
+                        )
+                    }.getOrNull()
+                },
+                openOutput = {
+                    runCatching {
+                        val fos = FileOutputStream(tempFile)
+                        MediaDownloader.OutputTarget(
+                            stream = fos,
+                            uri = null,
+                            uriString = tempFile.absolutePath,
+                            legacyFile = tempFile,
+                            cleanup = {
+                                runCatching { fos.close() }
+                                runCatching { tempFile.delete() }
+                                Unit
+                            },
+                        )
+                    }.getOrNull()
+                },
+                markComplete = { /* Keep temp MP4 in cacheDir for demuxing; cleaned up in finally. */ },
+                openOutputErrorMessage = "无法创建临时缓存文件",
+            )
+
+            coroutineContext.ensureActive()
+            onStatus("正在无损抽取 AAC 音轨 (.m4a)…")
+            val displayName = "Audio_${UUID.randomUUID()}.m4a"
+            val mimeType = "audio/mp4"
+            val target = config.audioStore.openMuxTarget(displayName, mimeType)
+                ?: throw IOException("无法创建音乐目录文件")
+            destTarget = target
+
+            config.muxerRunner(tempFile, target)
+            if (target is Closeable) {
+                target.close()
+            }
+            coroutineContext.ensureActive()
+            config.audioStore.markComplete(target, mimeType)
+            completed = true
+        } finally {
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { tempFile.delete() }
+                MediaDownloader.unregisterActiveTempFile(tempFile)
+                if (!completed) {
+                    runCatching { (destTarget as? Closeable)?.close() }
+                    runCatching { destTarget?.cleanup?.invoke() }
                 }
             }
-            val scopedReq = HttpClients.scopedPlaybackRequest(reqBuilder.build(), source.url)
-            client.newCall(scopedReq).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    throw AudioError("音频下载失败（HTTP ${resp.code}）")
+        }
+    }
+
+    private suspend fun downloadWithSharedEngine(
+        config: AudioDownloadConfig,
+        sourceUrl: String,
+        headers: Map<String, String>,
+        displayName: String,
+        prefixValidator: (ByteArray, String?) -> String?,
+        openRandomAccess: () -> MediaDownloader.RandomAccessTarget?,
+        openOutput: () -> MediaDownloader.OutputTarget?,
+        markComplete: (MediaDownloader.GalleryTarget) -> Unit,
+        openOutputErrorMessage: String,
+    ) {
+        val originCookie = config.cookieProvider(sourceUrl)
+        val cacheDir = config.tempDirProvider()
+        val probeResult = MediaDownloader.probe(
+            client = config.singleStreamClient,
+            url = sourceUrl,
+            headers = headers,
+            cookieHeader = originCookie,
+            maxBytes = MAX_AUDIO_BYTES,
+            prefixValidator = prefixValidator,
+        )
+        val probeInfo = probeResult.info
+        var liveProbeResponse = probeResult.openResponse
+        val availBytes: Long
+        try {
+            coroutineContext.ensureActive()
+
+            if (!config.urlValidator(probeInfo.resolvedUrl)) {
+                throw AudioError("音频地址不安全或不受支持")
+            }
+            if (probeInfo.invalidContentType != null) {
+                throw AudioError(INVALID_AUDIO_PREFIX_MSG)
+            }
+            probeInfo.invalidMediaReason?.let { throw AudioError(it) }
+
+            if (probeInfo.totalBytes > MAX_AUDIO_BYTES) {
+                throw AudioError(AUDIO_SIZE_LIMIT_MSG)
+            }
+
+            availBytes = config.availableBytesProvider(cacheDir)
+            if (probeInfo.totalBytes > 0L && !MediaDownloader.hasStorageCapacity(
+                    availableBytes = availBytes,
+                    totalBytes = probeInfo.totalBytes,
+                    copies = 1,
+                    reserveBytes = CACHE_RESERVE_BYTES,
+                )
+            ) {
+                throw AudioError("设备可用存储空间不足，无法保存该音频")
+            }
+
+            if (liveProbeResponse != null) {
+                val initialResponse = liveProbeResponse
+                liveProbeResponse = null
+                val state = try {
+                    MediaDownloader.downloadSingleStreamWithTarget(
+                        targetUrl = sourceUrl,
+                        headers = headers,
+                        cookieHeader = originCookie,
+                        displayName = displayName,
+                        expectedTotalBytes = probeInfo.totalBytes,
+                        client = config.singleStreamClient,
+                        openOutput = openOutput,
+                        validateIsoBmff = { _, _ -> IsoBmffValidator.ValidationResult.Valid },
+                        markComplete = markComplete,
+                        onProgress = {},
+                        retryDelayMs = config.retryDelayMs,
+                        firstResponse = initialResponse,
+                        maxBytes = MAX_AUDIO_BYTES,
+                        prefixValidator = prefixValidator,
+                        allowUnknownLength = true,
+                        sizeLimitErrorMessage = AUDIO_SIZE_LIMIT_MSG,
+                        openOutputErrorMessage = openOutputErrorMessage,
+                        shouldValidateIsoBmff = { _, _ -> false },
+                    )
+                } catch (t: Throwable) {
+                    initialResponse.close()
+                    throw t
                 }
-                val declared = resp.header("Content-Length")?.toLongOrNull()
-                if (declared != null && declared > MAX_AUDIO_BYTES) {
-                    throw AudioError("文件超过 128 MiB 上限，已取消")
+                if (state is DownloadState.Failed) {
+                    throw AudioError(state.error)
                 }
-                val body = resp.body ?: throw AudioError("服务器未返回内容")
-                val input = body.byteStream()
-                val buf = ByteArray(COPY_BUFFER_BYTES)
-                var written = 0L
-                val prefix = ByteArray(SNIFF_BYTES)
-                var prefixLen = 0
-                var checked = false
-                FileOutputStream(tempFile).use { os ->
-                    while (true) {
-                        coroutineContext.ensureActive()
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        written += n
-                        if (written > MAX_AUDIO_BYTES) {
-                            throw AudioError("文件超过 128 MiB 上限，已取消")
-                        }
-                        if (!checked && prefixLen < SNIFF_BYTES) {
-                            val take = minOf(n, SNIFF_BYTES - prefixLen)
-                            System.arraycopy(buf, 0, prefix, prefixLen, take)
-                            prefixLen += take
-                            if (prefixLen >= 64) {
-                                if (source.isAudioOnly && classifyAudioPrefix(prefix.copyOf(prefixLen), resp.header("Content-Type")) == null) {
-                                    throw AudioError("下载地址未返回受支持的音频文件")
-                                }
-                                checked = true
-                            }
-                        }
-                        os.write(buf, 0, n)
+                return
+            }
+        } finally {
+            liveProbeResponse?.close()
+        }
+
+        val effectiveUrl = probeInfo.resolvedUrl
+        val effectiveCookies = config.cookieProvider(effectiveUrl)
+        val canUseParallel = MediaDownloader.hasStorageCapacity(
+            availableBytes = availBytes,
+            totalBytes = probeInfo.totalBytes,
+            copies = 1,
+            reserveBytes = CACHE_RESERVE_BYTES,
+        )
+        val threads = if (probeInfo.supportsRange && canUseParallel) {
+            MediaDownloader.chooseThreadCount(probeInfo.totalBytes)
+        } else {
+            1
+        }
+
+        var fallbackUrl = effectiveUrl
+        var fallbackCookies = effectiveCookies
+
+        if (threads > 1 && probeInfo.totalBytes >= MediaDownloader.MIN_PARALLEL_BYTES) {
+            val target = try {
+                openRandomAccess()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                null
+            }
+            if (target != null) {
+                var completed = false
+                try {
+                    val result = MediaDownloader.downloadParallelToTarget(
+                        client = config.httpClient,
+                        retryDelayMs = config.retryDelayMs,
+                        targetUrl = effectiveUrl,
+                        headers = headers,
+                        cookieHeader = effectiveCookies,
+                        totalBytes = probeInfo.totalBytes,
+                        threads = threads,
+                        target = target,
+                        onProgress = {},
+                        maxBytes = MAX_AUDIO_BYTES,
+                        prefixValidator = prefixValidator,
+                    )
+                    coroutineContext.ensureActive()
+                    prefixValidator(result.prefix, result.contentType)?.let { reason ->
+                        throw AudioError(reason)
                     }
-                    os.flush()
-                }
-                if (written <= 0L) {
-                    throw AudioError("下载内容为空")
-                }
-                if (declared != null && declared > 0L && written != declared) {
-                    throw AudioError("音频文件下载不完整")
+                    coroutineContext.ensureActive()
+                    markComplete(target)
+                    completed = true
+                    return
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: AudioError) {
+                    throw e
+                } catch (e: MediaDownloader.InvalidMediaException) {
+                    throw AudioError(e.message ?: INVALID_AUDIO_PREFIX_MSG)
+                } catch (e: MediaDownloader.HttpStatusException) {
+                    coroutineContext.ensureActive()
+                    if (e.code == 403 || e.code == 410) {
+                        fallbackUrl = sourceUrl
+                        fallbackCookies = originCookie
+                    }
+                } catch (e: IOException) {
+                    coroutineContext.ensureActive()
+                    val msg = e.message.orEmpty()
+                    if (msg.contains("ENOSPC", ignoreCase = true) || msg.contains("No space", ignoreCase = true)) {
+                        throw AudioError("设备存储空间不足")
+                    }
+                    // Fall back to single-stream download.
+                } catch (_: Exception) {
+                    coroutineContext.ensureActive()
+                } finally {
+                    if (!completed) {
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            runCatching { target.close() }
+                            runCatching { target.cleanup() }
+                        }
+                    }
                 }
             }
-            if (!source.isAudioOnly) {
-                coroutineContext.ensureActive()
-                onStatus("正在无损抽取 AAC 音轨 (.m4a)…")
-                extractAudioTrackToM4a(tempFile, outFile)
-                tempFile.delete()
-            }
-            outFile
-        } catch (t: Throwable) {
-            tempFile.delete()
-            if (outFile != tempFile) outFile.delete()
-            throw t
+        }
+
+        val state = MediaDownloader.downloadSingleStreamWithTarget(
+            targetUrl = fallbackUrl,
+            headers = headers,
+            cookieHeader = fallbackCookies,
+            displayName = displayName,
+            expectedTotalBytes = probeInfo.totalBytes,
+            client = config.singleStreamClient,
+            openOutput = openOutput,
+            validateIsoBmff = { _, _ -> IsoBmffValidator.ValidationResult.Valid },
+            markComplete = markComplete,
+            onProgress = {},
+            retryDelayMs = config.retryDelayMs,
+            maxBytes = MAX_AUDIO_BYTES,
+            prefixValidator = prefixValidator,
+            allowUnknownLength = true,
+            sizeLimitErrorMessage = AUDIO_SIZE_LIMIT_MSG,
+            openOutputErrorMessage = openOutputErrorMessage,
+            shouldValidateIsoBmff = { _, _ -> false },
+        )
+        if (state is DownloadState.Failed) {
+            throw AudioError(state.error)
         }
     }
 
     internal suspend fun extractAudioTrackToM4a(srcFile: File, destFile: File) {
+        extractAudioTrackToM4a(srcFile = srcFile, destFd = null, destFile = destFile)
+    }
+
+    internal suspend fun extractAudioTrackToM4a(srcFile: File, destTarget: MediaDownloader.GalleryTarget) {
+        val destFd = (destTarget as? MediaDownloader.RandomAccessTarget)?.fileDescriptor
+        extractAudioTrackToM4a(srcFile = srcFile, destFd = destFd, destFile = destTarget.legacyFile)
+    }
+
+    private suspend fun extractAudioTrackToM4a(
+        srcFile: File,
+        destFd: FileDescriptor?,
+        destFile: File?,
+    ) {
         val extractor = MediaExtractor()
         var muxer: MediaMuxer? = null
         var started = false
@@ -353,7 +656,14 @@ internal object AudioExtractor {
                 throw AudioError("当前音轨编码（$trackMime）暂不支持在手机端无损封装为 M4A")
             }
             extractor.selectTrack(audioTrackIndex)
-            muxer = MediaMuxer(destFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = when {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && destFd != null ->
+                    MediaMuxer(destFd, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                destFile != null ->
+                    MediaMuxer(destFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                else ->
+                    throw AudioError("无法创建音乐目录文件")
+            }
             val muxTrack = muxer.addTrack(audioFormat)
             muxer.start()
             started = true
@@ -384,11 +694,15 @@ internal object AudioExtractor {
             if (totalBytes <= 0L) {
                 throw AudioError("未能从视频中读取到音频采样")
             }
+            muxer.stop()
+            started = false
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: AudioError) {
-            destFile.delete()
+            destFile?.delete()
             throw e
         } catch (e: Exception) {
-            destFile.delete()
+            destFile?.delete()
             throw AudioError("音频轨道抽取失败：${e.message ?: "格式不支持"}")
         } finally {
             runCatching { extractor.release() }

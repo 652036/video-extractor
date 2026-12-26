@@ -1,7 +1,6 @@
 package com.videoextractor.app.ui
 
 import android.Manifest
-import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -36,36 +35,11 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.videoextractor.app.core.HttpClients
-import com.videoextractor.app.download.MediaDownloader
 import com.videoextractor.app.engine.AudioError
 import com.videoextractor.app.engine.AudioExtractor
 import com.videoextractor.app.engine.AudioSource
-import java.io.File
-import java.io.FileInputStream
-import java.io.IOException
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-
-internal fun saveAudio(context: Context, file: File, source: AudioSource) {
-    val safeExt = source.extension.ifBlank { "m4a" }
-    val name = "Audio_${UUID.randomUUID()}.$safeExt"
-    val target = MediaDownloader.openOutputStream(context, name, source.mime)
-        ?: throw IOException("无法创建音乐目录文件")
-    try {
-        target.stream.use { out ->
-            FileInputStream(file).use { input ->
-                input.copyTo(out, bufferSize = 64 * 1024)
-            }
-        }
-        MediaDownloader.markMediaStoreComplete(context, target, source.mime)
-    } catch (failure: Exception) {
-        target.cleanup()
-        throw failure
-    }
-}
 
 @OptIn(UnstableApi::class)
 @Composable
@@ -133,12 +107,10 @@ internal fun AudioDialog(input: String, onDismiss: () -> Unit, onCopy: (String) 
         if (saving) return
         saving = true
         scope.launch {
-            var tempFile: File? = null
             try {
-                tempFile = AudioExtractor.downloadToAudioFile(context, current) { stage ->
+                AudioExtractor.saveToMusic(context, current) { stage ->
                     status = stage
                 }
-                withContext(Dispatchers.IO) { saveAudio(context, tempFile, current) }
                 status = "已保存至音乐目录 Music/VideoExtractor"
             } catch (e: CancellationException) {
                 throw e
@@ -147,7 +119,6 @@ internal fun AudioDialog(input: String, onDismiss: () -> Unit, onCopy: (String) 
             } catch (_: Exception) {
                 status = "保存失败，请检查存储权限和剩余空间"
             } finally {
-                tempFile?.delete()
                 saving = false
             }
         }
