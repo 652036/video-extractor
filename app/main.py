@@ -48,6 +48,7 @@ from .cookies import (
     validate_browser,
 )
 from .download import DownloadLimitExceeded, DownloadTimedOut, cleanup_job_artifacts, materialize
+from .engines.sharepage import close_client as close_sharepage_client
 from .engines.ytdlp import YtDlpEngine
 from .extract import engines_status, extract_media, normalize_input
 from .jobs import STORE, JobStore
@@ -170,6 +171,7 @@ async def _lifespan(_app: FastAPI):
         await EXTRACT_PROCESS_WORK.close()
         await DOWNLOAD_PROCESS_WORK.close()
         await close_preview_client()
+        await close_sharepage_client()
         await images.close_client()
         _IMAGE_JOBS.close()
         await anyio.to_thread.run_sync(_AUDIO_JOBS.close)

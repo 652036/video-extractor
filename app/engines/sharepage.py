@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from http.cookiejar import Cookie
+import asyncio
+import copy
+from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 import json
 import html as html_lib
 import re
@@ -10,11 +12,19 @@ import time
 from typing import Any
 from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
+import anyio
 import httpx
 
 from ..config import MOBILE_UA, SHARE_TIMEOUT, UA
 from ..cookies import current, httpx_cookie_jar
-from ..network import BlockedUrlError, ensure_allowed_url, policy_client, validate_and_resolve_url
+from ..network import (
+    BlockedUrlError,
+    ensure_allowed_url,
+    ensure_allowed_url_static,
+    policy_async_client,
+    policy_client,
+    validate_and_resolve_url,
+)
 from ..redaction import redact_exception, redact_text, redact_url
 from ..urls import aweme_id_of, expand_share_url, is_douyin, is_kuaishou, photo_id_of
 from ..util import hostname_of
@@ -232,10 +242,214 @@ def _ok(url: str, *, title: str, direct: str, extractor_key: str, platform: str,
 
 
 class _Resp:
-    def __init__(self, url: str, text: str, status_code: int = 200):
+    def __init__(self, url: str, text: str, status_code: int = 200, headers: httpx.Headers | None = None):
         self.url = url
         self.text = text
         self.status_code = status_code
+        self.headers = headers if headers is not None else httpx.Headers()
+
+
+_ASYNC_LIMITS = httpx.Limits(
+    max_connections=32,
+    max_keepalive_connections=16,
+    keepalive_expiry=30.0,
+)
+_MAX_REDIRECTS = 10
+_MAX_PROBE_CONCURRENCY = 4
+_ASYNC_CLIENT: httpx.AsyncClient | None = None
+_ASYNC_CLIENT_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+class _NoStoreCookiePolicy(DefaultCookiePolicy):
+    """Prevent the shared share-page client from storing or sending any cookies."""
+
+    def set_ok(self, cookie, request) -> bool:
+        return False
+
+    def return_ok(self, cookie, request) -> bool:
+        return False
+
+
+def _get_async_client() -> httpx.AsyncClient:
+    global _ASYNC_CLIENT, _ASYNC_CLIENT_LOOP
+    loop = asyncio.get_running_loop()
+    if _ASYNC_CLIENT is None or _ASYNC_CLIENT.is_closed or _ASYNC_CLIENT_LOOP is not loop:
+        _ASYNC_CLIENT = policy_async_client(
+            follow_redirects=False,
+            limits=_ASYNC_LIMITS,
+            cookies=CookieJar(policy=_NoStoreCookiePolicy()),
+            trust_env=False,
+        )
+        _ASYNC_CLIENT_LOOP = loop
+    return _ASYNC_CLIENT
+
+
+async def close_client() -> None:
+    """Close the shared async share-page HTTP client."""
+    global _ASYNC_CLIENT, _ASYNC_CLIENT_LOOP
+    client, _ASYNC_CLIENT, _ASYNC_CLIENT_LOOP = _ASYNC_CLIENT, None, None
+    if client is not None and not client.is_closed:
+        await client.aclose()
+
+
+def _clone_cookies(cookies: httpx.Cookies) -> httpx.Cookies:
+    policy = getattr(cookies.jar, "_policy", None)
+    jar = CookieJar(policy=copy.copy(policy) if policy is not None else None)
+    for cookie in cookies.jar:
+        jar.set_cookie(copy.copy(cookie))
+    return httpx.Cookies(jar)
+
+
+def _default_port(url: httpx.URL) -> int | None:
+    if url.port is not None:
+        return url.port
+    if url.scheme == "http":
+        return 80
+    if url.scheme == "https":
+        return 443
+    return None
+
+
+def _same_origin(first: httpx.URL, second: httpx.URL) -> bool:
+    return (
+        first.scheme == second.scheme
+        and first.host == second.host
+        and _default_port(first) == _default_port(second)
+    )
+
+
+def _resolve_redirect_url(request: httpx.Request, response: httpx.Response) -> httpx.URL:
+    location = response.headers["location"]
+    next_url = httpx.URL(location)
+    if next_url.scheme and not next_url.host:
+        next_url = next_url.copy_with(host=request.url.host)
+    if next_url.is_relative_url:
+        next_url = request.url.join(next_url)
+    if request.url.fragment and not next_url.fragment:
+        next_url = next_url.copy_with(fragment=request.url.fragment)
+    if next_url.scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported redirect scheme: {next_url.scheme}")
+    return next_url
+
+
+def _hop_headers(origin: httpx.URL, target: httpx.URL, merged: dict[str, str], cookies: httpx.Cookies) -> dict[str, str]:
+    if _same_origin(origin, target):
+        request_headers = dict(merged)
+    else:
+        allowed = {"accept", "accept-encoding", "accept-language", "range", "user-agent"}
+        request_headers = {key: value for key, value in merged.items() if key.lower() in allowed}
+    cookie_request = httpx.Request("GET", str(target))
+    cookies.set_cookie_header(cookie_request)
+    if cookie_header := cookie_request.headers.get("Cookie"):
+        request_headers["Cookie"] = cookie_header
+    else:
+        request_headers.pop("Cookie", None)
+    return request_headers
+
+
+def _fetch_curl_fallback(url: str, merged: dict[str, str], cookies: httpx.Cookies, timeout: float) -> _Resp:
+    from curl_cffi import requests as cf
+    from curl_cffi.const import CurlOpt
+
+    origin = httpx.URL(url)
+    current_url = url
+    # Reuse a single curl_cffi Session across redirect hops while pinning each hop's
+    # validated IP via CurlOpt.RESOLVE.
+    with cf.Session(impersonate="chrome131", trust_env=False) as curl:
+        for _ in range(5):
+            resolved_ips = validate_and_resolve_url(current_url, require_resolution=True)
+            target = httpx.URL(current_url)
+            request_headers = _hop_headers(origin, target, merged, cookies)
+            port = _default_port(target) or 443
+            pinned_ip = resolved_ips[0]
+            if ":" in pinned_ip:
+                pinned_ip = f"[{pinned_ip}]"
+            r = curl.get(
+                current_url,
+                timeout=timeout,
+                allow_redirects=False,
+                headers=request_headers,
+                curl_options={CurlOpt.RESOLVE: [f"{target.raw_host.decode()}:{port}:{pinned_ip}"]},
+            )
+            if r.status_code in {301, 302, 303, 307, 308}:
+                location = r.headers.get("location")
+                if not location:
+                    raise RuntimeError("redirect missing Location")
+                next_url = urljoin(str(r.url), location)
+                ensure_allowed_url(next_url)
+                current_url = next_url
+                continue
+            if r.status_code >= 400:
+                raise RuntimeError(f"HTTP {r.status_code}")
+            return _Resp(str(r.url), r.text or "", r.status_code)
+    raise RuntimeError("too many redirects")
+
+
+async def _fetch_async(
+    url: str,
+    headers: dict[str, str],
+    timeout: float = 8.0,
+    *,
+    client: httpx.AsyncClient | None = None,
+    cookies: httpx.Cookies | None = None,
+) -> httpx.Response | _Resp:
+    extras = {"Accept-Encoding": "gzip, deflate"}
+    # Caller headers must never override the scoped jar, including curl fallback.
+    merged = {**extras, **{key: value for key, value in headers.items() if key.lower() != "cookie"}}
+    req_cookies = (
+        cookies
+        if cookies is not None
+        else httpx.Cookies(await anyio.to_thread.run_sync(httpx_cookie_jar, current()))
+    )
+    http_client = client if client is not None else _get_async_client()
+    fetch_deadline = time.monotonic() + max(0.1, timeout)
+    last_err: Exception | None = None
+    try:
+        origin = httpx.URL(url)
+        current_url = url
+        for _ in range(_MAX_REDIRECTS):
+            remain = fetch_deadline - time.monotonic()
+            if remain <= 0:
+                raise httpx.TimeoutException("share-page fetch timed out")
+            target = httpx.URL(current_url)
+            request_headers = _hop_headers(origin, target, merged, req_cookies)
+            resp = await http_client.get(
+                current_url,
+                headers=request_headers,
+                timeout=remain,
+                follow_redirects=False,
+            )
+            req_cookies.extract_cookies(resp)
+            if resp.status_code in {301, 302, 303, 307, 308}:
+                if "location" not in resp.headers:
+                    raise RuntimeError("redirect missing Location")
+                next_url = _resolve_redirect_url(resp.request, resp)
+                ensure_allowed_url_static(str(next_url))
+                current_url = str(next_url)
+                continue
+            resp.raise_for_status()
+            return resp
+        raise RuntimeError("too many redirects")
+    except (BlockedUrlError, asyncio.CancelledError):
+        raise
+    except Exception as exc:
+        last_err = exc
+
+    curl_remain = fetch_deadline - time.monotonic()
+    if curl_remain <= 0.2:
+        raise last_err
+    try:
+        return await anyio.to_thread.run_sync(
+            _fetch_curl_fallback,
+            url,
+            merged,
+            _clone_cookies(req_cookies),
+            curl_remain,
+        )
+    except (BlockedUrlError, asyncio.CancelledError):
+        raise
+    except Exception as exc:
+        raise last_err or exc
 
 
 def _share_client(*, cookies: httpx.Cookies | None = None, **kwargs) -> httpx.Client:
@@ -339,6 +553,13 @@ class SharePageEngine:
             return _extract_kuaishou(url)
         return {"ok": False, "error": "share-page 仅处理抖音/快手"}
 
+    async def extract_async(self, url: str) -> dict:
+        if is_douyin(url):
+            return await _extract_douyin_async(url)
+        if is_kuaishou(url):
+            return await _extract_kuaishou_async(url)
+        return {"ok": False, "error": "share-page 仅处理抖音/快手"}
+
 
 TTWID_REGISTER_URL = "https://ttwid.bytedance.com/ttwid/union/register/"
 TTWID_REGISTER_PAYLOAD = {
@@ -351,6 +572,48 @@ TTWID_REGISTER_PAYLOAD = {
     "union": True,
 }
 _TTWID_VALUE_RE = re.compile(r"^[^\s;\r\n]+$")
+TTWID_CACHE_TTL = 1800.0
+_TTWID_CACHE_VALUE: str | None = None
+_TTWID_CACHE_EXPIRES: float = 0.0
+_TTWID_LOCK: asyncio.Lock | None = None
+_TTWID_LOCK_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+def _get_ttwid_lock() -> asyncio.Lock:
+    global _TTWID_LOCK, _TTWID_LOCK_LOOP
+    loop = asyncio.get_running_loop()
+    if _TTWID_LOCK is None or _TTWID_LOCK_LOOP is not loop:
+        _TTWID_LOCK = asyncio.Lock()
+        _TTWID_LOCK_LOOP = loop
+    return _TTWID_LOCK
+
+
+def _get_cached_ttwid(now: float | None = None) -> str | None:
+    current_time = time.monotonic() if now is None else now
+    if _TTWID_CACHE_VALUE and current_time < _TTWID_CACHE_EXPIRES:
+        return _TTWID_CACHE_VALUE
+    return None
+
+
+def _set_cached_ttwid(value: str, ttl: float | None = None) -> None:
+    global _TTWID_CACHE_VALUE, _TTWID_CACHE_EXPIRES
+    if not value or not _TTWID_VALUE_RE.fullmatch(value):
+        return
+    effective_ttl = TTWID_CACHE_TTL if ttl is None else ttl
+    _TTWID_CACHE_VALUE = value
+    _TTWID_CACHE_EXPIRES = time.monotonic() + max(0.0, effective_ttl)
+
+
+def _invalidate_cached_ttwid(expected: str | None = None) -> None:
+    global _TTWID_CACHE_VALUE, _TTWID_CACHE_EXPIRES
+    if expected is None or _TTWID_CACHE_VALUE == expected:
+        _TTWID_CACHE_VALUE = None
+        _TTWID_CACHE_EXPIRES = 0.0
+
+
+def clear_ttwid_cache() -> None:
+    """Clear the cached anonymous guest ttwid token."""
+    _invalidate_cached_ttwid(None)
 
 
 def _extract_ttwid_from_set_cookies(values: list[str]) -> str | None:
@@ -413,6 +676,299 @@ def _ensure_douyin_ttwid(client: httpx.Client, timeout: float = 4.0) -> None:
         return
     for domain in missing:
         _set_scoped_ttwid(client.cookies, ttwid, domain)
+
+
+async def _fetch_douyin_ttwid_async(client: httpx.AsyncClient, timeout: float = 4.0) -> str | None:
+    try:
+        # Anonymous guest token only: never send user cookies to ttwid registration.
+        resp = await client.post(
+            TTWID_REGISTER_URL,
+            json=TTWID_REGISTER_PAYLOAD,
+            headers={"User-Agent": IPHONE_UA, "Content-Type": "application/json"},
+            follow_redirects=False,
+            timeout=timeout,
+        )
+        if resp.status_code >= 400:
+            return None
+        return _extract_ttwid_from_set_cookies(resp.headers.get_list("set-cookie"))
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return None
+
+
+async def _get_or_fetch_douyin_ttwid_async(
+    client: httpx.AsyncClient,
+    timeout: float = 4.0,
+) -> tuple[str | None, bool]:
+    cached = _get_cached_ttwid()
+    if cached:
+        return cached, True
+    async with _get_ttwid_lock():
+        cached = _get_cached_ttwid()
+        if cached:
+            return cached, True
+        ttwid = await _fetch_douyin_ttwid_async(client, timeout=timeout)
+        if ttwid:
+            _set_cached_ttwid(ttwid)
+        return ttwid, False
+
+
+async def _ensure_douyin_ttwid_async(
+    client: httpx.AsyncClient,
+    cookies: httpx.Cookies,
+    timeout: float = 4.0,
+) -> tuple[str | None, bool]:
+    probes = (
+        ("https://www.iesdouyin.com/share/video/", ".iesdouyin.com"),
+        ("https://m.douyin.com/share/video/", ".douyin.com"),
+    )
+    missing = [domain for probe_url, domain in probes if not _has_ttwid_for(cookies, probe_url)]
+    if not missing:
+        return None, False
+    ttwid, from_cache = await _get_or_fetch_douyin_ttwid_async(client, timeout=timeout)
+    if not ttwid:
+        return None, False
+    for domain in missing:
+        _set_scoped_ttwid(cookies, ttwid, domain)
+    return ttwid, from_cache
+
+
+async def _probe_wave_async(
+    candidates: list[str],
+    probe_fn,
+    deadline: float,
+    max_concurrency: int = _MAX_PROBE_CONCURRENCY,
+) -> tuple[dict | None, list[str]]:
+    """Probe candidates in a bounded concurrent wave; return first valid result and cancel losers."""
+    if not candidates:
+        return None, []
+    errors: list[str] = []
+    queue = iter(candidates)
+    pending: set[asyncio.Task] = set()
+    winner: dict | None = None
+
+    def _spawn_next() -> bool:
+        if deadline - time.monotonic() <= 0.5:
+            return False
+        try:
+            page = next(queue)
+        except StopIteration:
+            return False
+        pending.add(asyncio.create_task(probe_fn(page)))
+        return True
+
+    try:
+        for _ in range(min(max_concurrency, len(candidates))):
+            if not _spawn_next():
+                break
+        while pending:
+            remain = deadline - time.monotonic()
+            if remain <= 0.5:
+                break
+            done, pending = await asyncio.wait(
+                pending,
+                timeout=remain,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                break
+            for task in done:
+                try:
+                    parsed, task_errors = task.result()
+                except asyncio.CancelledError:
+                    continue
+                except Exception as exc:
+                    errors.append(redact_exception(exc))
+                    continue
+                if parsed:
+                    winner = parsed
+                    break
+                errors.extend(task_errors)
+            if winner is not None:
+                break
+            while len(pending) < max_concurrency:
+                if not _spawn_next():
+                    break
+    finally:
+        if pending:
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+    return winner, errors
+
+
+async def _extract_douyin_async(url: str) -> dict:
+    errors: list[str] = []
+    deadline = time.monotonic() + SHARE_TIMEOUT
+    aid = aweme_id_of(url)
+    pages: list[str] = []
+
+    def add(u: str | None) -> None:
+        if u and u not in pages:
+            pages.append(u)
+
+    client = _get_async_client()
+    base_cookies = httpx.Cookies(await anyio.to_thread.run_sync(httpx_cookie_jar, current()))
+    guest_ttwid, ttwid_from_cache = await _ensure_douyin_ttwid_async(
+        client,
+        base_cookies,
+        timeout=min(4.0, max(1.0, deadline - time.monotonic())),
+    )
+
+    if not aid:
+        try:
+            remain = max(2.0, min(6.0, deadline - time.monotonic()))
+            resp = await _fetch_async(
+                url,
+                DOUYIN_HEADER_SETS[0],
+                timeout=remain,
+                client=client,
+                cookies=base_cookies,
+            )
+            aid = aweme_id_of(str(resp.url)) or _douyin_canonical_id(resp.text)
+            add(str(resp.url))
+            page = f"https://www.douyin.com/video/{aid}" if aid else str(resp.url)
+            parsed = _parse_douyin_html(page, resp.text)
+            if parsed:
+                parsed["resolved_url"] = page
+                return parsed
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            errors.append(f"短链展开失败: {redact_exception(exc)}")
+
+    if aid:
+        add(f"https://www.iesdouyin.com/share/video/{aid}/")
+        add(f"https://m.douyin.com/share/video/{aid}")
+        add(f"https://www.iesdouyin.com/share/note/{aid}")
+        add(f"https://www.douyin.com/video/{aid}")
+    else:
+        add(url)
+
+    valid_pages = [
+        page for page in pages
+        if is_douyin(page) or hostname_of(page) == "iesdouyin.com" or hostname_of(page).endswith(".iesdouyin.com")
+    ]
+
+    async def probe_page(
+        page: str,
+        headers: dict[str, str],
+    ) -> tuple[dict | None, list[str]]:
+        local_errors: list[str] = []
+        remain = deadline - time.monotonic()
+        if remain <= 0.5:
+            return None, local_errors
+        task_cookies = _clone_cookies(base_cookies)
+        had_ttwid = _has_ttwid_for(task_cookies, page)
+        active_guest_ttwid = guest_ttwid
+        try:
+            resp = await _fetch_async(
+                page,
+                headers,
+                timeout=min(5.0, remain),
+                client=client,
+                cookies=task_cookies,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            local_errors.append(f"{redact_url(page)}: {redact_exception(exc)}")
+            return None, local_errors
+
+        new_ttwid = (
+            _extract_ttwid_from_set_cookies(resp.headers.get_list("set-cookie"))
+            if hasattr(resp, "headers")
+            else None
+        )
+        if new_ttwid and active_guest_ttwid and new_ttwid != active_guest_ttwid:
+            _invalidate_cached_ttwid(active_guest_ttwid)
+
+        target = f"https://www.douyin.com/video/{aid}" if aid else str(resp.url)
+        parsed = _parse_douyin_html(target, resp.text)
+        if parsed:
+            parsed["resolved_url"] = target
+            return parsed, local_errors
+
+        # Unhydrated shell: invalidate any cached guest ttwid we used.
+        if active_guest_ttwid:
+            _invalidate_cached_ttwid(active_guest_ttwid)
+
+        # Retry once if the share page itself set ttwid (either when registration
+        # failed or when replacing a stale guest token).
+        should_retry_set_cookie = (
+            (not had_ttwid and _has_ttwid_for(task_cookies, page))
+            or bool(new_ttwid and active_guest_ttwid and new_ttwid != active_guest_ttwid)
+        )
+        if should_retry_set_cookie:
+            retry_remain = deadline - time.monotonic()
+            if retry_remain > 1.0:
+                try:
+                    resp = await _fetch_async(
+                        page,
+                        headers,
+                        timeout=min(5.0, retry_remain),
+                        client=client,
+                        cookies=task_cookies,
+                    )
+                    retry_ttwid = (
+                        _extract_ttwid_from_set_cookies(resp.headers.get_list("set-cookie"))
+                        if hasattr(resp, "headers")
+                        else None
+                    )
+                    if retry_ttwid and active_guest_ttwid and retry_ttwid != active_guest_ttwid:
+                        _invalidate_cached_ttwid(active_guest_ttwid)
+                    parsed = _parse_douyin_html(target, resp.text)
+                    if parsed:
+                        parsed["resolved_url"] = target
+                        return parsed, local_errors
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    local_errors.append(f"{redact_url(page)}: {redact_exception(exc)}")
+                    return None, local_errors
+
+        local_errors.append(f"{redact_url(page)}: HTML 无 play_addr")
+        return None, local_errors
+
+    if valid_pages:
+        # Probe the primary share candidate first on the happy path to avoid unnecessary traffic.
+        primary, primary_errors = await probe_page(valid_pages[0], DOUYIN_HEADER_SETS[0])
+        if primary:
+            return primary
+        errors.extend(primary_errors)
+
+        for idx, headers in enumerate(DOUYIN_HEADER_SETS):
+            if deadline - time.monotonic() <= 0.5:
+                break
+            if idx == 1 and ttwid_from_cache and guest_ttwid:
+                refresh_remain = deadline - time.monotonic()
+                if refresh_remain > 1.5:
+                    fresh, _ = await _get_or_fetch_douyin_ttwid_async(
+                        client,
+                        timeout=min(4.0, refresh_remain - 0.5),
+                    )
+                    if fresh and fresh != guest_ttwid:
+                        guest_ttwid = fresh
+                        ttwid_from_cache = False
+                        for domain in (".iesdouyin.com", ".douyin.com"):
+                            _set_scoped_ttwid(base_cookies, fresh, domain)
+            wave_pages = valid_pages[1:] if idx == 0 else valid_pages
+            if not wave_pages:
+                continue
+            winner, wave_errors = await _probe_wave_async(
+                wave_pages,
+                lambda p, h=headers: probe_page(p, h),
+                deadline=deadline,
+                max_concurrency=_MAX_PROBE_CONCURRENCY,
+            )
+            if winner:
+                return winner
+            errors.extend(wave_errors)
+
+    err = redact_text("；".join(dict.fromkeys(errors)), max_len=240) or "iesdouyin 分享页未嵌入视频 JSON"
+    return {"ok": False, "error": err, "resolved_url": f"https://www.douyin.com/video/{aid}" if aid else url}
 
 
 def _extract_douyin(url: str) -> dict:
@@ -605,6 +1161,106 @@ def _extract_kuaishou(url: str) -> dict:
                 errors.append(f"{redact_url(page)}: 无 CDN 地址")
             if time.monotonic() >= deadline - 0.5:
                 break
+    err = redact_text("；".join(dict.fromkeys(errors)), max_len=240) or "快手分享页未找到播放地址"
+    return {"ok": False, "error": err, "resolved_url": f"https://www.kuaishou.com/short-video/{pid}" if pid else expanded}
+
+
+async def _extract_kuaishou_async(url: str) -> dict:
+    errors: list[str] = []
+    deadline = time.monotonic() + SHARE_TIMEOUT
+    pid = photo_id_of(url)
+    expanded = url
+    if not pid:
+        expanded = await anyio.to_thread.run_sync(expand_share_url, url)
+        pid = photo_id_of(expanded) or photo_id_of(url)
+
+    pages: list[str] = []
+
+    def add(u: str | None) -> None:
+        if u and u not in pages:
+            pages.append(u)
+
+    client = _get_async_client()
+    base_cookies = httpx.Cookies(await anyio.to_thread.run_sync(httpx_cookie_jar, current()))
+
+    if not pid and time.monotonic() < deadline - 1.0:
+        try:
+            resp = await _fetch_async(
+                url,
+                KUAISHOU_HEADER_SETS[0],
+                timeout=min(6.0, deadline - time.monotonic()),
+                client=client,
+                cookies=base_cookies,
+            )
+            pid = photo_id_of(str(resp.url))
+            target = f"https://www.kuaishou.com/short-video/{pid}" if pid else str(resp.url)
+            parsed = _parse_kuaishou_html(target, resp.text)
+            if parsed:
+                parsed["resolved_url"] = target
+                return parsed
+            add(str(resp.url))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            errors.append(f"短链展开失败: {redact_exception(exc)}")
+
+    if pid:
+        # Prefer mobile share endpoints first: they embed INIT_STATE with playable mainMvUrls MP4.
+        add(f"https://v.m.chenzhongtech.com/fw/photo/{pid}")
+        add(f"https://m.gifshow.com/fw/photo/{pid}")
+        add(f"https://www.kuaishou.com/short-video/{pid}")
+    add(expanded)
+    add(url)
+
+    async def probe_page(page: str, headers: dict[str, str]) -> tuple[dict | None, list[str]]:
+        local_errors: list[str] = []
+        remain = deadline - time.monotonic()
+        if remain <= 0.5:
+            return None, local_errors
+        task_cookies = _clone_cookies(base_cookies)
+        try:
+            resp = await _fetch_async(
+                page,
+                headers,
+                timeout=min(6.0, remain),
+                client=client,
+                cookies=task_cookies,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            local_errors.append(f"{redact_url(page)}: {redact_exception(exc)}")
+            return None, local_errors
+        target = f"https://www.kuaishou.com/short-video/{pid}" if pid else str(resp.url)
+        parsed = _parse_kuaishou_html(target, resp.text)
+        if parsed:
+            parsed["resolved_url"] = target
+            return parsed, local_errors
+        local_errors.append(f"{redact_url(page)}: 无 CDN 地址")
+        return None, local_errors
+
+    if pages:
+        primary, primary_errors = await probe_page(pages[0], KUAISHOU_HEADER_SETS[0])
+        if primary:
+            return primary
+        errors.extend(primary_errors)
+
+        for idx, headers in enumerate(KUAISHOU_HEADER_SETS):
+            if deadline - time.monotonic() <= 0.5:
+                break
+            wave_pages = pages[1:] if idx == 0 else pages
+            if not wave_pages:
+                continue
+            winner, wave_errors = await _probe_wave_async(
+                wave_pages,
+                lambda p, h=headers: probe_page(p, h),
+                deadline=deadline,
+                max_concurrency=_MAX_PROBE_CONCURRENCY,
+            )
+            if winner:
+                return winner
+            errors.extend(wave_errors)
+
     err = redact_text("；".join(dict.fromkeys(errors)), max_len=240) or "快手分享页未找到播放地址"
     return {"ok": False, "error": err, "resolved_url": f"https://www.kuaishou.com/short-video/{pid}" if pid else expanded}
 
