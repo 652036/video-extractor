@@ -691,3 +691,112 @@ def test_gallery_axe_wcag22_and_320px_error_reflow(
     )
 
 
+def test_audio_result_axe_wcag22_and_320px_reflow(
+    page: Page,
+    offline_web_server: str,
+    a11y_report: WebA11yReportCollector,
+) -> None:
+    """Scan #audioResult loaded/error states with axe-core WCAG 2.2 A/AA and verify 320x640 reflow."""
+    import json
+
+    long_title = (
+        "VeryLongUnspacedAudioTrackTitle_0123456789abcdefghijklmnopqrstuvwxyz"
+        "_ABCDEFGHIJKLMNOPQRSTUVWXYZ_9876543210_master"
+    )
+    long_error_url = (
+        "上游音频下载失败（HTTP 502）：https://audio-edge.example.invalid/"
+        "very_long_unspaced_audio_stream_0123456789abcdefghijklmnopqrstuvwxyz/track.m4a"
+    )
+
+    page.route(
+        "**/api/audio",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "ok": True,
+                    "title": long_title,
+                    "ext": "m4a",
+                    "filesize": 1048576,
+                    "extractor": "fixture",
+                    "platform": "demo-audio",
+                    "audio_only": True,
+                    "direct_url": "https://cdn.example.invalid/audio.m4a",
+                    "preview_url": "/api/preview?job=a11y_audio_1",
+                    "job": "a11y_audio_1",
+                }
+            ),
+        ),
+    )
+    page.route(
+        "**/api/audio/download/prepare",
+        lambda route: route.fulfill(
+            status=502,
+            content_type="application/json",
+            body=json.dumps({"detail": long_error_url}),
+        ),
+    )
+
+    page.goto(offline_web_server, wait_until="networkidle")
+
+    # 1. Loaded #audioResult state: axe-core WCAG 2.2 A/AA + #audioCopyDirect border contrast
+    page.fill("#url", "https://example.com/audio/sample")
+    page.click("#parseAudio")
+    page.wait_for_selector("#audioResult:not([hidden])")
+    page.wait_for_selector("#audioCopyDirect:not([hidden])")
+    loaded_scan = run_axe_scan(page, "audio-loaded", collector=a11y_report)
+    assert_no_unexpected_axe_violations(loaded_scan)
+    copy_contrast = assert_control_border_contrast(page, ["#audioCopyDirect"])
+    assert not copy_contrast[0]["skipped"]
+
+    # 2. Audio download error state: axe-core WCAG 2.2 A/AA + #audioDlReparse border contrast
+    page.click("#audioDl")
+    page.wait_for_selector("#audioDlErrorActions:not([hidden])")
+    error_scan = run_axe_scan(page, "audio-error", collector=a11y_report)
+    assert_no_unexpected_axe_violations(error_scan)
+    reparse_contrast = assert_control_border_contrast(page, ["#audioDlReparse"])
+    assert not reparse_contrast[0]["skipped"]
+
+    # 3. 320x640 reflow with long unspaced title, info, status, and error URL
+    page.set_viewport_size({"width": 320, "height": 640})
+    err_metrics = assert_no_horizontal_overflow(
+        page,
+        selectors=["#audioResult", "#audioTitle", "#audioInfo", "#audioDlErrorBox", "#audioDlError"],
+    )
+    for sel in ("#audioTitle", "#audioInfo", "#audioDlError"):
+        item = next(c for c in err_metrics["containers"] if c["selector"] == sel)
+        assert item["overflowX"] != "hidden"
+        assert item["textOverflow"] != "ellipsis"
+
+    page.evaluate(
+        """() => {
+            document.getElementById("audioDlStatus").textContent =
+                "已开始下载：VeryLongUnspacedAudioFilename_0123456789abcdefghijklmnopqrstuvwxyz.m4a（1.0 MB）";
+        }"""
+    )
+    status_metrics = assert_no_horizontal_overflow(
+        page,
+        selectors=["#audioResult", "#audioDlStatus"],
+    )
+    status_item = next(c for c in status_metrics["containers"] if c["selector"] == "#audioDlStatus")
+    assert status_item["overflowX"] != "hidden"
+    assert status_item["textOverflow"] != "ellipsis"
+
+    page.unroute("**/api/audio/download/prepare")
+    page.unroute("**/api/audio")
+
+    a11y_report.add_flow_check(
+        FlowCheckResult(
+            flow_id="audio-a11y",
+            step="Audio result loaded/error states pass axe WCAG 2.2 A/AA, border contrast, and 320x640 reflow",
+            wcag_criteria=["SC 1.4.10 (C32, C33)", "SC 1.4.11 (G209)", "SC 3.3.3", "SC 4.1.3 (ARIA19, ARIA22)"],
+            status="passed",
+            details=(
+                f"errorScrollWidth={err_metrics['docScrollWidth']}, "
+                f"statusScrollWidth={status_metrics['docScrollWidth']}"
+            ),
+        )
+    )
+
+
