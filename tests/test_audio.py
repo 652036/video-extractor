@@ -174,6 +174,105 @@ def test_ytdlp_extract_audio_modes():
         assert res["ok"] is False
         assert "音频轨道" in res["error"]
 
+    silent_audio_ext_info = {
+        "title": "Silent Video Audio Ext None",
+        "ext": "mp4",
+        "vcodec": "avc1",
+        "audio_ext": "none",
+        "url": "https://cdn.example.com/silent-ext.mp4",
+        "protocol": "https",
+    }
+    with (
+        patch.object(ytdlp, "ensure_allowed_url"),
+        patch.object(ytdlp, "_install_policy_request_handler"),
+        patch.object(ytdlp.yt_dlp, "YoutubeDL", _fake_ydl_cls(silent_audio_ext_info)),
+    ):
+        res = ytdlp.YtDlpEngine().extract_audio("https://example.com/silent-ext", target_format="original")
+        assert res["ok"] is False
+        assert res["error"] == "该视频未包含音频轨道"
+
+    mhtml_storyboard_info = {
+        "title": "Storyboard Only",
+        "ext": "mhtml",
+        "vcodec": "none",
+        "acodec": "none",
+        "audio_ext": "none",
+        "url": "https://cdn.example.com/storyboard.mhtml",
+        "protocol": "mhtml",
+    }
+    with (
+        patch.object(ytdlp, "ensure_allowed_url"),
+        patch.object(ytdlp, "_install_policy_request_handler"),
+        patch.object(ytdlp.yt_dlp, "YoutubeDL", _fake_ydl_cls(mhtml_storyboard_info)),
+    ):
+        res = ytdlp.YtDlpEngine().extract_audio("https://example.com/storyboard", target_format="original")
+        assert res["ok"] is False
+        assert res["error"] == "该视频未包含音频轨道"
+
+    split_track_info = {
+        "title": "Split Track Video",
+        "ext": "mp4",
+        "vcodec": "avc1.640028",
+        "video_ext": "mp4",
+        "extractor_key": "Youtube",
+        "requested_formats": [
+            {
+                "format_id": "sb0",
+                "ext": "mhtml",
+                "vcodec": "none",
+                "acodec": "none",
+                "audio_ext": "none",
+                "url": "https://cdn.example.com/sb.mhtml",
+                "protocol": "mhtml",
+            },
+            {
+                "format_id": "137",
+                "ext": "mp4",
+                "vcodec": "avc1.640028",
+                "acodec": "none",
+                "audio_ext": "none",
+                "url": "https://cdn.example.com/video-only.mp4",
+                "protocol": "https",
+            },
+            {
+                "format_id": "140",
+                "ext": "m4a",
+                "acodec": "mp4a.40.2",
+                "audio_ext": "m4a",
+                "url": "https://cdn.example.com/audio-only.m4a",
+                "protocol": "https",
+                "filesize": 54321,
+            },
+        ],
+    }
+    with (
+        patch.object(ytdlp, "ensure_allowed_url"),
+        patch.object(ytdlp, "_install_policy_request_handler"),
+        patch.object(ytdlp.yt_dlp, "YoutubeDL", _fake_ydl_cls(split_track_info)),
+    ):
+        res = ytdlp.YtDlpEngine().extract_audio("https://www.youtube.com/watch?v=split", target_format="original")
+        assert res["ok"] is True
+        assert res["direct_url"] == "https://cdn.example.com/audio-only.m4a"
+        assert res["audio_only"] is True
+        assert res["needs_ffmpeg"] is False
+        assert res["preview_available"] is True
+        assert res["ext"] == "m4a"
+
+    sparse_info = {
+        "title": "Sparse Metadata Stream",
+        "ext": "mp4",
+        "url": "https://cdn.example.com/sparse.mp4",
+        "protocol": "https",
+    }
+    with (
+        patch.object(ytdlp, "ensure_allowed_url"),
+        patch.object(ytdlp, "_install_policy_request_handler"),
+        patch.object(ytdlp.yt_dlp, "YoutubeDL", _fake_ydl_cls(sparse_info)),
+    ):
+        res = ytdlp.YtDlpEngine().extract_audio("https://example.com/sparse", target_format="original")
+        assert res["ok"] is True
+        assert res["direct_url"] == "https://cdn.example.com/sparse.mp4"
+
 
 def test_api_audio_endpoints_and_guards():
     client = TestClient(main.app, base_url="http://127.0.0.1:8787")

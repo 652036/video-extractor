@@ -455,19 +455,23 @@ class YtDlpEngine:
         requested = info.get("requested_downloads") or []
         fmt = requested[0] if requested else info
         req_formats = fmt.get("requested_formats") or info.get("requested_formats") or []
+        selected_from_requested_formats = False
         if not fmt.get("url") and req_formats:
             audio_candidates = [
-                f for f in req_formats if isinstance(f, dict) and _format_is_audio_only(f)
+                f
+                for f in req_formats
+                if isinstance(f, dict) and _format_is_audio_only(f) and _format_has_audio(f)
             ]
             if audio_candidates:
                 fmt = audio_candidates[0]
+                selected_from_requested_formats = True
         direct = fmt.get("url") or info.get("url")
         if not direct and not info.get("formats"):
             return {"ok": False, "error": "未找到可提取的音频"}
-        acodec = fmt.get("acodec") or info.get("acodec")
-        vcodec = fmt.get("vcodec") or info.get("vcodec")
-        audio_only = _is_none_codec(vcodec) or _format_is_audio_only(fmt, info)
-        if _is_none_codec(acodec) and not audio_only:
+        parent_info = None if selected_from_requested_formats else info
+        vcodec = fmt.get("vcodec") if selected_from_requested_formats else (fmt.get("vcodec") or info.get("vcodec"))
+        audio_only = _is_none_codec(vcodec) or _format_is_audio_only(fmt, parent_info)
+        if _format_has_no_audio(fmt, parent_info):
             return {"ok": False, "error": "该视频未包含音频轨道"}
         source_ext = (fmt.get("ext") or info.get("ext") or "m4a").lstrip(".").lower()
         filesize = (
