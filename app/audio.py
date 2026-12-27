@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
@@ -25,6 +26,7 @@ from .config import (
 from .cookies import current, httpx_cookie_jar
 from .engines.ytdlp import YtDlpEngine
 from .jobs import Job
+from .media_content import parse_content_range
 from .network import ensure_allowed_url, ensure_allowed_url_static, policy_client
 from .resources import ResourceBusy
 from .urls import ytdlp_url
@@ -195,14 +197,6 @@ def _title_from_url(url: str, fallback: str = "audio") -> str:
     return sanitize_filename(cleaned) if cleaned else fallback
 
 
-def _parse_content_range_total(content_range: str) -> int | None:
-    _, sep, total = content_range.partition("/")
-    if not sep:
-        return None
-    total = total.strip()
-    return int(total) if total.isdigit() else None
-
-
 def probe_direct_audio(url: str) -> dict | None:
     """Validate direct audio file URLs (.mp3/.m4a/.opus/.ogg/.flac/.wav/.aac/.weba)."""
     hint_ext = _is_direct_audio_url(url)
@@ -220,8 +214,18 @@ def probe_direct_audio(url: str) -> dict | None:
         if resp.status_code not in {200, 206}:
             return None
         content_range = resp.headers.get("content-range", "").strip()
-        if resp.status_code == 206 and not content_range.startswith("bytes 0-"):
-            return None
+        expected = None
+        if resp.status_code == 206:
+            # Some CDNs use "unknown" for an unspecified complete length.
+            if content_range.endswith("/unknown"):
+                content_range = content_range.removesuffix("unknown") + "*"
+            bounds = parse_content_range(content_range)
+            if bounds is None or bounds[0] != 0 or bounds[1] >= _SNIFF_BYTES:
+                return None
+            expected, filesize = bounds[1] + 1, bounds[2]
+        else:
+            declared = resp.headers.get("content-length", "")
+            filesize = int(declared) if len(declared) <= 20 and declared.isascii() and declared.isdigit() else None
         prefix = bytearray()
         read_bytes = 0
         for chunk in resp.iter_bytes(4096):
@@ -233,16 +237,13 @@ def probe_direct_audio(url: str) -> dict | None:
             if resp.status_code == 200:
                 if len(prefix) >= _SNIFF_BYTES:
                     break
-            elif read_bytes > _SNIFF_BYTES:
-                break
+            elif expected is not None and read_bytes > expected:
+                return None
+        if expected is not None and read_bytes != expected:
+            return None
         kind = audio_kind(bytes(prefix), resp.headers.get("content-type", ""))
         if kind not in AUDIO_EXTENSIONS and kind != "webm":
             return None
-        if resp.status_code == 206:
-            filesize = _parse_content_range_total(content_range)
-        else:
-            declared = resp.headers.get("content-length")
-            filesize = int(declared) if declared and declared.isdigit() else None
         ext = "m4a" if kind == "m4a" else (hint_ext if kind == "ogg" and hint_ext == "opus" else kind)
         final_url = str(resp.url)
         return {
@@ -266,13 +267,20 @@ def probe_direct_audio(url: str) -> dict | None:
 
 
 def _storage_bytes() -> int:
-    root = DOWNLOAD_DIR.resolve()
     total = 0
-    for path in root.rglob("*"):
+    stack: list[str | os.PathLike[str]] = [DOWNLOAD_DIR.resolve()]
+    while stack:
+        current_dir = stack.pop()
         try:
-            resolved = path.resolve()
-            if path.is_file() and root in resolved.parents and resolved.name != ".gitkeep":
-                total += path.stat().st_size
+            with os.scandir(current_dir) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False) and entry.name != ".gitkeep":
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
         except OSError:
             continue
     return total
