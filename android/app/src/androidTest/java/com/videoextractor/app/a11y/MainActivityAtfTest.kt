@@ -1,6 +1,10 @@
 package com.videoextractor.app.a11y
 
+import android.accessibilityservice.AccessibilityServiceInfo
+import android.app.UiAutomation
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
@@ -40,15 +44,21 @@ class MainActivityAtfTest {
     @Test
     fun flow1_initialAndEmptyInputErrorPassAtfAudit() {
         composeRule.onNodeWithText("视频提取").assertIsDisplayed()
-        auditCurrentScreen("视频提取")
-        recordCheck("atf-flow1-initial", "passed", "Initial MainActivity root passed ATF checks")
+        auditCurrentScreen(
+            checkId = "atf-flow1-initial",
+            expectedText = "视频提取",
+            successDetails = "Initial MainActivity root passed ATF checks"
+        )
 
         // Trigger offline validation error (empty input -> local failure card, no network)
         composeRule.onNodeWithText("提取视频").performScrollTo().performClick()
         composeRule.onNodeWithText("解析未成功").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("请先粘贴分享口令或视频链接").performScrollTo().assertIsDisplayed()
-        auditCurrentScreen("解析未成功")
-        recordCheck("atf-flow1-empty-error", "passed", "Empty-input inline error card passed ATF checks")
+        auditCurrentScreen(
+            checkId = "atf-flow1-empty-error",
+            expectedText = "解析未成功",
+            successDetails = "Empty-input inline error card passed ATF checks"
+        )
     }
 
     @Test
@@ -59,8 +69,11 @@ class MainActivityAtfTest {
         composeRule.waitUntil(timeoutMillis = 10_000) {
             composeRule.onAllNodesWithText(confirmation).fetchSemanticsNodes().isNotEmpty()
         }
-        auditCurrentScreen(confirmation)
-        recordCheck("atf-flow2-cookies", "passed", "Clear cookies snackbar state passed ATF checks")
+        auditCurrentScreen(
+            checkId = "atf-flow2-cookies",
+            expectedText = confirmation,
+            successDetails = "Clear cookies snackbar state passed ATF checks"
+        )
     }
 
     private fun AccessibilityNodeInfo.containsLabel(label: String): Boolean =
@@ -68,47 +81,85 @@ class MainActivityAtfTest {
             contentDescription?.contains(label) == true ||
             (0 until childCount).any { getChild(it)?.containsLabel(label) == true }
 
-    private fun auditCurrentScreen(expectedText: String) {
-        composeRule.waitForIdle()
-        val instrumentation = InstrumentationRegistry.getInstrumentation()
-        val automation = instrumentation.uiAutomation
-        val context = instrumentation.targetContext
-        // Compose controls are virtual accessibility nodes, not child Android Views.
-        // Wait for the accessibility service to observe this state before running ATF.
-        var matchedRoot: AccessibilityNodeInfo? = null
-        composeRule.waitUntil(timeoutMillis = 5_000) {
-            val candidate = automation.rootInActiveWindow
-            if (candidate?.packageName == context.packageName && candidate.containsLabel(expectedText)) {
-                matchedRoot = candidate
-                true
-            } else {
-                false
+    private fun findMatchingRoot(
+        automation: UiAutomation,
+        expectedPackage: String,
+        expectedText: String
+    ): AccessibilityNodeInfo? {
+        for (window in automation.windows.orEmpty()) {
+            if (window.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val root = window.root ?: continue
+            if (root.packageName?.toString() == expectedPackage && root.containsLabel(expectedText)) {
+                return root
             }
         }
-        val root = requireNotNull(matchedRoot)
-        val hierarchy = AccessibilityHierarchyAndroid.newBuilder(root, context)
-            .setObtainCharacterLocations(true)
-            .build()
-        check(
-            hierarchy.activeWindow.allViews.any {
-                it.text?.toString()?.contains(expectedText) == true ||
-                    it.contentDescription?.toString()?.contains(expectedText) == true
+        val activeRoot = automation.rootInActiveWindow
+        if (activeRoot?.packageName?.toString() == expectedPackage && activeRoot.containsLabel(expectedText)) {
+            return activeRoot
+        }
+        return null
+    }
+
+    private fun auditCurrentScreen(
+        checkId: String,
+        expectedText: String,
+        successDetails: String
+    ) {
+        try {
+            composeRule.waitForIdle()
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            val automation = instrumentation.uiAutomation
+            val context = instrumentation.targetContext
+            // Compose controls are virtual accessibility nodes, not child Android Views.
+            // Wait for the accessibility service to observe this state before running ATF.
+            var matchedRoot: AccessibilityNodeInfo? = null
+            try {
+                composeRule.waitUntil(timeoutMillis = WINDOW_WAIT_TIMEOUT_MS) {
+                    val candidate = findMatchingRoot(automation, context.packageName, expectedText)
+                    if (candidate != null) {
+                        matchedRoot = candidate
+                        true
+                    } else {
+                        false
+                    }
+                }
+            } catch (e: ComposeTimeoutException) {
+                throw AssertionError(
+                    "Timed out after $WINDOW_WAIT_TIMEOUT_MS ms waiting for the app window ($checkId)",
+                    e
+                )
             }
-        ) {
-            "ATF hierarchy missing the expected Compose label: $expectedText"
-        }
-        val parameters = Parameters().apply {
-            putScreenCapture(BitmapImage(requireNotNull(automation.takeScreenshot())))
-        }
-        val errors = AccessibilityCheckPreset.getAccessibilityHierarchyChecksForPreset(AccessibilityCheckPreset.LATEST)
-            .flatMap { it.runCheckOnHierarchy(hierarchy, null, parameters) }
-            .filter { it.type == ERROR }
-        check(errors.isEmpty()) {
-            errors.joinToString("\n") { "${it.sourceCheckClass.simpleName}: ${it.getMessage(java.util.Locale.US)}" }
+            val root = requireNotNull(matchedRoot)
+            val hierarchy = AccessibilityHierarchyAndroid.newBuilder(root, context)
+                .setObtainCharacterLocations(true)
+                .build()
+            check(
+                hierarchy.activeWindow.allViews.any {
+                    it.text?.toString()?.contains(expectedText) == true ||
+                        it.contentDescription?.toString()?.contains(expectedText) == true
+                }
+            ) {
+                "ATF hierarchy missing the expected Compose label: $expectedText"
+            }
+            val parameters = Parameters().apply {
+                putScreenCapture(BitmapImage(requireNotNull(automation.takeScreenshot())))
+            }
+            val errors = AccessibilityCheckPreset.getAccessibilityHierarchyChecksForPreset(AccessibilityCheckPreset.LATEST)
+                .flatMap { it.runCheckOnHierarchy(hierarchy, null, parameters) }
+                .filter { it.type == ERROR }
+            check(errors.isEmpty()) {
+                errors.joinToString("\n") { "${it.sourceCheckClass.simpleName}: ${it.getMessage(java.util.Locale.US)}" }
+            }
+            recordCheck(checkId, "passed", successDetails)
+        } catch (t: Throwable) {
+            recordCheck(checkId, "failed", t.javaClass.simpleName)
+            throw t
         }
     }
 
     companion object {
+        private var originalFlags: Int? = null
+        private const val WINDOW_WAIT_TIMEOUT_MS = 15_000L
         private val checkResults = mutableListOf<JSONObject>()
 
         private fun recordCheck(id: String, status: String, details: String) {
@@ -123,14 +174,29 @@ class MainActivityAtfTest {
 
         @JvmStatic
         @BeforeClass
-        fun resetReport() {
+        fun setUpUiAutomationAndResetReport() {
             checkResults.clear()
+            val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+            automation.serviceInfo?.let { info ->
+                originalFlags = info.flags
+                info.flags = info.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+                automation.serviceInfo = info
+            }
         }
 
         @JvmStatic
         @AfterClass
         fun writeAtfReport() {
-            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            val automation = instrumentation.uiAutomation
+            originalFlags?.let { flags ->
+                automation.serviceInfo?.let { info ->
+                    info.flags = flags
+                    automation.serviceInfo = info
+                }
+                originalFlags = null
+            }
+            val context = instrumentation.targetContext
             val outDir = File(context.getExternalFilesDir(null), "a11y")
             outDir.mkdirs()
             val report = JSONObject().apply {
