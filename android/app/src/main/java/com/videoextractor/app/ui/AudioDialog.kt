@@ -133,11 +133,11 @@ internal class AudioPreviewController(
     private val playerFactory: (AudioSource, LoadControl) -> AudioPreviewPlayer,
 ) {
     private var player: AudioPreviewPlayer? = null
-    private var activeSourceUrl: String? = null
+    private var activeSource: AudioSource? = null
     private var playing: Boolean = false
 
     fun toggle(source: AudioSource) {
-        if (playing) {
+        if (playing && activeSource == source) {
             player?.pause()
             playing = false
             onPlayingChanged(false)
@@ -145,7 +145,7 @@ internal class AudioPreviewController(
         }
 
         val existing = player
-        if (existing != null && activeSourceUrl == source.url) {
+        if (existing != null && activeSource == source) {
             runCatching {
                 if (existing.playbackState == Player.STATE_ENDED) {
                     existing.seekTo(0L)
@@ -170,7 +170,7 @@ internal class AudioPreviewController(
             val instance = playerFactory(source, loadControl)
             created = instance
             player = instance
-            activeSourceUrl = source.url
+            activeSource = source
             instance.addListener(
                 object : Player.Listener {
                     override fun onPlaybackStateChanged(playbackState: Int) {
@@ -210,7 +210,7 @@ internal class AudioPreviewController(
     fun release() {
         val current = player
         player = null
-        activeSourceUrl = null
+        activeSource = null
         playing = false
         current?.release()
         onPlayingChanged(false)
@@ -264,9 +264,9 @@ internal fun AudioDialog(
     val previewController = remember(input) {
         AudioPreviewController(
             onPlayingChanged = { playing = it },
-            onError = { message ->
+            onError = {
                 statusMessage = ""
-                errorMessage = message
+                errorMessage = it
             },
             playerFactory = { current, loadControl ->
                 ExoAudioPreviewPlayer(buildAudioPreviewPlayer(context, current, loadControl))

@@ -408,6 +408,24 @@ class PreviewColdStartOptimizationTest {
     }
 
     @Test
+    fun audioPreviewReplacesPlayerIfRequestHeadersChangeForTheSameUrl() {
+        val source = sampleAudioSource("https://cdn.example.com/audio/sample.m4a")
+        val players = mutableListOf<FakeAudioPreviewPlayer>()
+        val controller = AudioPreviewController(
+            onPlayingChanged = {},
+            onError = { error(it) },
+            playerFactory = { _, _ -> FakeAudioPreviewPlayer().also { players += it } },
+        )
+        controller.toggle(source)
+        controller.toggle(source)
+        controller.toggle(source.copy(headers = mapOf("Referer" to "https://other.example.com/")))
+        assertEquals(2, players.size)
+        assertEquals(1, players.first().releaseCount)
+        assertTrue(players.last().playWhenReady)
+        controller.release()
+    }
+
+    @Test
     fun audioPreviewControllerSeeksToZeroAndReusesPlayerAfterStateEnded() {
         val source = sampleAudioSource("https://cdn.example.com/audio/ended.m4a")
         val createdPlayers = mutableListOf<FakeAudioPreviewPlayer>()
