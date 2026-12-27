@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
@@ -197,13 +198,20 @@ def probe_direct_audio(url: str) -> dict | None:
 
 
 def _storage_bytes() -> int:
-    root = DOWNLOAD_DIR.resolve()
     total = 0
-    for path in root.rglob("*"):
+    stack: list[str | os.PathLike[str]] = [DOWNLOAD_DIR.resolve()]
+    while stack:
+        current_dir = stack.pop()
         try:
-            resolved = path.resolve()
-            if path.is_file() and root in resolved.parents and resolved.name != ".gitkeep":
-                total += path.stat().st_size
+            with os.scandir(current_dir) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False) and entry.name != ".gitkeep":
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
         except OSError:
             continue
     return total
