@@ -457,19 +457,28 @@ class YtDlpEngine:
         req_formats = fmt.get("requested_formats") or info.get("requested_formats") or []
         selected_from_requested_formats = False
         if not fmt.get("url") and req_formats:
-            audio_candidates = [
-                f
-                for f in req_formats
-                if isinstance(f, dict) and _format_is_audio_only(f) and _format_has_audio(f)
-            ]
-            if audio_candidates:
-                fmt = audio_candidates[0]
+            # Metadata-only entries cannot supply the direct audio URL. A video
+            # or storyboard next to them must not override the selected audio.
+            candidate = next(
+                (
+                    f
+                    for f in req_formats
+                    if isinstance(f, dict)
+                    and isinstance(f.get("url"), str)
+                    and f["url"].strip()
+                    and _format_is_audio_only(f)
+                    and _format_has_audio(f)
+                ),
+                None,
+            )
+            if candidate is not None:
+                fmt = candidate
                 selected_from_requested_formats = True
         direct = fmt.get("url") or info.get("url")
         if not direct and not info.get("formats"):
             return {"ok": False, "error": "未找到可提取的音频"}
         parent_info = None if selected_from_requested_formats else info
-        vcodec = fmt.get("vcodec") if selected_from_requested_formats else (fmt.get("vcodec") or info.get("vcodec"))
+        vcodec = fmt.get("vcodec") or (parent_info or {}).get("vcodec")
         audio_only = _is_none_codec(vcodec) or _format_is_audio_only(fmt, parent_info)
         if _format_has_no_audio(fmt, parent_info):
             return {"ok": False, "error": "该视频未包含音频轨道"}
@@ -492,7 +501,9 @@ class YtDlpEngine:
         )
         non_progressive = _is_non_progressive(direct, fmt, info)
         preview_available = bool(direct and audio_only and not non_progressive)
-        http_headers = _extract_headers(fmt, info, req_formats)
+        http_headers = _extract_headers(
+            fmt, info, [] if selected_from_requested_formats else req_formats
+        )
         ie = info.get("extractor_key") or info.get("ie_key") or info.get("extractor") or "yt-dlp"
         title = info.get("title") or info.get("fulltitle") or "audio"
         thumb = info.get("thumbnail")

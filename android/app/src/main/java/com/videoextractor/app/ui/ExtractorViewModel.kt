@@ -73,6 +73,14 @@ class ExtractorViewModel internal constructor(
     },
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val cleanupScope: CoroutineScope? = null,
+    private val flushCookiesAction: () -> Unit = {
+        CookieManager.getInstance().flush()
+    },
+    private val clearCookiesAction: ((Boolean) -> Unit) -> Unit = { onComplete ->
+        CookieManager.getInstance().removeAllCookies { removed ->
+            onComplete(removed)
+        }
+    },
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(
         application = application,
@@ -87,6 +95,8 @@ class ExtractorViewModel internal constructor(
 
     private var parseJob: Job? = null
     internal var openBrowserJob: Job? = null
+    internal var cookieFlushJob: Job? = null
+    internal var clearCookiesFlushJob: Job? = null
     private var updateCheckJob: Job? = null
 
     init {
@@ -333,13 +343,22 @@ class ExtractorViewModel internal constructor(
         }
     }
 
+    private fun flushCookiesAsync() {
+        cookieFlushJob?.cancel()
+        cookieFlushJob = viewModelScope.launch(ioDispatcher) {
+            try {
+                flushCookiesAction()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Throwable) {
+                // ignore background cookie flush failures
+            }
+        }
+    }
+
     fun closeInteractiveBrowser(reExtractAfterClose: Boolean = false) {
         openBrowserJob?.cancel()
-        try {
-            CookieManager.getInstance().flush()
-        } catch (_: Throwable) {
-            // ignore
-        }
+        flushCookiesAsync()
         HttpClients.invalidateCookieCache()
         _state.update { it.copy(interactiveBrowserUrl = null) }
         if (reExtractAfterClose && _state.value.inputText.isNotBlank()) {
@@ -350,11 +369,7 @@ class ExtractorViewModel internal constructor(
     fun onInteractiveVideoCaptured(video: ExtractedVideo) {
         parseJob?.cancel()
         openBrowserJob?.cancel()
-        try {
-            CookieManager.getInstance().flush()
-        } catch (_: Throwable) {
-            // ignore
-        }
+        flushCookiesAsync()
         HttpClients.invalidateCookieCache()
         if (_state.value.downloadState !is DownloadState.Downloading) {
             DownloadBus.resetIfNotDownloading()
@@ -369,22 +384,27 @@ class ExtractorViewModel internal constructor(
             )
         }
         parseJob = viewModelScope.launch {
-            val checked = withContext(Dispatchers.IO) { MediaVerifier.verify(ExtractResult.Success(video)) }
+            val checked = withContext(ioDispatcher) { MediaVerifier.verify(ExtractResult.Success(video)) }
             _state.update { it.copy(isParsing = false, stageMessage = "", result = checked) }
         }
     }
 
     fun clearLocalCookies() {
+        HttpClients.invalidateCookieCache()
         try {
-            val cookies = CookieManager.getInstance()
-            HttpClients.invalidateCookieCache()
-            cookies.removeAllCookies {
+            clearCookiesAction {
                 HttpClients.invalidateCookieCache()
-                try {
-                    cookies.flush()
-                    showToast("已清除本地 WebView 登录 Cookie")
-                } catch (_: Exception) {
-                    showToast("清除 Cookie 失败")
+                clearCookiesFlushJob = viewModelScope.launch {
+                    try {
+                        withContext(ioDispatcher) {
+                            flushCookiesAction()
+                        }
+                        showToast("已清除本地 WebView 登录 Cookie")
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Throwable) {
+                        showToast("清除 Cookie 失败")
+                    }
                 }
             }
         } catch (_: Throwable) {

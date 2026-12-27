@@ -920,11 +920,17 @@ def test_webparser_async_cancels_losers_without_process_work_churn(monkeypatch):
             assert result["extractor_key"] == "17change"
             assert result["media_verification"] == "header"
             assert set(cancelled_backends) == {"douyin.wtf", "yujn", "tenapi"}
-            assert created_clients and all(c.is_closed for c in created_clients)
+            # WebParser's per-call client closes immediately; media_validation's pooled client closes on shutdown.
+            pooled = media_validation._CLIENT
+            assert pooled is not None and not pooled.is_closed
+            assert created_clients and all(c.is_closed for c in created_clients if c is not pooled)
+            await media_validation.close_client()
+            assert all(c.is_closed for c in created_clients)
             assert len(worker._idle) == 2
             assert {w.process.pid for w in worker._idle} == warm_pids
             assert worker._limiter.active == 0
         finally:
+            await media_validation.close_client()
             await worker.close()
             assert not worker._reap_futures
 
