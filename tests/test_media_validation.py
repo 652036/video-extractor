@@ -784,4 +784,3 @@ def test_async_pooled_client_reuses_loopback_tcp_connections_on_206_and_closes_o
     asyncio.run(scenario())
     assert requests_served == 4
     assert accepted_connections == 1
-

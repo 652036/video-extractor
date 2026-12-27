@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import suppress
-from http.cookiejar import CookieJar, DefaultCookiePolicy
+from http.cookiejar import CookieJar
 import time
 from urllib.parse import urlsplit
 
@@ -12,7 +12,8 @@ import anyio
 import httpx
 
 from .cookies import CookieOpts, current, httpx_cookie_jar
-from .media_content import media_kind
+from .media_content import media_kind, parse_content_range
+from .media_http import NoStoreCookiePolicy, open_media_response
 from .network import BlockedUrlError, async_blocked_result_url, blocked_result_url, policy_async_client, policy_client
 
 PROBE_BYTES = 4096
@@ -28,16 +29,6 @@ _CLIENT: httpx.AsyncClient | None = None
 _CLIENT_LOOP: asyncio.AbstractEventLoop | None = None
 
 
-class _NoStoreCookiePolicy(DefaultCookiePolicy):
-    """Prevent the shared validation client from storing or sending any cookies."""
-
-    def set_ok(self, cookie, request) -> bool:
-        return False
-
-    def return_ok(self, cookie, request) -> bool:
-        return False
-
-
 def _get_client() -> httpx.AsyncClient:
     global _CLIENT, _CLIENT_LOOP
     try:
@@ -49,7 +40,7 @@ def _get_client() -> httpx.AsyncClient:
             follow_redirects=False,
             timeout=_PROBE_TIMEOUT,
             limits=_PROBE_LIMITS,
-            cookies=CookieJar(policy=_NoStoreCookiePolicy()),
+            cookies=CookieJar(policy=NoStoreCookiePolicy()),
         )
         _CLIENT_LOOP = loop
     return _CLIENT
@@ -61,97 +52,6 @@ async def close_client() -> None:
     client, _CLIENT, _CLIENT_LOOP = _CLIENT, None, None
     if client is not None and not client.is_closed:
         await client.aclose()
-
-
-def _default_port(url: httpx.URL) -> int | None:
-    if url.port is not None:
-        return url.port
-    if url.scheme == "http":
-        return 80
-    if url.scheme == "https":
-        return 443
-    return None
-
-
-def _same_origin(first: httpx.URL, second: httpx.URL) -> bool:
-    return (
-        first.scheme == second.scheme
-        and first.host == second.host
-        and _default_port(first) == _default_port(second)
-    )
-
-
-def _is_https_upgrade(source: httpx.URL, target: httpx.URL) -> bool:
-    return (
-        source.scheme == "http"
-        and target.scheme == "https"
-        and source.host == target.host
-        and _default_port(source) == 80
-        and _default_port(target) == 443
-    )
-
-
-def _resolve_redirect_url(request: httpx.Request, response: httpx.Response) -> httpx.URL:
-    location = response.headers["location"]
-    next_url = httpx.URL(location)
-    if next_url.scheme and not next_url.host:
-        next_url = next_url.copy_with(host=request.url.host)
-    if next_url.is_relative_url:
-        next_url = request.url.join(next_url)
-    if request.url.fragment and not next_url.fragment:
-        next_url = next_url.copy_with(fragment=request.url.fragment)
-    if next_url.scheme not in {"http", "https"}:
-        raise BlockedUrlError(f"Unsupported redirect scheme: {next_url.scheme}")
-    return next_url
-
-
-def _redirect_headers(request: httpx.Request, next_url: httpx.URL) -> httpx.Headers:
-    headers = httpx.Headers(request.headers)
-    if not _same_origin(request.url, next_url):
-        if not _is_https_upgrade(request.url, next_url):
-            allowed = {"accept", "accept-encoding", "accept-language", "range", "referer", "user-agent"}
-            headers = httpx.Headers([(key, value) for key, value in headers.multi_items() if key in allowed])
-            referer = headers.pop("Referer", None)
-            if referer:
-                with suppress(httpx.InvalidURL):
-                    referer_url = httpx.URL(referer)
-                    if referer_url.scheme in {"http", "https"} and referer_url.host:
-                        headers["Referer"] = str(httpx.URL(
-                            scheme=referer_url.scheme, host=referer_url.host, port=referer_url.port, path="/"
-                        ))
-        headers.pop("Host", None)
-    headers.pop("Cookie", None)
-    return headers
-
-
-async def _open_probe_response(
-    client: httpx.AsyncClient,
-    url: str,
-    headers: dict[str, str],
-    cookies: httpx.Cookies,
-    deadline: float,
-) -> httpx.Response:
-    current_url: str | httpx.URL = url
-    current_headers = httpx.Headers(headers)
-    for _ in range(_MAX_REDIRECTS + 1):
-        if time.monotonic() > deadline:
-            raise TimeoutError("候选媒体读取超时")
-        current_headers.pop("Cookie", None)
-        req = client.build_request("GET", current_url, headers=current_headers)
-        req.headers.pop("Cookie", None)
-        cookies.set_cookie_header(req)
-        resp = await client.send(req, stream=True, follow_redirects=False)
-        if not resp.has_redirect_location:
-            return resp
-        try:
-            cookies.extract_cookies(resp)
-            next_url = _resolve_redirect_url(req, resp)
-            current_headers = _redirect_headers(req, next_url)
-            current_url = next_url
-        finally:
-            with anyio.CancelScope(shield=True):
-                await resp.aclose()
-    raise httpx.TooManyRedirects(f"Exceeded {_MAX_REDIRECTS} redirects")
 
 
 def _probe(url: str, page_url: str | None, headers: dict | None) -> dict:
@@ -214,18 +114,25 @@ async def _probe_async(url: str, page_url: str | None, headers: dict | None) -> 
 
     deadline = time.monotonic() + PROBE_SECONDS
     client = _get_client()
-    response = await _open_probe_response(client, url, request_headers, cookies, deadline)
+    response = await asyncio.wait_for(
+        open_media_response(
+            client, url, request_headers, cookies, max_redirects=_MAX_REDIRECTS, deadline=deadline
+        ),
+        timeout=PROBE_SECONDS,
+    )
     try:
         if response.status_code not in {200, 206}:
             return {"error": f"候选媒体地址返回 HTTP {response.status_code}", "http_status": response.status_code}
-        if response.status_code == 206 and not response.headers.get("content-range", "").startswith("bytes 0-"):
-            return {"error": "候选媒体返回了错误的分段范围"}
+        if response.status_code == 206:
+            bounds = parse_content_range(response.headers.get("content-range"))
+            if bounds is None or bounds[0] != 0 or bounds[1] >= PROBE_BYTES:
+                return {"error": "候选媒体返回了错误的分段范围"}
         declared_len = response.headers.get("content-length")
         can_drain_206 = (
             response.status_code == 206
             and (
                 declared_len is None
-                or (declared_len.isascii() and declared_len.isdigit() and int(declared_len) <= PROBE_BYTES)
+                or (len(declared_len) <= 20 and declared_len.isascii() and declared_len.isdigit() and int(declared_len) <= PROBE_BYTES)
             )
         )
         prefix = bytearray()
