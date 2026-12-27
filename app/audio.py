@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import atexit
-from http.cookiejar import CookieJar, DefaultCookiePolicy
+from http.cookiejar import CookieJar
 import logging
 import os
 from pathlib import Path
@@ -27,6 +27,7 @@ from .cookies import current, httpx_cookie_jar
 from .engines.ytdlp import YtDlpEngine
 from .jobs import Job
 from .media_content import parse_content_range
+from .media_http import NoStoreCookiePolicy
 from .network import ensure_allowed_url, ensure_allowed_url_static, policy_client
 from .resources import ResourceBusy
 from .urls import ytdlp_url
@@ -65,16 +66,6 @@ _PROBE_CLIENT: httpx.Client | None = None
 _PROBE_CLIENT_LOCK = threading.Lock()
 
 
-class _NoStoreCookiePolicy(DefaultCookiePolicy):
-    """Prevent the shared direct-audio probe client from storing or sending any cookies."""
-
-    def set_ok(self, cookie, request) -> bool:
-        return False
-
-    def return_ok(self, cookie, request) -> bool:
-        return False
-
-
 def _get_probe_client() -> httpx.Client:
     global _PROBE_CLIENT
     with _PROBE_CLIENT_LOCK:
@@ -84,7 +75,7 @@ def _get_probe_client() -> httpx.Client:
                 timeout=_DIRECT_PROBE_TIMEOUT,
                 trust_env=False,
                 limits=_PROBE_LIMITS,
-                cookies=CookieJar(policy=_NoStoreCookiePolicy()),
+                cookies=CookieJar(policy=NoStoreCookiePolicy()),
             )
         return _PROBE_CLIENT
 

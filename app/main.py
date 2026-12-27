@@ -71,7 +71,7 @@ from .resources import (
 )
 from .util import hostname_of, sanitize_filename
 
-from . import __version__, audio, images, preview
+from . import __version__, audio, images, media_validation, preview
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("video_extractor")
@@ -171,6 +171,7 @@ async def _lifespan(_app: FastAPI):
         await DOWNLOAD_PROCESS_WORK.close()
         await close_preview_client()
         await images.close_client()
+        await media_validation.close_client()
         _IMAGE_JOBS.close()
         await anyio.to_thread.run_sync(_AUDIO_JOBS.close)
         await anyio.to_thread.run_sync(STORE.close)

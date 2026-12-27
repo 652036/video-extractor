@@ -542,3 +542,245 @@ def test_async_distinct_preview_timeout_does_not_block_or_lose_download(monkeypa
     assert checked["ok"] and checked["direct_url"] == direct
     assert not checked["preview_available"] and checked["preview_direct_url"] is None
     assert not checked["preview_http_headers"]
+
+
+def test_async_dual_url_probes_run_concurrently_and_preserve_blocked_precedence(monkeypatch):
+    from app.network import BlockedUrlError
+
+    direct = "https://media.test/video.flv"
+    preview = "https://media.test/preview.mp4"
+
+    async def scenario():
+        both_started = asyncio.Event()
+        active: set[str] = set()
+
+        async def barrier_probe(url, page_url, headers):
+            active.add(url)
+            if len(active) == 2:
+                both_started.set()
+            await asyncio.wait_for(both_started.wait(), timeout=1.0)
+            if url == direct:
+                return {"kind": "flv", "http_status": 206}
+            return {"kind": "mp4", "http_status": 206}
+
+        monkeypatch.setattr(media_validation, "_probe_async", barrier_probe)
+        checked = await media_validation.validate_result_async(
+            result(
+                extractor="yt-dlp",
+                ext="flv",
+                needs_merge=False,
+                direct_url=direct,
+                preview_direct_url=preview,
+            )
+        )
+        assert checked["ok"] is True
+        assert checked["direct_url"] == direct
+        assert checked["preview_direct_url"] == preview
+        assert checked["preview_available"] is True
+        assert checked["media_verification"] == "header"
+
+        # Primary BlockedUrlError takes precedence when both raise BlockedUrlError.
+        async def both_blocked(url, page_url, headers):
+            if url == direct:
+                raise BlockedUrlError("primary blocked")
+            raise BlockedUrlError("preview blocked")
+
+        monkeypatch.setattr(media_validation, "_probe_async", both_blocked)
+        res_both = await media_validation.validate_result_async(
+            result(extractor="yt-dlp", needs_merge=False, direct_url=direct, preview_direct_url=preview)
+        )
+        assert res_both == {"ok": False, "blocked": True, "error": "primary blocked"}
+
+        # Preview BlockedUrlError still rejects even if primary succeeds.
+        async def preview_blocked(url, page_url, headers):
+            if url == preview:
+                raise BlockedUrlError("preview blocked")
+            return {"kind": "mp4", "http_status": 206}
+
+        monkeypatch.setattr(media_validation, "_probe_async", preview_blocked)
+        res_preview = await media_validation.validate_result_async(
+            result(extractor="yt-dlp", needs_merge=False, direct_url=direct, preview_direct_url=preview)
+        )
+        assert res_preview == {"ok": False, "blocked": True, "error": "preview blocked"}
+
+    asyncio.run(scenario())
+
+
+def test_async_pooled_client_isolates_cookies_strips_cross_origin_and_offloads_cookie_io(monkeypatch, tmp_path):
+    import threading
+    from app.network import policy_async_client
+
+    file_a = tmp_path / "a.txt"
+    file_a.write_text("# Netscape HTTP Cookie File\nmedia.test\tFALSE\t/private\tTRUE\t4102444800\tsid\tfake-a\n")
+    file_b = tmp_path / "b.txt"
+    file_b.write_text("# Netscape HTTP Cookie File\nmedia.test\tFALSE\t/private\tTRUE\t4102444800\tsid\tfake-b\n")
+
+    clients: list[httpx.AsyncClient] = []
+    seen_requests: list[tuple[str, str | None, str | None, str | None]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_requests.append((
+            str(req.url),
+            req.headers.get("cookie"),
+            req.headers.get("authorization"),
+            req.headers.get("referer"),
+        ))
+        if req.url.path == "/private/start-a":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://cdn.other.test/final-a.mp4",
+                    "Set-Cookie": "resp=from-a; Path=/; Secure",
+                },
+            )
+        if req.url.path == "/private/start-b":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://media.test/public/final-b.mp4"},
+            )
+        return httpx.Response(
+            206,
+            headers={"Content-Range": f"bytes 0-{len(MP4) - 1}/{len(MP4)}", "Content-Type": "video/mp4"},
+            content=MP4,
+        )
+
+    def patched_policy_async_client(**kwargs):
+        client = policy_async_client(transport=httpx.MockTransport(handler), **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(media_validation, "policy_async_client", patched_policy_async_client)
+
+    orig_jar = media_validation.httpx_cookie_jar
+    jar_calls: list[tuple[str | None, threading.Thread]] = []
+
+    def tracked_jar(opts=None, domains=None):
+        jar_calls.append((opts.cookiefile if opts is not None else None, threading.current_thread()))
+        return orig_jar(opts, domains)
+
+    monkeypatch.setattr(media_validation, "httpx_cookie_jar", tracked_jar)
+
+    async def scenario():
+        loop_thread = threading.current_thread()
+
+        with cookie_scope(CookieOpts(cookiefile=str(file_a))):
+            res_a = await media_validation.validate_result_async(
+                result(
+                    direct_url="https://media.test/private/start-a",
+                    http_headers={
+                        "Cookie": "unscoped=must-not-leak",
+                        "Authorization": "Bearer secret-token",
+                        "Referer": "https://media.test/private/watch?token=123",
+                    },
+                )
+            )
+        assert res_a["ok"] is True
+
+        with cookie_scope(CookieOpts(cookiefile=str(file_b))):
+            res_b = await media_validation.validate_result_async(
+                result(direct_url="https://media.test/private/start-b")
+            )
+        assert res_b["ok"] is True
+
+        with cookie_scope(CookieOpts()):
+            res_none = await media_validation.validate_result_async(
+                result(direct_url="https://media.test/public/final-none.mp4")
+            )
+        assert res_none["ok"] is True
+
+        # Shared pooled client reused across all probes and stores zero cookies.
+        assert len(clients) == 1
+        assert not clients[0].is_closed
+        assert len(clients[0].cookies) == 0
+
+        # Cookie file loads ran off the event loop thread; empty cookiefile ran without disk I/O.
+        file_loads = [t for path, t in jar_calls if path is not None]
+        empty_loads = [t for path, t in jar_calls if path is None]
+        assert len(file_loads) == 2 and all(t is not loop_thread for t in file_loads)
+        assert len(empty_loads) == 1
+
+        await media_validation.close_client()
+        assert clients[0].is_closed
+
+    asyncio.run(scenario())
+
+    # Verify per-request cookie scoping and cross-origin credential stripping.
+    assert seen_requests[0][0] == "https://media.test/private/start-a"
+    assert seen_requests[0][1] == "sid=fake-a"
+    assert seen_requests[0][2] == "Bearer secret-token"
+    # Cross-origin hop strips Authorization, strips cookies, and trims Referer to origin-only.
+    assert seen_requests[1] == ("https://cdn.other.test/final-a.mp4", None, None, "https://media.test/")
+    # Request B only sees its own cookie, never A's uploaded or Set-Cookie response cookie.
+    assert seen_requests[2][0] == "https://media.test/private/start-b"
+    assert seen_requests[2][1] == "sid=fake-b"
+    # Same-host path redirect from /private to /public drops /private-scoped cookie.
+    assert seen_requests[3][0] == "https://media.test/public/final-b.mp4"
+    assert seen_requests[3][1] is None
+    # Unauthenticated request sees no cookies at all.
+    assert seen_requests[4][0] == "https://media.test/public/final-none.mp4"
+    assert seen_requests[4][1] is None
+
+
+def test_async_pooled_client_reuses_loopback_tcp_connections_on_206_and_closes_on_lifespan(monkeypatch):
+    from app import main as main_mod
+
+    body = MP4 + b"\x00" * (media_validation.PROBE_BYTES - len(MP4))
+    accepted_connections = 0
+    requests_served = 0
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal accepted_connections, requests_served
+        accepted_connections += 1
+        try:
+            while True:
+                req_line = await reader.readline()
+                if not req_line:
+                    break
+                while True:
+                    line = await reader.readline()
+                    if not line or line in (b"\r\n", b"\n"):
+                        break
+                requests_served += 1
+                headers = (
+                    f"HTTP/1.1 206 Partial Content\r\n"
+                    f"Content-Type: video/mp4\r\n"
+                    f"Content-Range: bytes 0-{len(body) - 1}/{len(body) * 4}\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    f"Connection: keep-alive\r\n"
+                    f"\r\n"
+                ).encode("ascii")
+                writer.write(headers + body)
+                await writer.drain()
+        except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    monkeypatch.setattr(media_validation, "policy_async_client", lambda **kwargs: httpx.AsyncClient(**kwargs))
+
+    async def scenario():
+        server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        url = f"http://127.0.0.1:{port}/video.mp4"
+        try:
+            async with main_mod._lifespan(main_mod.app):
+                with cookie_scope(CookieOpts()):
+                    for _ in range(4):
+                        probed = await media_validation._probe_async(url, None, None)
+                        assert probed == {"kind": "mp4", "http_status": 206}
+                pooled = media_validation._CLIENT
+                assert pooled is not None and not pooled.is_closed
+            # FastAPI lifespan shutdown must close the pooled validation client cleanly.
+            assert pooled.is_closed
+            assert media_validation._CLIENT is None
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(scenario())
+    assert requests_served == 4
+    assert accepted_connections == 1
