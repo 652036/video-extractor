@@ -520,6 +520,7 @@ function resetAudioResult() {
   dl.textContent = "下载音频";
   $("audioDlStatus").textContent = "";
   $("audioDlErrorBox").classList.remove("visible");
+  $("audioDlErrorActions").hidden = true;
   $("audioDlError").textContent = "";
   $("audioResult").hidden = true;
 }
@@ -539,50 +540,117 @@ $("audioCopyDirect").onclick = async () => {
   }
 };
 
-$("audioDl").onclick = async () => {
+function showAudioDownloadError(message, focusTargetId) {
+  $("audioDlStatus").textContent = "";
+  $("audioDlErrorBox").classList.add("visible");
+  $("audioDlErrorActions").hidden = false;
+  setLiveText($("audioDlError"), message);
+  const target = $(focusTargetId || "audioDlRetry");
+  if (target && document.activeElement === $("audioDl")) target.focus();
+}
+
+function formatAudioPrepareError(status, detail) {
+  if (status === 404) {
+    return {
+      message: detail || "音频任务不存在或已过期，请重新提取",
+      focusTarget: "audioDlReparse",
+    };
+  }
+  if (status === 429) {
+    return {
+      message: detail || "当前音频下载请求较多，请稍后重试",
+      focusTarget: "audioDlRetry",
+    };
+  }
+  if (status === 502) {
+    return {
+      message: detail || "上游音频下载失败，可重试下载或重新提取",
+      focusTarget: "audioDlRetry",
+    };
+  }
+  if (status === 504) {
+    return {
+      message: detail || "准备音频超时，请重试下载或重新提取",
+      focusTarget: "audioDlRetry",
+    };
+  }
+  return {
+    message: detail || `音频下载失败（HTTP ${status}）`,
+    focusTarget: "audioDlRetry",
+  };
+}
+
+async function startAudioDownload() {
   if (!currentAudioJob || activeAudioDownload) return;
+  const job = currentAudioJob;
   const dl = $("audioDl");
   const statusEl = $("audioDlStatus");
   const errBox = $("audioDlErrorBox");
   const errEl = $("audioDlError");
   const controller = new AbortController();
   activeAudioDownload = controller;
+  if (document.activeElement === $("audioDlRetry")) dl.focus();
   dl.setAttribute("aria-busy", "true");
   dl.setAttribute("aria-disabled", "true");
   dl.textContent = "正在准备音频…";
   errBox.classList.remove("visible");
+  $("audioDlErrorActions").hidden = true;
   errEl.textContent = "";
   setLiveText(statusEl, "正在获取音频文件…");
   try {
     const r = await fetch("/api/audio/download/prepare", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ job: currentAudioJob }),
+      body: JSON.stringify({ job }),
       signal: controller.signal,
     });
-    let data;
-    try { data = await r.json(); } catch { data = {}; }
-    if (!r.ok || !data.ok) {
-      const detail = data.detail || data.error || `音频下载失败（HTTP ${r.status}）`;
-      errBox.classList.add("visible");
-      setLiveText(errEl, detail);
-      setLiveText(statusEl, "");
+    let data = null;
+    try {
+      data = await r.json();
+    } catch {
+      data = null;
+    }
+    if (activeAudioDownload !== controller) return;
+    if (!r.ok || !data || !data.ok) {
+      const detail = data && (data.detail || data.error);
+      const errInfo = formatAudioPrepareError(r.status, detail);
+      showAudioDownloadError(errInfo.message, errInfo.focusTarget);
       return;
     }
-    triggerAttachmentDownload(data.download_url || `/api/audio/download?job=${encodeURIComponent(currentAudioJob)}`, data.filename || `audio.${currentAudioExt}`);
+    triggerAttachmentDownload(
+      data.download_url || `/api/audio/download?job=${encodeURIComponent(job)}`,
+      data.filename || `audio.${currentAudioExt}`,
+    );
     setLiveText(statusEl, `已开始下载：${data.filename || "audio"}（${fmtSize(data.filesize)}）`);
   } catch (err) {
-    if (!controller.signal.aborted) {
-      errBox.classList.add("visible");
-      setLiveText(errEl, "音频下载请求失败：" + err);
-      setLiveText(statusEl, "");
+    if (activeAudioDownload === controller) {
+      showAudioDownloadError("音频下载请求失败：" + err, "audioDlRetry");
     }
   } finally {
-    if (activeAudioDownload === controller) activeAudioDownload = null;
-    dl.removeAttribute("aria-busy");
-    dl.removeAttribute("aria-disabled");
-    dl.textContent = "下载音频";
+    if (activeAudioDownload === controller) {
+      activeAudioDownload = null;
+      dl.removeAttribute("aria-busy");
+      dl.removeAttribute("aria-disabled");
+      dl.textContent = "下载音频";
+    }
   }
+}
+
+$("audioDl").onclick = () => {
+  startAudioDownload();
+};
+
+$("audioDlRetry").onclick = () => {
+  startAudioDownload();
+};
+
+$("audioDlReparse").onclick = () => {
+  if (!$("url").value.trim()) {
+    $("url").focus();
+    return;
+  }
+  $("parseAudio").focus();
+  parseMedia("audio");
 };
 
 async function parseMedia(mode) {
@@ -679,8 +747,21 @@ async function parseMedia(mode) {
       const aHint = $("audioPreviewHint");
       aPreview.setAttribute("aria-label", data.title ? `音频预览：${data.title}` : "音频预览");
       aPreview.onerror = () => {
+        const audioResult = $("audioResult");
+        const active = document.activeElement;
+        const shouldMoveFocus =
+          !audioResult.hidden &&
+          (active === aPreview || (active && aPreview.contains(active)));
         aPreview.hidden = true;
         setLiveText(aHint, "当前音频地址无法在线预览，可尝试直接下载");
+        if (shouldMoveFocus) {
+          const dl = $("audioDl");
+          if (dl && !dl.hidden) {
+            dl.focus();
+          } else {
+            $("audioTitle").focus();
+          }
+        }
       };
       if (data.preview_url) {
         aPreview.src = data.preview_url;

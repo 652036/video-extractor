@@ -136,12 +136,53 @@ def test_static_html_accessibility_markup():
     assert img_reparse_tag == "button"
     assert img_reparse_attrs.get("type") == "button"
 
-    # DOM order inside #result and #gallery
+    # Audio result live regions & error recovery controls
+    audio_title_tag, audio_title_attrs = parsed.by_id["audioTitle"]
+    assert audio_title_tag == "h2"
+    assert audio_title_attrs.get("tabindex") == "-1"
+
+    audio_preview_tag, audio_preview_attrs = parsed.by_id["audioPreview"]
+    assert audio_preview_tag == "audio"
+    assert audio_preview_attrs.get("aria-label") == "音频预览"
+    assert "hidden" in audio_preview_attrs
+
+    _, audio_hint_attrs = parsed.by_id["audioPreviewHint"]
+    assert audio_hint_attrs.get("role") == "status"
+    assert audio_hint_attrs.get("aria-live") == "polite"
+    assert audio_hint_attrs.get("aria-atomic") == "true"
+    assert "hidden" not in audio_hint_attrs
+
+    _, audio_dl_status_attrs = parsed.by_id["audioDlStatus"]
+    assert audio_dl_status_attrs.get("role") == "status"
+    assert audio_dl_status_attrs.get("aria-live") == "polite"
+    assert "hidden" not in audio_dl_status_attrs
+
+    _, audio_dl_err_attrs = parsed.by_id["audioDlError"]
+    assert audio_dl_err_attrs.get("role") == "alert"
+    assert "hidden" not in audio_dl_err_attrs
+
+    _, audio_dl_err_actions_attrs = parsed.by_id["audioDlErrorActions"]
+    assert "hidden" in audio_dl_err_actions_attrs
+
+    audio_retry_tag, audio_retry_attrs = parsed.by_id["audioDlRetry"]
+    assert audio_retry_tag == "button"
+    assert audio_retry_attrs.get("type") == "button"
+
+    audio_reparse_tag, audio_reparse_attrs = parsed.by_id["audioDlReparse"]
+    assert audio_reparse_tag == "button"
+    assert audio_reparse_attrs.get("type") == "button"
+
+    # DOM order inside #result, #audioResult, and #gallery
     ordered_ids = [attrs["id"] for _, attrs in parsed.tags if attrs.get("id")]
     assert ordered_ids.index("title") < ordered_ids.index("togglePreview")
     assert ordered_ids.index("togglePreview") < ordered_ids.index("preview")
     assert ordered_ids.index("preview") < ordered_ids.index("dl")
     assert ordered_ids.index("dl") < ordered_ids.index("copyDirect")
+    assert ordered_ids.index("audioTitle") < ordered_ids.index("audioPreview")
+    assert ordered_ids.index("audioPreview") < ordered_ids.index("audioDl")
+    assert ordered_ids.index("audioDl") < ordered_ids.index("audioDlError")
+    assert ordered_ids.index("audioDlError") < ordered_ids.index("audioDlRetry")
+    assert ordered_ids.index("audioDlRetry") < ordered_ids.index("audioDlReparse")
     assert ordered_ids.index("galleryTitle") < ordered_ids.index("imageStatus")
     assert ordered_ids.index("imageStatus") < ordered_ids.index("imageError")
     assert ordered_ids.index("imageError") < ordered_ids.index("imageRetry")
@@ -153,7 +194,9 @@ def test_static_css_hidden_focus_and_contrast_tokens():
     assert "color-scheme: dark;" in css
     assert "[hidden] { display: none !important; }" in css
     assert ":focus-visible" in css
+    assert "#audioTitle:focus-visible" in css
     assert "video#preview:focus-visible" in css
+    assert "audio#audioPreview:focus-visible" in css
     assert "button[aria-disabled=\"true\"]" in css
     assert "textarea[aria-invalid=\"true\"]" in css
     assert re.search(r"textarea::placeholder\s*\{[^}]*color:\s*var\(--muted\)[^}]*opacity:\s*1", css)
@@ -1281,4 +1324,215 @@ def test_gallery_error_alerts_inline_recovery_and_focus(
     page.wait_for_selector("#imageErrorActions:not([hidden])")
     expect(page.locator("#imageError")).to_contain_text("延迟失败")
     expect(page.locator("#url")).to_be_focused()
+
+
+@pytest.mark.web_a11y
+def test_audio_preview_error_relocates_focus_without_stealing_elsewhere(page, live_server_url: str):
+    page.route("**/api/health", lambda route: route.fulfill(json={"engines": []}))
+    page.route(
+        "**/api/preview*",
+        lambda route: route.fulfill(path=ROOT / "tests" / "fixtures" / "sample.webm", content_type="video/webm"),
+    )
+
+    parse_seq = {"n": 0}
+
+    def fulfill_audio(route):
+        parse_seq["n"] += 1
+        job = f"job_audio_preview_err_{parse_seq['n']}"
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "ok": True,
+                    "title": f"音频预览出错 {parse_seq['n']}",
+                    "ext": "m4a",
+                    "filesize": 512000,
+                    "extractor": "fixture",
+                    "platform": "demo",
+                    "audio_only": True,
+                    "direct_url": "https://cdn.example.invalid/audio.m4a",
+                    "preview_url": f"/api/preview?job={job}",
+                    "job": job,
+                }
+            ),
+        )
+
+    page.route("**/api/audio", fulfill_audio)
+    page.goto(live_server_url, wait_until="networkidle")
+
+    def run_audio_parse(idx: int) -> None:
+        page.locator("#url").fill(f"https://example.com/audio/9000{idx}")
+        page.locator("#parseAudio").click()
+        page.wait_for_function(
+            "expected => document.getElementById('audioTitle').textContent === expected && !document.getElementById('audioPreview').hidden",
+            arg=f"音频预览出错 {idx}",
+        )
+
+    # 1. Focus on #audioPreview moves to #audioDl when audio preview errors
+    run_audio_parse(1)
+    page.locator("#audioPreview").focus()
+    assert page.evaluate("() => document.activeElement.id") == "audioPreview"
+    page.evaluate("() => document.getElementById('audioPreview').dispatchEvent(new Event('error'))")
+    after_err = page.evaluate(
+        """() => ({
+            activeId: document.activeElement.id,
+            previewHidden: document.getElementById("audioPreview").hidden,
+            hintText: document.getElementById("audioPreviewHint").textContent,
+        })"""
+    )
+    assert after_err["activeId"] == "audioDl"
+    assert after_err["previewHidden"] is True
+    assert "无法在线预览" in after_err["hintText"]
+
+    # 2. Fallback to #audioTitle when #audioDl is hidden
+    run_audio_parse(2)
+    page.evaluate("() => { document.getElementById('audioDl').hidden = true; }")
+    page.locator("#audioPreview").focus()
+    page.evaluate("() => document.getElementById('audioPreview').dispatchEvent(new Event('error'))")
+    assert page.evaluate("() => document.activeElement.id") == "audioTitle"
+    page.evaluate("() => { document.getElementById('audioDl').hidden = false; }")
+
+    # 3. Do not steal focus when activeElement is outside #audioPreview
+    run_audio_parse(3)
+    page.locator("#url").focus()
+    assert page.evaluate("() => document.activeElement.id") == "url"
+    page.evaluate("() => document.getElementById('audioPreview').dispatchEvent(new Event('error'))")
+    assert page.evaluate("() => document.activeElement.id") == "url"
+
+    # 4. Do not relocate focus when #audioResult is already hidden
+    run_audio_parse(4)
+    page.locator("#audioPreview").focus()
+    page.evaluate(
+        """() => {
+            document.getElementById("audioResult").hidden = true;
+            document.getElementById("audioPreview").dispatchEvent(new Event("error"));
+        }"""
+    )
+    assert page.evaluate("() => document.activeElement.id") not in {"audioDl", "audioTitle"}
+
+
+@pytest.mark.web_a11y
+def test_audio_download_error_inline_recovery_and_focus(page, live_server_url: str):
+    from playwright.sync_api import expect
+    from tests.a11y_helpers import get_live_region_attributes
+
+    page.route("**/api/health", lambda route: route.fulfill(json={"engines": []}))
+
+    state = {"audio_posts": 0, "prepare_mode": "502"}
+
+    def handle_audio(route):
+        state["audio_posts"] += 1
+        job = f"audio_err_job_{state['audio_posts']}"
+        route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps(
+                {
+                    "ok": True,
+                    "title": f"音频下载恢复 {state['audio_posts']}",
+                    "ext": "m4a",
+                    "filesize": 102400,
+                    "extractor": "fixture",
+                    "platform": "demo",
+                    "audio_only": True,
+                    "direct_url": "https://cdn.example.invalid/audio.m4a",
+                    "job": job,
+                }
+            ),
+        )
+
+    def handle_prepare(route):
+        mode = state["prepare_mode"]
+        if mode == "502":
+            route.fulfill(
+                status=502,
+                content_type="application/json",
+                body=json.dumps({"detail": "上游音频下载失败"}),
+            )
+        elif mode == "404":
+            route.fulfill(
+                status=404,
+                content_type="application/json",
+                body=json.dumps({"detail": "音频任务不存在或已过期，请重新提取"}),
+            )
+        else:
+            job = f"audio_err_job_{state['audio_posts']}"
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps(
+                    {
+                        "ok": True,
+                        "download_url": f"/api/audio/download?job={job}",
+                        "filename": "recovered.m4a",
+                        "filesize": 102400,
+                    }
+                ),
+            )
+
+    page.route("**/api/audio", handle_audio)
+    page.route("**/api/audio/download/prepare", handle_prepare)
+    page.route(
+        "**/api/audio/download?*",
+        lambda route: route.fulfill(
+            status=200,
+            headers={
+                "Content-Disposition": 'attachment; filename="recovered.m4a"',
+                "Content-Type": "audio/mp4",
+            },
+            body=b"\x00\x00\x00\x18ftypM4A ",
+        ),
+    )
+
+    page.goto(live_server_url, wait_until="networkidle")
+    page.locator("#url").fill("https://example.com/audio/err")
+    page.locator("#parseAudio").click()
+    page.wait_for_selector("#audioResult:not([hidden])")
+
+    # 1. HTTP 502 shows assertive #audioDlError, reveals #audioDlErrorActions, focuses #audioDlRetry
+    page.locator("#audioDl").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#audioDlErrorActions:not([hidden])")
+
+    live_err = get_live_region_attributes(page, "#audioDlError")
+    assert live_err["isLive"] is True
+    assert live_err["role"] == "alert"
+    assert "上游音频下载失败" in live_err["text"]
+    assert page.locator("#audioDlStatus").text_content() == ""
+    expect(page.locator("#audioDlRetry")).to_be_focused()
+
+    # Pressing Enter on #audioDlRetry retries, returns focus to #audioDl, and succeeds
+    state["prepare_mode"] = "ok"
+    with page.expect_download(timeout=5000) as dl_info:
+        page.keyboard.press("Enter")
+    assert dl_info.value.suggested_filename == "recovered.m4a"
+    expect(page.locator("#audioDlErrorActions")).to_be_hidden()
+    assert page.locator("#audioDlError").text_content() == ""
+    expect(page.locator("#audioDlStatus")).to_contain_text("已开始下载")
+    expect(page.locator("#audioDl")).to_be_focused()
+
+    # 2. HTTP 404 focuses #audioDlReparse; pressing Enter re-extracts audio
+    state["prepare_mode"] = "404"
+    page.locator("#audioDl").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#audioDlErrorActions:not([hidden])")
+    expect(page.locator("#audioDlError")).to_contain_text("重新提取")
+    expect(page.locator("#audioDlReparse")).to_be_focused()
+
+    posts_before = state["audio_posts"]
+    page.keyboard.press("Enter")
+    page.wait_for_function("expected => document.getElementById('audioTitle').textContent === expected", arg=f"音频下载恢复 {posts_before + 1}")
+    assert state["audio_posts"] == posts_before + 1
+    expect(page.locator("#audioTitle")).to_be_focused()
+
+    # 3. Empty #url + #audioDlReparse focuses #url instead of posting
+    page.locator("#audioDl").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#audioDlErrorActions:not([hidden])")
+    page.locator("#url").fill("")
+    posts_before_empty = state["audio_posts"]
+    page.locator("#audioDlReparse").click()
+    expect(page.locator("#url")).to_be_focused()
+    assert state["audio_posts"] == posts_before_empty
 
