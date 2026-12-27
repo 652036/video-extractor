@@ -27,3 +27,29 @@ def media_kind(prefix: bytes, content_type: str = "") -> str | None:
     if prefix.startswith(b"OggS"):
         return "ogg"
     return None
+
+
+def parse_content_range(raw: str | None) -> tuple[int, int, int | None] | None:
+    """Parse 'bytes <start>-<end>/<total>' into (start, end, total), or None if invalid."""
+    if not raw or not raw.isascii():
+        return None
+    text = raw.strip()
+    if not text.lower().startswith("bytes "):
+        return None
+    spec = text[6:].strip()
+    if "/" not in spec:
+        return None
+    range_part, total_part = (part.strip() for part in spec.split("/", 1))
+    if "-" not in range_part or (total_part != "*" and not total_part.isdigit()):
+        return None
+    start_part, end_part = (part.strip() for part in range_part.split("-", 1))
+    if not start_part.isdigit() or not end_part.isdigit():
+        return None
+    try:
+        start, end = int(start_part), int(end_part)
+        total = None if total_part == "*" else int(total_part)
+    except ValueError:
+        return None
+    if start > end or (total is not None and end >= total):
+        return None
+    return start, end, total

@@ -81,37 +81,6 @@ class MainActivityAtfTest {
             contentDescription?.contains(label) == true ||
             (0 until childCount).any { getChild(it)?.containsLabel(label) == true }
 
-    private fun AccessibilityNodeInfo.collectSampleLabels(
-        limit: Int = 12,
-        maxVisited: Int = 200
-    ): List<String> {
-        val labels = LinkedHashSet<String>()
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(this)
-        var visited = 0
-        while (queue.isNotEmpty() && labels.size < limit && visited < maxVisited) {
-            val node = queue.removeFirst()
-            visited++
-            node.text?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { labels.add(it) }
-            if (labels.size < limit) {
-                node.contentDescription?.toString()?.trim()?.takeIf { it.isNotEmpty() }?.let { labels.add(it) }
-            }
-            for (i in 0 until node.childCount) {
-                node.getChild(i)?.let { queue.add(it) }
-            }
-        }
-        return labels.toList()
-    }
-
-    private fun windowTypeName(type: Int): String = when (type) {
-        AccessibilityWindowInfo.TYPE_APPLICATION -> "APPLICATION"
-        AccessibilityWindowInfo.TYPE_INPUT_METHOD -> "INPUT_METHOD"
-        AccessibilityWindowInfo.TYPE_SYSTEM -> "SYSTEM"
-        AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY -> "ACCESSIBILITY_OVERLAY"
-        AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER -> "SPLIT_SCREEN_DIVIDER"
-        else -> "UNKNOWN($type)"
-    }
-
     private fun findMatchingRoot(
         automation: UiAutomation,
         expectedPackage: String,
@@ -129,29 +98,6 @@ class MainActivityAtfTest {
             return activeRoot
         }
         return null
-    }
-
-    private fun buildWindowDiagnostics(
-        automation: UiAutomation,
-        expectedPackage: String,
-        expectedText: String
-    ): String {
-        val windowsSummary = automation.windows.orEmpty().mapIndexed { index, window ->
-            val root = window.root
-            val pkg = root?.packageName?.toString() ?: "<null>"
-            val labels = root?.collectSampleLabels().orEmpty()
-            "#$index[type=${windowTypeName(window.type)}, pkg=$pkg, active=${window.isActive}, focused=${window.isFocused}, labels=$labels]"
-        }
-        val activeRoot = automation.rootInActiveWindow
-        val activeSummary = if (activeRoot != null) {
-            "pkg=${activeRoot.packageName?.toString() ?: "<null>"}, labels=${activeRoot.collectSampleLabels()}"
-        } else {
-            "<null>"
-        }
-        return "Timed out after $WINDOW_WAIT_TIMEOUT_MS ms waiting for interactive app window " +
-            "(package=$expectedPackage, expectedText='$expectedText'). " +
-            "windows(${windowsSummary.size})=${windowsSummary.joinToString("; ")}; " +
-            "rootInActiveWindow=$activeSummary"
     }
 
     private fun auditCurrentScreen(
@@ -179,7 +125,7 @@ class MainActivityAtfTest {
                 }
             } catch (e: ComposeTimeoutException) {
                 throw AssertionError(
-                    buildWindowDiagnostics(automation, context.packageName, expectedText),
+                    "Timed out after $WINDOW_WAIT_TIMEOUT_MS ms waiting for the app window ($checkId)",
                     e
                 )
             }
@@ -206,12 +152,13 @@ class MainActivityAtfTest {
             }
             recordCheck(checkId, "passed", successDetails)
         } catch (t: Throwable) {
-            recordCheck(checkId, "failed", t.message ?: t.javaClass.simpleName)
+            recordCheck(checkId, "failed", t.javaClass.simpleName)
             throw t
         }
     }
 
     companion object {
+        private var originalFlags: Int? = null
         private const val WINDOW_WAIT_TIMEOUT_MS = 15_000L
         private val checkResults = mutableListOf<JSONObject>()
 
@@ -231,9 +178,8 @@ class MainActivityAtfTest {
             checkResults.clear()
             val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
             automation.serviceInfo?.let { info ->
-                info.flags = info.flags or
-                    AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS or
-                    AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+                originalFlags = info.flags
+                info.flags = info.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
                 automation.serviceInfo = info
             }
         }
@@ -241,7 +187,16 @@ class MainActivityAtfTest {
         @JvmStatic
         @AfterClass
         fun writeAtfReport() {
-            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            val automation = instrumentation.uiAutomation
+            originalFlags?.let { flags ->
+                automation.serviceInfo?.let { info ->
+                    info.flags = flags
+                    automation.serviceInfo = info
+                }
+                originalFlags = null
+            }
+            val context = instrumentation.targetContext
             val outDir = File(context.getExternalFilesDir(null), "a11y")
             outDir.mkdirs()
             val report = JSONObject().apply {

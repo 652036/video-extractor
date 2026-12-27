@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import atexit
+from http.cookiejar import CookieJar
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import threading
 import time
 from urllib.parse import unquote, urlsplit
 
@@ -22,7 +26,9 @@ from .config import (
 from .cookies import current, httpx_cookie_jar
 from .engines.ytdlp import YtDlpEngine
 from .jobs import Job
-from .network import ensure_allowed_url, policy_client
+from .media_content import parse_content_range
+from .media_http import NoStoreCookiePolicy
+from .network import ensure_allowed_url, ensure_allowed_url_static, policy_client
 from .resources import ResourceBusy
 from .urls import ytdlp_url
 from .util import hostname_of, is_hls, is_public_platform_url, platform_of, sanitize_filename
@@ -49,8 +55,41 @@ _MP4_BRANDS = frozenset({b"isom", b"iso2", b"iso5", b"iso6", b"mp41", b"mp42", b
 _SNIFF_BYTES = 4096
 _DIRECT_PROBE_TIMEOUT = 12.0
 _FFMPEG_DEFAULT_TIMEOUT = 180.0
-_DOWNLOAD_LOCK = __import__("threading").Lock()
+_DOWNLOAD_LOCK = threading.Lock()
 _FFMPEG_SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_PROBE_LIMITS = httpx.Limits(
+    max_connections=8,
+    max_keepalive_connections=4,
+    keepalive_expiry=30.0,
+)
+_PROBE_CLIENT: httpx.Client | None = None
+_PROBE_CLIENT_LOCK = threading.Lock()
+
+
+def _get_probe_client() -> httpx.Client:
+    global _PROBE_CLIENT
+    with _PROBE_CLIENT_LOCK:
+        if _PROBE_CLIENT is None or getattr(_PROBE_CLIENT, "is_closed", False):
+            _PROBE_CLIENT = policy_client(
+                follow_redirects=True,
+                timeout=_DIRECT_PROBE_TIMEOUT,
+                trust_env=False,
+                limits=_PROBE_LIMITS,
+                cookies=CookieJar(policy=NoStoreCookiePolicy()),
+            )
+        return _PROBE_CLIENT
+
+
+def close_probe_client() -> None:
+    """Close the shared direct-audio probe HTTP client."""
+    global _PROBE_CLIENT
+    with _PROBE_CLIENT_LOCK:
+        client, _PROBE_CLIENT = _PROBE_CLIENT, None
+    if client is not None and not getattr(client, "is_closed", False):
+        client.close()
+
+
+atexit.register(close_probe_client)
 
 
 def normalize_audio_format(raw: str | None) -> str:
@@ -154,56 +193,85 @@ def probe_direct_audio(url: str) -> dict | None:
     hint_ext = _is_direct_audio_url(url)
     if not hint_ext:
         return None
-    ensure_allowed_url(url)
+    ensure_allowed_url_static(url)
     headers = {
         "User-Agent": UA,
         "Accept": "audio/*,*/*;q=0.8",
         "Accept-Encoding": "identity",
+        "Range": f"bytes=0-{_SNIFF_BYTES - 1}",
     }
-    with policy_client(follow_redirects=True, timeout=_DIRECT_PROBE_TIMEOUT, headers=headers) as client:
-        with client.stream("GET", url) as resp:
-            if resp.status_code != 200:
+    client = _get_probe_client()
+    with client.stream("GET", url, headers=headers) as resp:
+        if resp.status_code not in {200, 206}:
+            return None
+        content_range = resp.headers.get("content-range", "").strip()
+        expected = None
+        if resp.status_code == 206:
+            # Some CDNs use "unknown" for an unspecified complete length.
+            if content_range.endswith("/unknown"):
+                content_range = content_range.removesuffix("unknown") + "*"
+            bounds = parse_content_range(content_range)
+            if bounds is None or bounds[0] != 0 or bounds[1] >= _SNIFF_BYTES:
                 return None
-            prefix = bytearray()
-            for chunk in resp.iter_bytes(4096):
+            expected, filesize = bounds[1] + 1, bounds[2]
+        else:
+            declared = resp.headers.get("content-length", "")
+            filesize = int(declared) if len(declared) <= 20 and declared.isascii() and declared.isdigit() else None
+        prefix = bytearray()
+        read_bytes = 0
+        for chunk in resp.iter_bytes(4096):
+            if not chunk:
+                continue
+            read_bytes += len(chunk)
+            if len(prefix) < _SNIFF_BYTES:
                 prefix.extend(chunk[: _SNIFF_BYTES - len(prefix)])
-                if len(prefix) >= 64:
+            if resp.status_code == 200:
+                if len(prefix) >= _SNIFF_BYTES:
                     break
-            kind = audio_kind(bytes(prefix), resp.headers.get("content-type", ""))
-            if kind not in AUDIO_EXTENSIONS and kind != "webm":
+            elif expected is not None and read_bytes > expected:
                 return None
-            declared = resp.headers.get("content-length")
-            filesize = int(declared) if declared and declared.isdigit() else None
-            ext = "m4a" if kind == "m4a" else (hint_ext if kind == "ogg" and hint_ext == "opus" else kind)
-            final_url = str(resp.url)
-            return {
-                "ok": True,
-                "media_type": "audio",
-                "title": _title_from_url(final_url),
-                "ext": ext,
-                "source_ext": ext,
-                "filesize": filesize,
-                "thumbnail": None,
-                "extractor": "direct-audio",
-                "platform": platform_of(url) or hostname_of(url),
-                "direct_url": final_url,
-                "page_url": url,
-                "audio_only": True,
-                "needs_ffmpeg": False,
-                "preview_available": True,
-                "http_headers": {},
-                "_url_policy_checked": True,
-            }
+        if expected is not None and read_bytes != expected:
+            return None
+        kind = audio_kind(bytes(prefix), resp.headers.get("content-type", ""))
+        if kind not in AUDIO_EXTENSIONS and kind != "webm":
+            return None
+        ext = "m4a" if kind == "m4a" else (hint_ext if kind == "ogg" and hint_ext == "opus" else kind)
+        final_url = str(resp.url)
+        return {
+            "ok": True,
+            "media_type": "audio",
+            "title": _title_from_url(final_url),
+            "ext": ext,
+            "source_ext": ext,
+            "filesize": filesize,
+            "thumbnail": None,
+            "extractor": "direct-audio",
+            "platform": platform_of(url) or hostname_of(url),
+            "direct_url": final_url,
+            "page_url": url,
+            "audio_only": True,
+            "needs_ffmpeg": False,
+            "preview_available": True,
+            "http_headers": {},
+            "_url_policy_checked": True,
+        }
 
 
 def _storage_bytes() -> int:
-    root = DOWNLOAD_DIR.resolve()
     total = 0
-    for path in root.rglob("*"):
+    stack: list[str | os.PathLike[str]] = [DOWNLOAD_DIR.resolve()]
+    while stack:
+        current_dir = stack.pop()
         try:
-            resolved = path.resolve()
-            if path.is_file() and root in resolved.parents and resolved.name != ".gitkeep":
-                total += path.stat().st_size
+            with os.scandir(current_dir) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False) and entry.name != ".gitkeep":
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
         except OSError:
             continue
     return total

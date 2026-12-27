@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 import threading
 import time
@@ -72,9 +73,11 @@ def materialize(job: Job) -> Path:
             raise DownloadLimitExceeded("下载目录已达到容量上限")
 
         path: Path | None = None
+        attempted_http = False
         engine = (job.extractor or "yt-dlp").lower()
         opaque_ok = is_public_platform_url(ydl_target)
         if job.direct_url and _can_direct_http_download(job, engine):
+            attempted_http = True
             path = _http_download(
                 job.direct_url,
                 DOWNLOAD_DIR / f"{stem}.{job.ext or 'mp4'}",
@@ -85,7 +88,8 @@ def materialize(job: Job) -> Path:
 
         if (path is None or not path.is_file()) and opaque_ok:
             # Merging can temporarily retain inputs and output.
-            available = MAX_STORAGE_BYTES - _storage_bytes()
+            if attempted_http:
+                available = MAX_STORAGE_BYTES - _storage_bytes()
             ydl_limit = min(MAX_DOWNLOAD_BYTES, available // 2)
             if ydl_limit <= 0:
                 raise DownloadLimitExceeded("下载目录空间不足")
@@ -202,13 +206,28 @@ def _http_download(
 
 
 def _storage_bytes() -> int:
-    root = DOWNLOAD_DIR.resolve()
+    try:
+        root_str = str(DOWNLOAD_DIR.resolve())
+    except OSError:
+        return 0
+    if not os.path.isdir(root_str):
+        return 0
     total = 0
-    for path in root.rglob("*"):
+    stack = [root_str]
+    while stack:
+        current_dir = stack.pop()
         try:
-            resolved = path.resolve()
-            if path.is_file() and root in resolved.parents and resolved.name != ".gitkeep":
-                total += path.stat().st_size
+            with os.scandir(current_dir) as it:
+                for entry in it:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                            continue
+                        if not entry.is_file(follow_symlinks=False) or entry.name == ".gitkeep":
+                            continue
+                        total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
         except OSError:
             continue
     return total

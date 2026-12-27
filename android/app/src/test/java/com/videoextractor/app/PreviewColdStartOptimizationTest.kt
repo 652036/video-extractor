@@ -2,6 +2,8 @@ package com.videoextractor.app
 
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -12,7 +14,11 @@ import androidx.media3.exoplayer.source.MediaSource
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.PlaybackCookieInterceptor
 import com.videoextractor.app.core.PolicyRedirectInterceptor
+import com.videoextractor.app.engine.AudioSource
 import com.videoextractor.app.model.ExtractedVideo
+import com.videoextractor.app.ui.AUDIO_PREVIEW_ERROR_STATUS
+import com.videoextractor.app.ui.AudioPreviewController
+import com.videoextractor.app.ui.AudioPreviewPlayer
 import com.videoextractor.app.ui.PREVIEW_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
 import com.videoextractor.app.ui.PREVIEW_BUFFER_FOR_PLAYBACK_MS
 import com.videoextractor.app.ui.PREVIEW_MAX_BUFFER_MS
@@ -342,6 +348,267 @@ class PreviewColdStartOptimizationTest {
         abortedTrace.abort()
         abortedTrace.finish()
         assertEquals(listOf(began[0]), ended)
+    }
+
+    @Test
+    fun audioPreviewControllerUsesFastStartLoadControlAndReusesPlayerAcrossPauseResume() {
+        val source = sampleAudioSource("https://cdn.example.com/audio/sample.m4a")
+        val createdPlayers = mutableListOf<FakeAudioPreviewPlayer>()
+        val capturedLoadControls = mutableListOf<LoadControl>()
+        var isPlaying = false
+        val errors = mutableListOf<String>()
+
+        val controller = AudioPreviewController(
+            onPlayingChanged = { isPlaying = it },
+            onError = { errors += it },
+            playerFactory = { _, loadControl ->
+                capturedLoadControls += loadControl
+                FakeAudioPreviewPlayer().also { createdPlayers += it }
+            },
+        )
+
+        // First toggle creates one player with buildPreviewLoadControl() thresholds.
+        controller.toggle(source)
+        assertTrue(isPlaying)
+        assertTrue(errors.isEmpty())
+        assertEquals(1, createdPlayers.size)
+        assertEquals(1, capturedLoadControls.size)
+
+        val loadControl = capturedLoadControls.single() as DefaultLoadControl
+        assertEquals(PREVIEW_MIN_BUFFER_MS * 1_000L, readField<Long>(loadControl, "minBufferUs"))
+        assertEquals(PREVIEW_MAX_BUFFER_MS * 1_000L, readField<Long>(loadControl, "maxBufferUs"))
+        assertEquals(PREVIEW_BUFFER_FOR_PLAYBACK_MS * 1_000L, readField<Long>(loadControl, "bufferForPlaybackUs"))
+        assertEquals(
+            PREVIEW_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS * 1_000L,
+            readField<Long>(loadControl, "bufferForPlaybackAfterRebufferUs"),
+        )
+        assertTrue(readField<Boolean>(loadControl, "prioritizeTimeOverSizeThresholds"))
+
+        val player = createdPlayers.single()
+        assertEquals(listOf(source.url), player.mediaUrls)
+        assertEquals(1, player.prepareCount)
+        assertTrue(player.playWhenReady)
+        assertEquals(0, player.releaseCount)
+
+        // Second toggle pauses instead of releasing.
+        controller.toggle(source)
+        assertFalse(isPlaying)
+        assertEquals(1, player.pauseCount)
+        assertEquals(0, player.releaseCount)
+        assertFalse(player.playWhenReady)
+
+        // Third toggle resumes the same prepared player without seeking to 0.
+        controller.toggle(source)
+        assertTrue(isPlaying)
+        assertEquals(1, createdPlayers.size)
+        assertEquals(1, player.prepareCount)
+        assertEquals(0, player.releaseCount)
+        assertTrue(player.seekPositions.isEmpty())
+        assertTrue(player.playWhenReady)
+    }
+
+    @Test
+    fun audioPreviewReplacesPlayerIfRequestHeadersChangeForTheSameUrl() {
+        val source = sampleAudioSource("https://cdn.example.com/audio/sample.m4a")
+        val players = mutableListOf<FakeAudioPreviewPlayer>()
+        val controller = AudioPreviewController(
+            onPlayingChanged = {},
+            onError = { error(it) },
+            playerFactory = { _, _ -> FakeAudioPreviewPlayer().also { players += it } },
+        )
+        controller.toggle(source)
+        controller.toggle(source)
+        controller.toggle(source.copy(headers = mapOf("Referer" to "https://other.example.com/")))
+        assertEquals(2, players.size)
+        assertEquals(1, players.first().releaseCount)
+        assertTrue(players.last().playWhenReady)
+        controller.release()
+    }
+
+    @Test
+    fun audioPreviewControllerSeeksToZeroAndReusesPlayerAfterStateEnded() {
+        val source = sampleAudioSource("https://cdn.example.com/audio/ended.m4a")
+        val createdPlayers = mutableListOf<FakeAudioPreviewPlayer>()
+        var isPlaying = false
+
+        val controller = AudioPreviewController(
+            onPlayingChanged = { isPlaying = it },
+            onError = { error("Unexpected error: $it") },
+            playerFactory = { _, _ -> FakeAudioPreviewPlayer().also { createdPlayers += it } },
+        )
+
+        controller.toggle(source)
+        val player = createdPlayers.single()
+        assertTrue(isPlaying)
+
+        // Reaching STATE_ENDED sets playing = false while keeping the player alive.
+        player.emitPlaybackState(Player.STATE_ENDED)
+        assertFalse(isPlaying)
+        assertEquals(0, player.releaseCount)
+
+        // Replaying seeks to 0L before resuming the same player instance.
+        controller.toggle(source)
+        assertTrue(isPlaying)
+        assertEquals(1, createdPlayers.size)
+        assertEquals(listOf(0L), player.seekPositions)
+        assertTrue(player.playWhenReady)
+        assertEquals(0, player.releaseCount)
+        assertEquals(listOf("seekTo(0)", "playWhenReady=true"), player.events.takeLast(2))
+    }
+
+    @Test
+    fun audioPreviewControllerReleasesOnErrorAndRebuildsOnNextPlay() {
+        val source = sampleAudioSource("https://cdn.example.com/audio/error.m4a")
+        val createdPlayers = mutableListOf<FakeAudioPreviewPlayer>()
+        var isPlaying = false
+        val errors = mutableListOf<String>()
+
+        val controller = AudioPreviewController(
+            onPlayingChanged = { isPlaying = it },
+            onError = { errors += it },
+            playerFactory = { _, _ -> FakeAudioPreviewPlayer().also { createdPlayers += it } },
+        )
+
+        controller.toggle(source)
+        val firstPlayer = createdPlayers.single()
+        assertTrue(isPlaying)
+
+        // Mid-stream error releases and clears the player and reports error status.
+        firstPlayer.emitError(
+            PlaybackException("stream failed", null, PlaybackException.ERROR_CODE_IO_UNSPECIFIED),
+        )
+        assertFalse(isPlaying)
+        assertEquals(1, firstPlayer.releaseCount)
+        assertEquals(listOf(AUDIO_PREVIEW_ERROR_STATUS), errors)
+
+        // Next play tap allocates a fresh player cleanly.
+        controller.toggle(source)
+        assertTrue(isPlaying)
+        assertEquals(2, createdPlayers.size)
+        val secondPlayer = createdPlayers[1]
+        assertNotSame(firstPlayer, secondPlayer)
+        assertEquals(1, secondPlayer.prepareCount)
+        assertTrue(secondPlayer.playWhenReady)
+
+        // Stale callbacks from the released first player do not affect the active second player.
+        firstPlayer.emitPlaybackState(Player.STATE_ENDED)
+        firstPlayer.emitError(
+            PlaybackException("stale error", null, PlaybackException.ERROR_CODE_IO_UNSPECIFIED),
+        )
+        assertTrue(isPlaying)
+        assertEquals(0, secondPlayer.releaseCount)
+        assertEquals(1, errors.size)
+    }
+
+    @Test
+    fun audioPreviewControllerReleasesAndResetsPlayingOnDispose() {
+        val source = sampleAudioSource("https://cdn.example.com/audio/dispose.m4a")
+        val createdPlayers = mutableListOf<FakeAudioPreviewPlayer>()
+        var isPlaying = false
+
+        val controller = AudioPreviewController(
+            onPlayingChanged = { isPlaying = it },
+            onError = { error("Unexpected error: $it") },
+            playerFactory = { _, _ -> FakeAudioPreviewPlayer().also { createdPlayers += it } },
+        )
+
+        controller.toggle(source)
+        val firstPlayer = createdPlayers.single()
+        assertTrue(isPlaying)
+
+        // Simulates DisposableEffect(input) onDispose when input changes or dialog closes.
+        controller.release()
+        assertFalse(isPlaying)
+        assertEquals(1, firstPlayer.releaseCount)
+
+        // Calling toggle after disposal builds a new player.
+        controller.toggle(source)
+        assertTrue(isPlaying)
+        assertEquals(2, createdPlayers.size)
+    }
+
+    @Test
+    fun audioPreviewControllerReportsErrorAndResetsStateWhenPlayerCreationFails() {
+        val source = sampleAudioSource("https://cdn.example.com/audio/fail.m4a")
+        var isPlaying = false
+        val errors = mutableListOf<String>()
+
+        val controller = AudioPreviewController(
+            onPlayingChanged = { isPlaying = it },
+            onError = { errors += it },
+            playerFactory = { _, _ -> throw IllegalStateException("decoder init failed") },
+        )
+
+        controller.toggle(source)
+        assertFalse(isPlaying)
+        assertEquals(listOf(AUDIO_PREVIEW_ERROR_STATUS), errors)
+    }
+
+    private fun sampleAudioSource(url: String) = AudioSource(
+        title = "Sample Audio",
+        url = url,
+        pageUrl = "https://example.com/post/audio",
+        platform = "Test",
+        engine = "test",
+        extension = "m4a",
+        mime = "audio/mp4",
+        isAudioOnly = true,
+    )
+
+    private class FakeAudioPreviewPlayer : AudioPreviewPlayer {
+        private val listeners = mutableListOf<Player.Listener>()
+        val mediaUrls = mutableListOf<String>()
+        val seekPositions = mutableListOf<Long>()
+        val events = mutableListOf<String>()
+        var prepareCount = 0
+        var pauseCount = 0
+        var releaseCount = 0
+
+        override var playbackState: Int = Player.STATE_READY
+        override var playWhenReady: Boolean = false
+            set(value) {
+                field = value
+                events += "playWhenReady=$value"
+            }
+
+        override fun setMediaUrl(url: String) {
+            mediaUrls += url
+            events += "setMediaUrl($url)"
+        }
+
+        override fun prepare() {
+            prepareCount += 1
+            events += "prepare"
+        }
+
+        override fun pause() {
+            pauseCount += 1
+            playWhenReady = false
+            events += "pause"
+        }
+
+        override fun seekTo(positionMs: Long) {
+            seekPositions += positionMs
+            events += "seekTo($positionMs)"
+        }
+
+        override fun release() {
+            releaseCount += 1
+            events += "release"
+        }
+
+        override fun addListener(listener: Player.Listener) {
+            listeners += listener
+        }
+
+        fun emitPlaybackState(state: Int) {
+            playbackState = state
+            listeners.toList().forEach { it.onPlaybackStateChanged(state) }
+        }
+
+        fun emitError(error: PlaybackException) {
+            listeners.toList().forEach { it.onPlayerError(error) }
+        }
     }
 
     @Suppress("UNCHECKED_CAST")

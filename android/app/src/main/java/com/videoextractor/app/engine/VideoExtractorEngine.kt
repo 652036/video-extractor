@@ -34,6 +34,13 @@ class VideoExtractorEngine(private val appContext: Context) {
         val resolvedUrl = withContext(Dispatchers.IO) {
             UrlUtils.expandShareUrl(rawUrl)
         }
+        return extractResolved(resolvedUrl, onStageUpdate)
+    }
+
+    internal suspend fun extractResolved(
+        resolvedUrl: String,
+        onStageUpdate: (String) -> Unit = {},
+    ): ExtractResult {
         if (!UrlUtils.isHttpsUrl(resolvedUrl)) {
             return ExtractResult.Failure("链接跳转到了不安全的 HTTP 地址，已停止解析")
         }
