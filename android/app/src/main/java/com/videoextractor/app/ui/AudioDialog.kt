@@ -11,24 +11,30 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
@@ -69,34 +75,60 @@ internal fun saveAudio(context: Context, file: File, source: AudioSource) {
 
 @OptIn(UnstableApi::class)
 @Composable
-internal fun AudioDialog(input: String, onDismiss: () -> Unit, onCopy: (String) -> Unit) {
+internal fun AudioDialog(
+    input: String,
+    onDismiss: () -> Unit,
+    onCopy: (String) -> Unit,
+    extractAudio: suspend (Context, String) -> AudioSource = { ctx, url ->
+        AudioExtractor.extract(ctx, url)
+    },
+    downloadAudio: suspend (Context, AudioSource, (String) -> Unit) -> File = { ctx, src, onStage ->
+        AudioExtractor.downloadToAudioFile(ctx, src, onStage)
+    },
+    saveAudioFile: suspend (Context, File, AudioSource) -> Unit = { ctx, file, src ->
+        withContext(Dispatchers.IO) { saveAudio(ctx, file, src) }
+    },
+) {
     val context = LocalContext.current.applicationContext
     val scope = rememberCoroutineScope()
-    var source by remember { mutableStateOf<AudioSource?>(null) }
-    var status by remember { mutableStateOf("正在解析音频…") }
+    var source by remember(input) { mutableStateOf<AudioSource?>(null) }
+    var isLoading by remember(input) { mutableStateOf(true) }
+    var statusMessage by remember(input) { mutableStateOf("正在解析音频…") }
+    var errorMessage by remember(input) { mutableStateOf<String?>(null) }
+    var feedbackAnnouncement by remember(input) { mutableStateOf("") }
+    var feedbackEventId by remember(input) { mutableIntStateOf(0) }
     var saving by remember { mutableStateOf(false) }
-    var playing by remember { mutableStateOf(false) }
-    var player by remember { mutableStateOf<ExoPlayer?>(null) }
+    var playing by remember(input) { mutableStateOf(false) }
+    var player by remember(input) { mutableStateOf<ExoPlayer?>(null) }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(input) {
         onDispose {
             player?.release()
             player = null
+            playing = false
         }
     }
 
     LaunchedEffect(input) {
+        isLoading = true
+        errorMessage = null
+        feedbackAnnouncement = ""
+        statusMessage = "正在解析音频…"
         try {
-            val extracted = AudioExtractor.extract(context, input)
+            val extracted = extractAudio(context, input)
             source = extracted
             val modeLabel = if (extracted.isAudioOnly) "纯音频直链" else "将从 MP4 无损抽取 AAC 音轨 (.m4a)"
-            status = "${extracted.platform} · ${extracted.extension.uppercase()} · $modeLabel"
+            statusMessage = "${extracted.platform} · ${extracted.extension.uppercase()} · $modeLabel"
         } catch (e: CancellationException) {
             throw e
         } catch (e: AudioError) {
-            status = e.message.orEmpty()
+            statusMessage = ""
+            errorMessage = e.message.orEmpty().ifBlank { "音频解析失败，请检查链接或网络" }
         } catch (_: Exception) {
-            status = "音频解析失败，请检查链接或网络"
+            statusMessage = ""
+            errorMessage = "音频解析失败，请检查链接或网络"
+        } finally {
+            isLoading = false
         }
     }
 
@@ -107,6 +139,7 @@ internal fun AudioDialog(input: String, onDismiss: () -> Unit, onCopy: (String) 
             player?.release()
             player = null
             playing = false
+            errorMessage = null
             return
         }
         runCatching {
@@ -123,8 +156,10 @@ internal fun AudioDialog(input: String, onDismiss: () -> Unit, onCopy: (String) 
             exo.playWhenReady = true
             player = exo
             playing = true
+            errorMessage = null
         }.onFailure {
-            status = "无法在线试听，可直接点击保存音频"
+            statusMessage = ""
+            errorMessage = "无法在线试听，可直接点击保存音频"
         }
     }
 
@@ -132,20 +167,28 @@ internal fun AudioDialog(input: String, onDismiss: () -> Unit, onCopy: (String) 
         val current = source ?: return
         if (saving) return
         saving = true
+        errorMessage = null
+        feedbackAnnouncement = ""
+        statusMessage = "正在提取并保存音频…"
         scope.launch {
             var tempFile: File? = null
             try {
-                tempFile = AudioExtractor.downloadToAudioFile(context, current) { stage ->
-                    status = stage
+                tempFile = downloadAudio(context, current) { stage ->
+                    statusMessage = stage
                 }
-                withContext(Dispatchers.IO) { saveAudio(context, tempFile, current) }
-                status = "已保存至音乐目录 Music/VideoExtractor"
+                saveAudioFile(context, tempFile, current)
+                val savedMsg = "已保存至音乐目录 Music/VideoExtractor"
+                statusMessage = savedMsg
+                feedbackAnnouncement = savedMsg
+                feedbackEventId += 1
             } catch (e: CancellationException) {
                 throw e
             } catch (e: AudioError) {
-                status = e.message.orEmpty()
+                statusMessage = ""
+                errorMessage = e.message.orEmpty().ifBlank { "保存失败，请检查存储权限和剩余空间" }
             } catch (_: Exception) {
-                status = "保存失败，请检查存储权限和剩余空间"
+                statusMessage = ""
+                errorMessage = "保存失败，请检查存储权限和剩余空间"
             } finally {
                 tempFile?.delete()
                 saving = false
@@ -154,54 +197,161 @@ internal fun AudioDialog(input: String, onDismiss: () -> Unit, onCopy: (String) 
     }
 
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) save() else status = "需要存储权限才能保存音频"
+        if (granted) {
+            save()
+        } else {
+            statusMessage = ""
+            errorMessage = "需要存储权限才能保存音频"
+        }
     }
+
+    AudioDialogContent(
+        source = source,
+        isLoading = isLoading,
+        saving = saving,
+        playing = playing,
+        statusMessage = statusMessage,
+        errorMessage = errorMessage,
+        feedbackAnnouncement = feedbackAnnouncement,
+        feedbackEventId = feedbackEventId,
+        onDismiss = onDismiss,
+        onTogglePreview = ::togglePreview,
+        onCopy = { url ->
+            onCopy(url)
+            val copiedMsg = "已复制音频直链"
+            errorMessage = null
+            statusMessage = copiedMsg
+            feedbackAnnouncement = copiedMsg
+            feedbackEventId += 1
+        },
+        onSave = {
+            val storage = Manifest.permission.WRITE_EXTERNAL_STORAGE
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+                ContextCompat.checkSelfPermission(context, storage) != PackageManager.PERMISSION_GRANTED
+            ) {
+                permission.launch(storage)
+            } else {
+                save()
+            }
+        },
+    )
+}
+
+@Composable
+internal fun AudioDialogContent(
+    source: AudioSource?,
+    isLoading: Boolean,
+    saving: Boolean,
+    playing: Boolean,
+    statusMessage: String,
+    errorMessage: String? = null,
+    feedbackAnnouncement: String = "",
+    feedbackEventId: Int = 0,
+    onDismiss: () -> Unit = {},
+    onTogglePreview: () -> Unit = {},
+    onCopy: (String) -> Unit = {},
+    onSave: () -> Unit = {},
+) {
+    val colors = MaterialTheme.colorScheme
+    var announcedFeedback by remember { mutableStateOf("") }
+    LaunchedEffect(feedbackEventId, feedbackAnnouncement) {
+        if (feedbackEventId > 0 && feedbackAnnouncement.isNotBlank()) {
+            if (announcedFeedback == feedbackAnnouncement) {
+                announcedFeedback = ""
+                withFrameNanos { }
+            }
+            announcedFeedback = feedbackAnnouncement
+        } else {
+            announcedFeedback = ""
+        }
+    }
+
+    val controlsEnabled = source != null && !isLoading && !saving
+    val useMountedAnnouncerForStatus = feedbackEventId > 0 &&
+        feedbackAnnouncement.isNotBlank() &&
+        statusMessage == feedbackAnnouncement
 
     AlertDialog(
         onDismissRequest = { if (!saving) onDismiss() },
-        title = { Text(source?.title ?: "提取音频") },
+        title = {
+            SectionHeading(
+                text = source?.title?.ifBlank { "提取音频" } ?: "提取音频",
+                fontSize = 20.sp,
+            )
+        },
         text = {
             Column(
                 Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                source?.let { current ->
-                    if (current.isAudioOnly) {
-                        TextButton(onClick = ::togglePreview, enabled = !saving) {
-                            Text(if (playing) "停止试听" else "试听音频")
-                        }
+                if (isLoading) {
+                    AccessibleLinearProgress(
+                        contentDescription = "音频解析进度",
+                        stateDescription = statusMessage.ifBlank { "正在解析音频…" },
+                        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(4.dp)),
+                        color = colors.primary,
+                        trackColor = colors.surfaceVariant,
+                    )
+                }
+                MountedLiveAnnouncer(
+                    announcement = announcedFeedback,
+                    liveRegionMode = LiveRegionMode.Polite,
+                )
+                if (!errorMessage.isNullOrBlank()) {
+                    AccessibleStatusText(
+                        text = errorMessage,
+                        liveRegionMode = LiveRegionMode.Assertive,
+                        color = colors.error,
+                        fontSize = 13.sp,
+                    )
+                } else if (statusMessage.isNotBlank()) {
+                    if (useMountedAnnouncerForStatus) {
+                        Text(
+                            text = statusMessage,
+                            color = colors.onSurface,
+                            fontSize = 13.sp,
+                        )
+                    } else {
+                        AccessibleStatusText(
+                            text = statusMessage,
+                            liveRegionMode = LiveRegionMode.Polite,
+                            color = colors.onSurface,
+                            fontSize = 13.sp,
+                        )
                     }
-                    TextButton(onClick = {
-                        onCopy(current.url)
-                        status = "已复制音频直链"
-                    }) {
-                        Text("复制音频直链")
+                }
+                if (source?.isAudioOnly == true) {
+                    TextButton(
+                        onClick = onTogglePreview,
+                        enabled = controlsEnabled,
+                        modifier = Modifier.semantics {
+                            stateDescription = if (playing) "正在试听" else "未播放"
+                        },
+                    ) {
+                        Text(if (playing) "停止试听" else "试听音频")
                     }
+                }
+                TextButton(
+                    onClick = { source?.let { onCopy(it.url) } },
+                    enabled = controlsEnabled,
+                ) {
+                    Text("复制音频直链")
                 }
             }
         },
         confirmButton = {
-            if (source != null) {
-                LoadingActionButton(
-                    text = "保存音频",
-                    isLoading = saving,
-                    loadingStateDescription = "正在提取并保存音频",
-                    onClick = {
-                        val storage = Manifest.permission.WRITE_EXTERNAL_STORAGE
-                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
-                            ContextCompat.checkSelfPermission(context, storage) != PackageManager.PERMISSION_GRANTED
-                        ) {
-                            permission.launch(storage)
-                        } else {
-                            save()
-                        }
-                    },
-                )
-            }
+            LoadingActionButton(
+                text = "保存音频",
+                isLoading = saving,
+                enabled = source != null && !isLoading,
+                loadingStateDescription = "正在提取并保存音频",
+                onClick = onSave,
+            )
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !saving) { Text("关闭") }
+            TextButton(onClick = onDismiss, enabled = !saving) {
+                Text("关闭")
+            }
         },
     )
 }

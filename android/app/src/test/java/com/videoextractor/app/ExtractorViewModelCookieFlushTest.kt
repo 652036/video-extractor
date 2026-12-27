@@ -28,14 +28,17 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34])
 class ExtractorViewModelCookieFlushTest {
 
-    private fun awaitJobOnMainLooper(job: Job?, label: String, timeoutMs: Long = 5_000L) {
+    private fun awaitJobOnMainLooper(job: Job?, label: String) =
+        awaitOnMainLooper(label) { job == null || job.isCompleted }
+
+    private fun awaitOnMainLooper(label: String, timeoutMs: Long = 5_000L, done: () -> Boolean) {
         val deadline = System.currentTimeMillis() + timeoutMs
-        while (job != null && !job.isCompleted && System.currentTimeMillis() < deadline) {
+        while (!done() && System.currentTimeMillis() < deadline) {
             shadowOf(Looper.getMainLooper()).idle()
             Thread.sleep(10)
         }
         shadowOf(Looper.getMainLooper()).idle()
-        assertTrue("Timed out waiting for $label to complete", job == null || job.isCompleted)
+        assertTrue("Timed out waiting for $label to complete", done())
     }
 
     @Test
@@ -132,7 +135,9 @@ class ExtractorViewModelCookieFlushTest {
             application = app,
             extractAction = { _, _ -> ExtractResult.Failure("unused") },
             observeDownloads = false,
-            ioDispatcher = Dispatchers.IO,
+            // The HTTP fixture is rejected immediately. Queue verification behind the
+            // held flush so that the intermediate parsing state is deterministic.
+            ioDispatcher = Dispatchers.IO.limitedParallelism(1),
             flushCookiesAction = {
                 ranOnMainThread.set(Looper.myLooper() == Looper.getMainLooper())
                 flushStarted.countDown()
@@ -164,6 +169,10 @@ class ExtractorViewModelCookieFlushTest {
             releaseFlush.countDown()
         }
         awaitJobOnMainLooper(vm.cookieFlushJob, "cookieFlushJob")
+        awaitOnMainLooper("captured video verification") {
+            vm.state.value.let { !it.isParsing && it.result != null }
+        }
+        assertTrue("The HTTPS policy should block this URL", vm.state.value.result is ExtractResult.Blocked)
     }
 
     @Test
