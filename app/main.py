@@ -937,14 +937,14 @@ async def preview_audio(request: Request, job: str = Query(..., min_length=8, ma
     lease = PREVIEW_ADMISSION.try_acquire()
     if lease is None:
         raise HTTPException(429, "预览连接过多，请稍后重试")
-    opts = CookieOpts(
-        cookiefile=extra.get("cookiefile"),
-        cookies_from_browser=extra.get("cookies_from_browser"),
-    )
-    if not opts.configured():
-        opts = await anyio.to_thread.run_sync(current)
-    resp = None
+    transfer = preview._PreviewTransfer(lease)
     try:
+        opts = CookieOpts(
+            cookiefile=extra.get("cookiefile"),
+            cookies_from_browser=extra.get("cookies_from_browser"),
+        )
+        if not opts.configured():
+            opts = await anyio.to_thread.run_sync(current)
         await anyio.to_thread.run_sync(ensure_allowed_url, item.direct_url)
         headers = audio._dl_headers(item.direct_url, item.page_url, extra.get("http_headers"))
         raw_range = request.headers.get("range")
@@ -961,6 +961,8 @@ async def preview_audio(request: Request, job: str = Query(..., min_length=8, ma
             _open_upstream(client, item.direct_url, headers, cookies),
             timeout=PREVIEW_TIMEOUT,
         )
+        if resp is not None:
+            await transfer.attach_response(resp)
         if resp is None or resp.status_code not in {200, 206}:
             raise HTTPException(502, "音频源返回异常状态")
         chunks = resp.aiter_bytes(64 * 1024)
@@ -995,35 +997,26 @@ async def preview_audio(request: Request, job: str = Query(..., min_length=8, ma
                     yield chunk
             finally:
                 with anyio.CancelScope(shield=True):
-                    await chunks.aclose()
-                    if resp is not None:
-                        await resp.aclose()
+                    try:
+                        await chunks.aclose()
+                    finally:
+                        await transfer.close()
 
         return ManagedStreamingResponse(
             _stream(),
             status_code=resp.status_code,
             media_type=media_type,
             headers=resp_headers,
-            background=BackgroundTask(lease.release),
+            # A disconnect while sending headers can precede any iteration of _stream.
+            background=BackgroundTask(transfer.close),
         )
-    except HTTPException:
-        with anyio.CancelScope(shield=True):
-            if resp is not None:
-                await resp.aclose()
-        lease.release()
-        raise
-    except Exception:
-        with anyio.CancelScope(shield=True):
-            if resp is not None:
-                await resp.aclose()
-        lease.release()
-        raise HTTPException(502, "音频预览失败")
-    except BaseException:
-        with anyio.CancelScope(shield=True):
-            if resp is not None:
-                await resp.aclose()
-        lease.release()
-        raise
+    except BaseException as exc:
+        # No streaming response owns the slot yet, including during cookie setup.
+        with suppress(Exception):
+            await transfer.close()
+        if isinstance(exc, HTTPException) or not isinstance(exc, Exception):
+            raise
+        raise HTTPException(502, "音频预览失败") from None
 
 
 async def _materialize_audio_item(item, principal: str) -> Path:

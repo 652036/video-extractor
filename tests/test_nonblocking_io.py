@@ -531,7 +531,9 @@ def test_lux_rejects_unstable_verification_metadata(monkeypatch, tmp_path, chang
     assert lux._lux_ready(path)
 
 
-def test_audio_preview_offloads_cookie_jar_and_reuses_shared_client(monkeypatch, tmp_path: Path):
+def test_audio_preview_offloads_cookie_jar_and_reuses_shared_client(monkeypatch, tmp_path: Path, mock_public_dns):
+    # MockTransport still runs the URL policy hook. Resolve its example host locally
+    # so this event-loop test never depends on the machine's DNS or resolver timeout.
     from app.network import policy_async_client
     from app.resources import CapacityLimiter
 
@@ -641,4 +643,3 @@ def test_audio_preview_offloads_cookie_jar_and_reuses_shared_client(monkeypatch,
             await preview_mod.close_client()
 
     asyncio.run(scenario())
-

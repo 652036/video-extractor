@@ -405,3 +405,74 @@ def test_audio_preview_reuses_shared_client_across_range_requests_and_errors(mon
 
     asyncio.run(scenario())
 
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_audio_preview_releases_slot_if_cookie_setup_fails(monkeypatch, cancel):
+    item = SimpleNamespace(extra={"preview_available": True}, direct_url="https://cdn.example.test/demo.mp3")
+    limiter = CapacityLimiter(1)
+    monkeypatch.setattr(main, "PREVIEW_ADMISSION", limiter)
+    monkeypatch.setattr(main, "_AUDIO_JOBS", SimpleNamespace(get_with_expired=lambda _: (item, None)))
+
+    async def fail_before_upstream(func, *args):
+        assert func is main.current
+        assert limiter.active == 1
+        if cancel:
+            raise asyncio.CancelledError()
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(main.anyio.to_thread, "run_sync", fail_before_upstream)
+    with pytest.raises(asyncio.CancelledError if cancel else main.HTTPException) as failure:
+        asyncio.run(main.preview_audio(SimpleNamespace(client=None), "fake-test-job"))
+    if not cancel:
+        assert failure.value.status_code == 502
+    assert limiter.active == 0
+
+
+@pytest.mark.parametrize("disconnect_at", ["http.response.start", "http.response.body"])
+def test_audio_preview_closes_upstream_on_send_failure(monkeypatch, disconnect_at):
+    """A disconnect before the first body iteration still owns a live upstream response."""
+    limiter = CapacityLimiter(1)
+    item = SimpleNamespace(
+        extra={"preview_available": True, "source_ext": "mp3"},
+        direct_url="https://cdn.example.test/demo.mp3",
+        page_url="https://www.example.test/audio",
+        ext="mp3",
+    )
+    monkeypatch.setattr(main, "_AUDIO_JOBS", SimpleNamespace(get_with_expired=lambda _: (item, None)))
+    monkeypatch.setattr(main, "PREVIEW_ADMISSION", limiter)
+    monkeypatch.setattr(main, "PREVIEW_RATE", SlidingWindowRateLimiter(limit=10, window=60.0))
+    monkeypatch.setattr(main, "current", main.CookieOpts)
+    monkeypatch.setattr(main, "ensure_allowed_url", lambda _: None)
+    monkeypatch.setattr(preview, "_get_client", lambda: None)
+
+    class Stream(httpx.AsyncByteStream):
+        closes = 0
+
+        async def __aiter__(self):
+            yield b"ID3" + bytes(128 * 1024)
+
+        async def aclose(self):
+            self.closes += 1
+
+    stream = Stream()
+
+    async def upstream(*_):
+        return httpx.Response(200, headers={"Content-Type": "audio/mpeg"}, stream=stream)
+
+    async def send(message):
+        if message["type"] == disconnect_at:
+            raise RuntimeError("client disconnected")
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def scenario():
+        monkeypatch.setattr(main, "_open_upstream", upstream)
+        response = await main.preview_audio(SimpleNamespace(client=None, headers={}), "fake-test-job")
+        assert limiter.active == 1 and stream.closes == 0
+        with pytest.raises(RuntimeError, match="client disconnected"):
+            await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+        assert limiter.active == 0
+        assert stream.closes == 1
+
+    asyncio.run(scenario())
