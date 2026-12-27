@@ -25,7 +25,7 @@ from .config import DOWNLOAD_TIMEOUT, MAX_PREVIEW_BYTES, MAX_PREVIEW_STREAMS, PR
 from .cookies import CookieOpts, httpx_cookie_jar
 from .download import _dl_headers
 from .jobs import STORE
-from .media_content import media_kind
+from .media_content import media_kind, parse_content_range as _parse_content_range
 from .network import BlockedUrlError, ensure_allowed_url_static, policy_async_client
 from .resources import PREVIEW_ADMISSION, PREVIEW_RATE
 from .util import is_hls
@@ -622,32 +622,6 @@ def _widen_start_probe_range(bounded: str) -> tuple[str, int | None]:
     if client_end >= probe_end:
         return bounded, None
     return f"bytes=0-{probe_end}", client_end
-
-
-def _parse_content_range(raw: str | None) -> tuple[int, int, int | None] | None:
-    """Parse 'bytes <start>-<end>/<total>' into (start, end, total), or None if invalid."""
-    if not raw or not raw.isascii():
-        return None
-    text = raw.strip()
-    if not text.lower().startswith("bytes "):
-        return None
-    spec = text[6:].strip()
-    if "/" not in spec:
-        return None
-    range_part, total_part = (part.strip() for part in spec.split("/", 1))
-    if "-" not in range_part or (total_part != "*" and not total_part.isdigit()):
-        return None
-    start_part, end_part = (part.strip() for part in range_part.split("-", 1))
-    if not start_part.isdigit() or not end_part.isdigit():
-        return None
-    try:
-        start, end = int(start_part), int(end_part)
-        total = None if total_part == "*" else int(total_part)
-    except ValueError:
-        return None
-    if start > end or (total is not None and end >= total):
-        return None
-    return start, end, total
 
 
 def _matches_requested_range(requested: str, received: tuple[int, int, int | None]) -> bool:
