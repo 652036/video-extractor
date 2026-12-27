@@ -61,11 +61,13 @@ textarea:focus-visible,
 input:focus-visible,
 select:focus-visible,
 #galleryTitle:focus-visible,
+#audioTitle:focus-visible,
 #title:focus-visible {
   outline: 2px solid var(--accent-2);
   outline-offset: 2px;
 }
-video#preview:focus-visible {
+video#preview:focus-visible,
+audio#audioPreview:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
@@ -89,6 +91,7 @@ button[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
 .status,
 .result h2,
 .result-header #info,
+.result-header #audioInfo,
 .preview-hint,
 .dl-status,
 .dl-error-text,
@@ -98,7 +101,8 @@ button[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
   overflow-wrap: break-word;
   overflow-wrap: anywhere;
 }
-.result-header #info { margin: 0; }
+.result-header #info,
+.result-header #audioInfo { margin: 0; }
 .result-preview { display: flex; flex-direction: column; }
 .result img { width: 140px; height: 88px; object-fit: cover; border-radius: 10px; background: #0d1118; }
 .preview-wrap { display: flex; flex-direction: column; }
