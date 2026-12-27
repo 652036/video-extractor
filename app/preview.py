@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import codecs
 from contextlib import suppress
-from http.cookiejar import CookieJar, DefaultCookiePolicy
+from http.cookiejar import CookieJar
 import json
 import logging
 from pathlib import Path
@@ -25,7 +25,8 @@ from .config import DOWNLOAD_TIMEOUT, MAX_PREVIEW_BYTES, MAX_PREVIEW_STREAMS, PR
 from .cookies import CookieOpts, httpx_cookie_jar
 from .download import _dl_headers
 from .jobs import STORE
-from .media_content import media_kind
+from .media_content import media_kind, parse_content_range as _parse_content_range
+from .media_http import NoStoreCookiePolicy, open_media_response
 from .network import BlockedUrlError, ensure_allowed_url_static, policy_async_client
 from .resources import PREVIEW_ADMISSION, PREVIEW_RATE
 from .util import is_hls
@@ -46,16 +47,6 @@ _ACTIVE_PREVIEWS: set[_PreviewTransfer] = set()
 _CLIENT: httpx.AsyncClient | None = None
 
 
-class _NoStoreCookiePolicy(DefaultCookiePolicy):
-    """Prevent the shared preview client from storing or sending any cookies."""
-
-    def set_ok(self, cookie, request) -> bool:
-        return False
-
-    def return_ok(self, cookie, request) -> bool:
-        return False
-
-
 def _get_client() -> httpx.AsyncClient:
     global _CLIENT
     if _CLIENT is None or _CLIENT.is_closed:
@@ -63,70 +54,9 @@ def _get_client() -> httpx.AsyncClient:
             follow_redirects=False,
             timeout=_TIMEOUT,
             limits=_LIMITS,
-            cookies=CookieJar(policy=_NoStoreCookiePolicy()),
+            cookies=CookieJar(policy=NoStoreCookiePolicy()),
         )
     return _CLIENT
-
-
-def _default_port(url: httpx.URL) -> int | None:
-    if url.port is not None:
-        return url.port
-    if url.scheme == "http":
-        return 80
-    if url.scheme == "https":
-        return 443
-    return None
-
-
-def _same_origin(first: httpx.URL, second: httpx.URL) -> bool:
-    return (
-        first.scheme == second.scheme
-        and first.host == second.host
-        and _default_port(first) == _default_port(second)
-    )
-
-
-def _is_https_upgrade(source: httpx.URL, target: httpx.URL) -> bool:
-    return (
-        source.scheme == "http"
-        and target.scheme == "https"
-        and source.host == target.host
-        and _default_port(source) == 80
-        and _default_port(target) == 443
-    )
-
-
-def _resolve_redirect_url(request: httpx.Request, response: httpx.Response) -> httpx.URL:
-    location = response.headers["location"]
-    next_url = httpx.URL(location)
-    if next_url.scheme and not next_url.host:
-        next_url = next_url.copy_with(host=request.url.host)
-    if next_url.is_relative_url:
-        next_url = request.url.join(next_url)
-    if request.url.fragment and not next_url.fragment:
-        next_url = next_url.copy_with(fragment=request.url.fragment)
-    if next_url.scheme not in {"http", "https"}:
-        raise ValueError(f"Unsupported redirect scheme: {next_url.scheme}")
-    return next_url
-
-
-def _redirect_headers(request: httpx.Request, next_url: httpx.URL) -> httpx.Headers:
-    headers = httpx.Headers(request.headers)
-    if not _same_origin(request.url, next_url):
-        if not _is_https_upgrade(request.url, next_url):
-            allowed = {"accept", "accept-encoding", "accept-language", "range", "referer", "user-agent"}
-            headers = httpx.Headers([(key, value) for key, value in headers.multi_items() if key in allowed])
-            referer = headers.pop("Referer", None)
-            if referer:
-                with suppress(httpx.InvalidURL):
-                    referer_url = httpx.URL(referer)
-                    if referer_url.scheme in {"http", "https"} and referer_url.host:
-                        headers["Referer"] = str(httpx.URL(
-                            scheme=referer_url.scheme, host=referer_url.host, port=referer_url.port, path="/"
-                        ))
-        headers.pop("Host", None)
-    headers.pop("Cookie", None)
-    return headers
 
 
 async def _open_upstream(
@@ -135,25 +65,7 @@ async def _open_upstream(
     headers: dict[str, str],
     cookies: httpx.Cookies,
 ) -> httpx.Response:
-    current_url: str | httpx.URL = url
-    current_headers = httpx.Headers(headers)
-    for _ in range(_MAX_REDIRECTS + 1):
-        current_headers.pop("Cookie", None)
-        req = client.build_request("GET", current_url, headers=current_headers)
-        req.headers.pop("Cookie", None)
-        cookies.set_cookie_header(req)
-        resp = await client.send(req, stream=True, follow_redirects=False)
-        if not resp.has_redirect_location:
-            return resp
-        try:
-            cookies.extract_cookies(resp)
-            next_url = _resolve_redirect_url(req, resp)
-            current_headers = _redirect_headers(req, next_url)
-            current_url = next_url
-        finally:
-            with anyio.CancelScope(shield=True):
-                await resp.aclose()
-    raise httpx.TooManyRedirects(f"Exceeded {_MAX_REDIRECTS} redirects")
+    return await open_media_response(client, url, headers, cookies, max_redirects=_MAX_REDIRECTS)
 
 
 class _PreviewTransfer:
@@ -622,32 +534,6 @@ def _widen_start_probe_range(bounded: str) -> tuple[str, int | None]:
     if client_end >= probe_end:
         return bounded, None
     return f"bytes=0-{probe_end}", client_end
-
-
-def _parse_content_range(raw: str | None) -> tuple[int, int, int | None] | None:
-    """Parse 'bytes <start>-<end>/<total>' into (start, end, total), or None if invalid."""
-    if not raw or not raw.isascii():
-        return None
-    text = raw.strip()
-    if not text.lower().startswith("bytes "):
-        return None
-    spec = text[6:].strip()
-    if "/" not in spec:
-        return None
-    range_part, total_part = (part.strip() for part in spec.split("/", 1))
-    if "-" not in range_part or (total_part != "*" and not total_part.isdigit()):
-        return None
-    start_part, end_part = (part.strip() for part in range_part.split("-", 1))
-    if not start_part.isdigit() or not end_part.isdigit():
-        return None
-    try:
-        start, end = int(start_part), int(end_part)
-        total = None if total_part == "*" else int(total_part)
-    except ValueError:
-        return None
-    if start > end or (total is not None and end >= total):
-        return None
-    return start, end, total
 
 
 def _matches_requested_range(requested: str, received: tuple[int, int, int | None]) -> bool:

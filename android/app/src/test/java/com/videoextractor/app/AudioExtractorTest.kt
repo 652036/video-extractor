@@ -239,6 +239,11 @@ class AudioExtractorTest {
         assertThrows(AudioError::class.java) {
             AudioExtractor.probeDirectAudio("https://cdn.example.com/a.mp3", clientWith(206, "bytes 0-4095/4095"))
         }
+        for (invalid in listOf("bytes 0-4096/*", "bytes 0-0/10", "bytes 0-4094/9000")) {
+            assertThrows(AudioError::class.java) {
+                AudioExtractor.probeDirectAudio("https://cdn.example.com/a.mp3", clientWith(206, invalid))
+            }
+        }
         for (status in listOf(204, 403, 416)) {
             assertThrows(AudioError::class.java) {
                 AudioExtractor.probeDirectAudio("https://cdn.example.com/a.mp3", clientWith(status, null))

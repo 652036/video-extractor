@@ -146,20 +146,21 @@ internal object AudioExtractor {
         return segment.substringBeforeLast('.').takeIf { it.isNotBlank() }?.take(64) ?: "audio"
     }
 
-    private fun parse206ContentRangeTotal(header: String?): Long? {
+    private fun parseProbeRange(header: String?): Pair<Long, Long?> {
         val trimmed = header?.trim().orEmpty()
         val match = CONTENT_RANGE_PREFIX_RE.matchEntire(trimmed)
             ?: throw AudioError("音频服务器返回了错误的分段范围")
         val end = match.groupValues[1].toLongOrNull()
             ?: throw AudioError("音频服务器返回了错误的分段范围")
+        if (end >= SNIFF_BYTES) throw AudioError("音频服务器返回了错误的分段范围")
         val totalStr = match.groupValues[2]
-        if (totalStr == "*") return null
+        if (totalStr == "*") return (end + 1) to null
         val total = totalStr.toLongOrNull()
             ?: throw AudioError("音频服务器返回了错误的分段范围")
         if (total <= end) {
             throw AudioError("音频服务器返回了错误的分段范围")
         }
-        return total
+        return (end + 1) to total
     }
 
     internal fun probeDirectAudio(
@@ -183,10 +184,8 @@ internal object AudioExtractor {
             if (resp.code !in setOf(200, 206)) {
                 throw AudioError("无法读取音频直链（HTTP ${resp.code}）")
             }
-            val len = when (resp.code) {
-                206 -> parse206ContentRangeTotal(resp.header("Content-Range"))
-                else -> resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0 }
-            }
+            val range = if (resp.code == 206) parseProbeRange(resp.header("Content-Range")) else null
+            val len = if (range != null) range.second else resp.header("Content-Length")?.toLongOrNull()?.takeIf { it > 0 }
             val finalUrl = resp.request.url.toString()
             if (!allowed(finalUrl)) {
                 throw AudioError("音频跳转到了不受支持的地址")
@@ -194,14 +193,14 @@ internal object AudioExtractor {
             val body = resp.body ?: throw AudioError("音频响应为空")
             val source = body.source()
             val prefixBuffer = Buffer()
-            var remaining = SNIFF_BYTES.toLong()
+            var remaining = range?.first ?: SNIFF_BYTES.toLong()
             while (remaining > 0L) {
                 val read = source.read(prefixBuffer, remaining)
                 if (read == -1L) break
                 remaining -= read
             }
-            if (resp.code == 206 && remaining == 0L) {
-                source.read(Buffer(), 1L)
+            if (range != null && (remaining != 0L || !source.exhausted())) {
+                throw AudioError("音频服务器返回的分段长度不符")
             }
             val prefix = prefixBuffer.readByteArray()
             val kind = classifyAudioPrefix(prefix, resp.header("Content-Type"))
