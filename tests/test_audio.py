@@ -801,3 +801,102 @@ def test_audio_preview_closes_upstream_on_send_failure(monkeypatch, disconnect_a
         assert stream.closes == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.usefixtures("mock_public_dns")
+def test_http_download_audio_cross_origin_redirect_isolates_headers_referer_and_cookies(tmp_path: Path, monkeypatch):
+    from app.cookies import CookieOpts, cookie_scope
+    from app.media_http import NoStoreCookiePolicy
+    from app.network import policy_client
+
+    cookie_file = tmp_path / "audio-cookies.txt"
+    cookie_file.write_text(
+        "# Netscape HTTP Cookie File\n"
+        "origin-a.example\tFALSE\t/private\tFALSE\t4102444800\tsid\tfake-a\n",
+        encoding="utf-8",
+    )
+    synthetic_mp3 = b"ID3\x04\x00" + b"\x00" * 64
+    seen: list[tuple[str, dict[str, str]]] = []
+    closed_streams: list[str] = []
+    client_kwargs: list[dict] = []
+
+    class TrackingStream(httpx.SyncByteStream):
+        def __init__(self, label: str, data: bytes) -> None:
+            self._label = label
+            self._data = data
+
+        def __iter__(self):
+            if self._data:
+                yield self._data
+
+        def close(self) -> None:
+            closed_streams.append(self._label)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen.append((url, {k.lower(): v for k, v in request.headers.items()}))
+        if url == "http://origin-a.example:8080/private/start.mp3":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "http://origin-a.example:8080/private/same.mp3",
+                    "Set-Cookie": "fresh=from-a; Path=/private",
+                },
+                stream=TrackingStream("hop1", b""),
+            )
+        if url == "http://origin-a.example:8080/private/same.mp3":
+            return httpx.Response(
+                302,
+                headers={"Location": "http://origin-b.example:9090/final.mp3"},
+                stream=TrackingStream("hop2", b""),
+            )
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "audio/mpeg"},
+            stream=TrackingStream("final", synthetic_mp3),
+        )
+
+    def mock_client(**kwargs):
+        client_kwargs.append(kwargs)
+        return policy_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(audio, "policy_client", mock_client)
+    dest = tmp_path / "track.mp3"
+    full_referer = "http://origin-a.example:8080/private/watch?token=inert-ref-marker"
+    extra_headers = {
+        "X-Session-Token": "inert-session-marker",
+        "Authorization": "Bearer secret-token",
+        "Referer": full_referer,
+    }
+    with cookie_scope(CookieOpts(cookiefile=str(cookie_file))):
+        result = audio._http_download_audio(
+            "http://origin-a.example:8080/private/start.mp3",
+            dest,
+            extra_headers=extra_headers,
+        )
+
+    assert result == dest
+    assert dest.read_bytes() == synthetic_mp3
+    assert len(client_kwargs) == 1
+    assert client_kwargs[0]["follow_redirects"] is False
+    assert isinstance(client_kwargs[0]["cookies"]._policy, NoStoreCookiePolicy)
+    assert closed_streams == ["hop1", "hop2", "final"]
+
+    assert seen[0][0] == "http://origin-a.example:8080/private/start.mp3"
+    assert seen[0][1].get("x-session-token") == "inert-session-marker"
+    assert seen[0][1].get("authorization") == "Bearer secret-token"
+    assert seen[0][1].get("referer") == full_referer
+    assert seen[0][1].get("cookie") == "sid=fake-a"
+
+    assert seen[1][0] == "http://origin-a.example:8080/private/same.mp3"
+    assert seen[1][1].get("x-session-token") == "inert-session-marker"
+    assert seen[1][1].get("authorization") == "Bearer secret-token"
+    assert seen[1][1].get("referer") == full_referer
+    assert set(seen[1][1].get("cookie", "").split("; ")) == {"sid=fake-a", "fresh=from-a"}
+
+    assert seen[2][0] == "http://origin-b.example:9090/final.mp3"
+    assert seen[2][1].get("x-session-token") is None
+    assert seen[2][1].get("authorization") is None
+    assert seen[2][1].get("cookie") is None
+    assert seen[2][1].get("referer") == "http://origin-a.example:8080/"
+    assert seen[2][1].get("accept-encoding") == "identity"

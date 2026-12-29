@@ -27,7 +27,7 @@ from .cookies import current, httpx_cookie_jar
 from .engines.ytdlp import YtDlpEngine
 from .jobs import Job
 from .media_content import parse_content_range
-from .media_http import NoStoreCookiePolicy
+from .media_http import NoStoreCookiePolicy, open_media_response_sync
 from .network import ensure_allowed_url, ensure_allowed_url_static, policy_client
 from .resources import ResourceBusy
 from .urls import ytdlp_url
@@ -53,6 +53,7 @@ AUDIO_CONTENT_TYPES: dict[str, str] = {
 _M4A_BRANDS = frozenset({b"M4A ", b"M4B ", b"M4P "})
 _MP4_BRANDS = frozenset({b"isom", b"iso2", b"iso5", b"iso6", b"mp41", b"mp42", b"dash"})
 _SNIFF_BYTES = 4096
+_MAX_REDIRECTS = 20
 _DIRECT_PROBE_TIMEOUT = 12.0
 _FFMPEG_DEFAULT_TIMEOUT = 180.0
 _DOWNLOAD_LOCK = threading.Lock()
@@ -338,24 +339,25 @@ def _http_download_audio(
         headers = _dl_headers(url, page_url, extra_headers)
         headers["Accept-Encoding"] = "identity"
         cookies = httpx.Cookies(httpx_cookie_jar())
-
-        def apply_cookie_scope(request: httpx.Request) -> None:
-            request.headers.pop("Cookie", None)
-            cookies.set_cookie_header(request)
-
         deadline = time.monotonic() + DOWNLOAD_TIMEOUT
         accepted = set(AUDIO_EXTENSIONS) | {"webm"}
         if allow_video_container:
             accepted |= {"video-mp4", "video-webm"}
 
         with policy_client(
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=DOWNLOAD_TIMEOUT,
-            headers=headers,
-            cookies=cookies.jar,
-            event_hooks={"request": [apply_cookie_scope]},
+            cookies=CookieJar(policy=NoStoreCookiePolicy()),
         ) as client:
-            with client.stream("GET", url) as resp:
+            resp = open_media_response_sync(
+                client,
+                url,
+                headers,
+                cookies,
+                max_redirects=_MAX_REDIRECTS,
+                deadline=deadline,
+            )
+            try:
                 resp.raise_for_status()
                 if resp.status_code != 200:
                     raise ValueError("音频服务器未返回完整文件")
@@ -394,6 +396,8 @@ def _http_download_audio(
                         raise ValueError("下载内容为空或不是音频文件")
                 if declared and declared.isdigit() and written != int(declared):
                     raise ValueError("音频文件下载不完整")
+            finally:
+                resp.close()
         tmp.replace(dest)
         return dest
     except (TimeoutError, RuntimeError):
