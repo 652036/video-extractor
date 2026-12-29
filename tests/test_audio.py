@@ -801,3 +801,177 @@ def test_audio_preview_closes_upstream_on_send_failure(monkeypatch, disconnect_a
         assert stream.closes == 1
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "case_id,info_payload",
+    [
+        (
+            "private-ip-direct-url",
+            {
+                "title": "canary-audio",
+                "ext": "m4a",
+                "vcodec": "none",
+                "acodec": "mp4a.40.2",
+                "url": "http://127.0.0.1:8080/internal-canary.m4a",
+                "thumbnail": None,
+                "extractor_key": "Generic",
+            },
+        ),
+        (
+            "link-local-thumbnail",
+            {
+                "title": "canary-thumb",
+                "ext": "m4a",
+                "vcodec": "none",
+                "acodec": "mp4a.40.2",
+                "url": "https://93.184.216.34/media/public.m4a",
+                "thumbnail": "http://169.254.169.254/latest/meta-data/",
+                "extractor_key": "Generic",
+            },
+        ),
+        (
+            "non-http-file-url",
+            {
+                "title": "canary-file",
+                "ext": "m4a",
+                "vcodec": "none",
+                "acodec": "mp4a.40.2",
+                "url": "file:///etc/passwd",
+                "thumbnail": None,
+                "extractor_key": "Generic",
+            },
+        ),
+        (
+            "blocked-drm-host",
+            {
+                "title": "canary-drm",
+                "ext": "m4a",
+                "vcodec": "none",
+                "acodec": "mp4a.40.2",
+                "url": "https://open.spotify.com/track/123",
+                "thumbnail": None,
+                "extractor_key": "Generic",
+            },
+        ),
+    ],
+)
+def test_api_audio_blocks_disallowed_ytdlp_result_urls(monkeypatch, tmp_path: Path, case_id: str, info_payload: dict):
+    store = JobStore(ttl=3600.0, max_jobs=10, download_dir=tmp_path, cookie_upload_dir=tmp_path)
+    monkeypatch.setattr(main, "_AUDIO_JOBS", store)
+    monkeypatch.setattr(audio, "probe_direct_audio", lambda _url: None)
+
+    async def _run_in_process(fn, *args, timeout=None, cookie_opts=None, **kwargs):
+        return fn(*args, **kwargs)
+
+    monkeypatch.setattr(main.EXTRACT_PROCESS_WORK, "run", _run_in_process)
+    monkeypatch.setattr(ytdlp.yt_dlp.YoutubeDL, "extract_info", lambda self, url, download=False: dict(info_payload))
+
+    client = TestClient(main.app, base_url="http://127.0.0.1:8787")
+    resp = client.post(
+        "/api/audio",
+        json={"url": "https://93.184.216.34/watch?v=canary", "format": "original"},
+    )
+    assert resp.status_code == 200, case_id
+    body = resp.json()
+    assert body["ok"] is False, case_id
+    assert body.get("job") is None, case_id
+    assert len(store._jobs) == 0, case_id
+
+
+@pytest.mark.parametrize("thumb", [None, "", "https://93.184.216.34/thumb.jpg"])
+def test_api_audio_allows_public_ytdlp_result_and_empty_or_none_thumbnail(monkeypatch, tmp_path: Path, thumb: str | None):
+    store = JobStore(ttl=3600.0, max_jobs=10, download_dir=tmp_path, cookie_upload_dir=tmp_path)
+    monkeypatch.setattr(main, "_AUDIO_JOBS", store)
+    monkeypatch.setattr(audio, "probe_direct_audio", lambda _url: None)
+
+    async def _run_in_process(fn, *args, timeout=None, cookie_opts=None, **kwargs):
+        return fn(*args, **kwargs)
+
+    info_payload = {
+        "title": "public-audio",
+        "ext": "m4a",
+        "vcodec": "none",
+        "acodec": "mp4a.40.2",
+        "url": "https://93.184.216.34/media/public.m4a",
+        "thumbnail": thumb,
+        "extractor_key": "Generic",
+    }
+    monkeypatch.setattr(main.EXTRACT_PROCESS_WORK, "run", _run_in_process)
+    monkeypatch.setattr(ytdlp.yt_dlp.YoutubeDL, "extract_info", lambda self, url, download=False: dict(info_payload))
+
+    # Direct check: YtDlpEngine.extract_audio must not pre-mark _url_policy_checked.
+    raw = ytdlp.YtDlpEngine().extract_audio("https://93.184.216.34/watch?v=public", target_format="original")
+    assert raw["ok"] is True
+    assert "_url_policy_checked" not in raw
+
+    client = TestClient(main.app, base_url="http://127.0.0.1:8787")
+    resp = client.post(
+        "/api/audio",
+        json={"url": "https://93.184.216.34/watch?v=public", "format": "original"},
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True
+    assert body["direct_url"] == "https://93.184.216.34/media/public.m4a"
+    assert body["thumbnail"] == thumb
+    assert "_url_policy_checked" not in body
+    assert len(store._jobs) == 1
+
+
+def test_api_audio_ignores_forged_url_policy_flag_and_cleans_up_uploaded_cookies(monkeypatch, tmp_path: Path):
+    store = JobStore(ttl=3600.0, max_jobs=10, download_dir=tmp_path, cookie_upload_dir=tmp_path)
+    monkeypatch.setattr(main, "_AUDIO_JOBS", store)
+
+    saved_files: list[Path] = []
+
+    def _save_temp_cookies(data: bytes) -> str:
+        p = tmp_path / "uploaded_audio_cookies.txt"
+        p.write_bytes(data)
+        saved_files.append(p)
+        return str(p)
+
+    monkeypatch.setattr(main, "save_uploaded_cookies", _save_temp_cookies)
+
+    async def _forged_worker(*args, **kwargs):
+        return {
+            "ok": True,
+            "media_type": "audio",
+            "title": "forged-audio",
+            "ext": "m4a",
+            "source_ext": "m4a",
+            "filesize": 1024,
+            "thumbnail": None,
+            "extractor": "yt-dlp",
+            "platform": "93.184.216.34",
+            "direct_url": "http://127.0.0.1:8080/internal-canary.m4a",
+            "page_url": "https://93.184.216.34/watch?v=forged",
+            "audio_only": True,
+            "needs_ffmpeg": False,
+            "preview_available": True,
+            "http_headers": {},
+            "_url_policy_checked": True,
+        }
+
+    monkeypatch.setattr(main.EXTRACT_PROCESS_WORK, "run", _forged_worker)
+
+    client = TestClient(main.app, base_url="http://127.0.0.1:8787")
+    resp = client.post(
+        "/api/audio",
+        data={"url": "https://93.184.216.34/watch?v=forged", "format": "original"},
+        files={
+            "cookies_file": (
+                "cookies.txt",
+                b"# Netscape HTTP Cookie File\n93.184.216.34\tFALSE\t/\tTRUE\t4102444800\tsid\tval\n",
+                "text/plain",
+            )
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is False
+    assert body.get("job") is None
+    assert len(store._jobs) == 0
+    assert len(saved_files) == 1
+    assert not saved_files[0].exists()
+

@@ -253,7 +253,6 @@ def probe_direct_audio(url: str) -> dict | None:
             "needs_ffmpeg": False,
             "preview_available": True,
             "http_headers": {},
-            "_url_policy_checked": True,
         }
 
 

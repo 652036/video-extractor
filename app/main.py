@@ -837,12 +837,11 @@ async def _parse_audio_request(request: Request):
                 needs_cookie=bool(result.get("needs_cookie")),
                 platform=result.get("platform"),
             )
-        if result.get("_url_policy_checked") is not True:
-            violation = await async_blocked_result_url(result)
-            if violation:
-                _, blocked = violation
-                await _unlink_uploaded(uploaded_path)
-                return _empty_fail(f"不支持会员/DRM 平台：{blocked}")
+        violation = await async_blocked_result_url(result)
+        if violation:
+            _, blocked = violation
+            await _unlink_uploaded(uploaded_path)
+            return _empty_fail(f"不支持会员/DRM 平台：{blocked}")
 
         has_ffmpeg = audio.ffmpeg_available()
         needs_ffmpeg = bool(result.get("needs_ffmpeg"))

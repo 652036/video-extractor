@@ -527,7 +527,6 @@ class YtDlpEngine:
             "preview_available": preview_available,
             "requested_format": requested_fmt,
             "page_url": url,
-            "_url_policy_checked": True,
         }
 
     def download_audio_to(
