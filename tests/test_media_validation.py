@@ -784,3 +784,98 @@ def test_async_pooled_client_reuses_loopback_tcp_connections_on_206_and_closes_o
     asyncio.run(scenario())
     assert requests_served == 4
     assert accepted_connections == 1
+
+
+def test_sync_probe_cross_origin_redirect_isolates_headers_referer_and_cookies(tmp_path, monkeypatch):
+    from app.media_http import NoStoreCookiePolicy
+
+    cookie_file = tmp_path / "probe-cookies.txt"
+    cookie_file.write_text(
+        "# Netscape HTTP Cookie File\n"
+        "origin-a.example\tFALSE\t/private\tFALSE\t4102444800\tsid\tfake-a\n",
+        encoding="utf-8",
+    )
+    seen: list[tuple[str, dict[str, str]]] = []
+    closed_streams: list[str] = []
+    client_kwargs: list[dict] = []
+
+    class TrackingStream(httpx.SyncByteStream):
+        def __init__(self, label: str, data: bytes) -> None:
+            self._label = label
+            self._data = data
+
+        def __iter__(self):
+            if self._data:
+                yield self._data
+
+        def close(self) -> None:
+            closed_streams.append(self._label)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen.append((url, {k.lower(): v for k, v in request.headers.items()}))
+        if url == "http://origin-a.example:8080/private/start":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "http://origin-a.example:8080/private/same",
+                    "Set-Cookie": "fresh=from-a; Path=/private",
+                },
+                stream=TrackingStream("hop1", b""),
+            )
+        if url == "http://origin-a.example:8080/private/same":
+            return httpx.Response(
+                302,
+                headers={"Location": "http://origin-b.example:9090/final.mp4"},
+                stream=TrackingStream("hop2", b""),
+            )
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "video/mp4"},
+            stream=TrackingStream("final", MP4),
+        )
+
+    def mock_client(**kwargs):
+        client_kwargs.append(kwargs)
+        return policy_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(media_validation, "policy_client", mock_client)
+    full_referer = "http://origin-a.example:8080/private/watch?token=inert-ref-marker"
+    extra_headers = {
+        "Cookie": "unscoped=must-not-leak",
+        "X-Session-Token": "inert-session-marker",
+        "Authorization": "Bearer secret-token",
+        "Referer": full_referer,
+    }
+    with cookie_scope(CookieOpts(cookiefile=str(cookie_file))):
+        probed = media_validation._probe(
+            "http://origin-a.example:8080/private/start",
+            None,
+            extra_headers,
+        )
+
+    assert probed == {"kind": "mp4", "http_status": 200}
+    assert len(client_kwargs) == 1
+    assert client_kwargs[0]["follow_redirects"] is False
+    assert isinstance(client_kwargs[0]["cookies"]._policy, NoStoreCookiePolicy)
+    assert closed_streams == ["hop1", "hop2", "final"]
+
+    assert seen[0][0] == "http://origin-a.example:8080/private/start"
+    assert seen[0][1].get("x-session-token") == "inert-session-marker"
+    assert seen[0][1].get("authorization") == "Bearer secret-token"
+    assert seen[0][1].get("referer") == full_referer
+    assert seen[0][1].get("cookie") == "sid=fake-a"
+
+    assert seen[1][0] == "http://origin-a.example:8080/private/same"
+    assert seen[1][1].get("x-session-token") == "inert-session-marker"
+    assert seen[1][1].get("authorization") == "Bearer secret-token"
+    assert seen[1][1].get("referer") == full_referer
+    assert set(seen[1][1].get("cookie", "").split("; ")) == {"sid=fake-a", "fresh=from-a"}
+
+    assert seen[2][0] == "http://origin-b.example:9090/final.mp4"
+    assert seen[2][1].get("x-session-token") is None
+    assert seen[2][1].get("authorization") is None
+    assert seen[2][1].get("cookie") is None
+    assert seen[2][1].get("referer") == "http://origin-a.example:8080/"
+    assert seen[2][1].get("range") == f"bytes=0-{media_validation.PROBE_BYTES - 1}"
+    assert seen[2][1].get("accept-encoding") == "identity"

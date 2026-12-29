@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from http.cookiejar import CookieJar
 import logging
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ from .cookies import current, httpx_cookie_jar
 from .engines.ytdlp import YtDlpEngine
 from .jobs import Job, STORE
 from .media_content import media_kind
+from .media_http import NoStoreCookiePolicy, open_media_response_sync
 from .network import ensure_allowed_url, policy_client
 from .resources import ResourceBusy
 from .urls import ytdlp_url
@@ -31,6 +33,7 @@ from .util import hostname_of, is_hls, is_public_platform_url, sanitize_filename
 log = logging.getLogger("video_extractor")
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 _MATERIALIZE_LOCK = threading.Lock()
+_MAX_REDIRECTS = 20
 
 
 class DownloadLimitExceeded(RuntimeError):
@@ -150,22 +153,24 @@ def _http_download(
         headers = _dl_headers(url, page_url, extra_headers=extra_headers)
         headers["Accept-Encoding"] = "identity"
         cookies = httpx.Cookies(httpx_cookie_jar())
-
-        def apply_cookie_scope(request: httpx.Request) -> None:
-            # HTTPX copies jars without their policy when building requests/redirects.
-            # Reapply the original jar so host-only cookies remain host-only too.
-            request.headers.pop("Cookie", None)
-            cookies.set_cookie_header(request)
-
         deadline = time.monotonic() + DOWNLOAD_TIMEOUT
         with policy_client(
-            follow_redirects=True,
+            follow_redirects=False,
             timeout=DOWNLOAD_TIMEOUT,
-            headers=headers,
-            cookies=cookies.jar,
-            event_hooks={"request": [apply_cookie_scope]},
+            cookies=CookieJar(policy=NoStoreCookiePolicy()),
         ) as client:
-            with client.stream("GET", url) as resp:
+            try:
+                resp = open_media_response_sync(
+                    client,
+                    url,
+                    headers,
+                    cookies,
+                    max_redirects=_MAX_REDIRECTS,
+                    deadline=deadline,
+                )
+            except TimeoutError as exc:
+                raise DownloadTimedOut("下载超时") from exc
+            try:
                 resp.raise_for_status()
                 if resp.status_code != 200:
                     # A fresh full download must not silently publish a partial response.
@@ -195,6 +200,8 @@ def _http_download(
                     raise ValueError("下载内容为空或不是视频文件")
                 if declared and declared.isdigit() and written != int(declared):
                     raise ValueError("视频文件下载不完整")
+            finally:
+                resp.close()
         tmp.replace(dest)
         return dest
     except (DownloadLimitExceeded, DownloadTimedOut):

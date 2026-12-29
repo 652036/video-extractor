@@ -13,7 +13,7 @@ import httpx
 
 from .cookies import CookieOpts, current, httpx_cookie_jar
 from .media_content import media_kind, parse_content_range
-from .media_http import NoStoreCookiePolicy, open_media_response
+from .media_http import NoStoreCookiePolicy, open_media_response, open_media_response_sync
 from .network import BlockedUrlError, async_blocked_result_url, blocked_result_url, policy_async_client, policy_client
 
 PROBE_BYTES = 4096
@@ -65,20 +65,21 @@ def _probe(url: str, page_url: str | None, headers: dict | None) -> dict:
     request_headers.update({"Range": f"bytes=0-{PROBE_BYTES - 1}", "Accept-Encoding": "identity"})
     cookies = httpx.Cookies(httpx_cookie_jar())
 
-    def apply_cookie_scope(request: httpx.Request) -> None:
-        request.headers.pop("Cookie", None)
-        cookies.set_cookie_header(request)
-
     deadline = time.monotonic() + PROBE_SECONDS
     with policy_client(
-        follow_redirects=True,
-        timeout=httpx.Timeout(PROBE_SECONDS, connect=4.0),
-        max_redirects=5,
-        headers=request_headers,
-        cookies=cookies.jar,
-        event_hooks={"request": [apply_cookie_scope]},
+        follow_redirects=False,
+        timeout=_PROBE_TIMEOUT,
+        cookies=CookieJar(policy=NoStoreCookiePolicy()),
     ) as client:
-        with client.stream("GET", url) as response:
+        response = open_media_response_sync(
+            client,
+            url,
+            request_headers,
+            cookies,
+            max_redirects=_MAX_REDIRECTS,
+            deadline=deadline,
+        )
+        try:
             if response.status_code not in {200, 206}:
                 return {"error": f"候选媒体地址返回 HTTP {response.status_code}", "http_status": response.status_code}
             if response.status_code == 206 and not response.headers.get("content-range", "").startswith("bytes 0-"):
@@ -94,6 +95,8 @@ def _probe(url: str, page_url: str | None, headers: dict | None) -> dict:
             if not kind:
                 return {"error": "候选地址未返回可识别的视频内容（可能是网页、错误响应或失效地址）"}
             return {"kind": kind, "http_status": response.status_code}
+        finally:
+            response.close()
 
 
 async def _probe_async(url: str, page_url: str | None, headers: dict | None) -> dict:

@@ -166,3 +166,140 @@ def test_oversized_cookie_file_fails_before_any_request(tmp_path: Path, monkeypa
     assert attempted == []
     assert not dest.exists()
     assert not dest.with_suffix(".mp4.part").exists()
+
+
+def test_http_download_cross_origin_redirect_isolates_headers_referer_and_cookies(tmp_path: Path, monkeypatch):
+    from app.media_http import NoStoreCookiePolicy
+
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text(
+        "# Netscape HTTP Cookie File\n"
+        "origin-a.example\tFALSE\t/private\tFALSE\t4102444800\tsid\tfake-a\n",
+        encoding="utf-8",
+    )
+    seen: list[tuple[str, dict[str, str]]] = []
+    closed_streams: list[str] = []
+    client_kwargs: list[dict] = []
+
+    class TrackingStream(httpx.SyncByteStream):
+        def __init__(self, label: str, data: bytes) -> None:
+            self._label = label
+            self._data = data
+
+        def __iter__(self):
+            if self._data:
+                yield self._data
+
+        def close(self) -> None:
+            closed_streams.append(self._label)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen.append((url, {k.lower(): v for k, v in request.headers.items()}))
+        if url == "http://origin-a.example:8080/private/start":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "http://origin-a.example:8080/private/same",
+                    "Set-Cookie": "fresh=from-a; Path=/private",
+                },
+                stream=TrackingStream("hop1", b""),
+            )
+        if url == "http://origin-a.example:8080/private/same":
+            return httpx.Response(
+                302,
+                headers={"Location": "http://origin-b.example:9090/final.mp4"},
+                stream=TrackingStream("hop2", b""),
+            )
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "video/mp4"},
+            stream=TrackingStream("final", SYNTHETIC_MP4),
+        )
+
+    def mock_client(**kwargs):
+        client_kwargs.append(kwargs)
+        return policy_client(transport=httpx.MockTransport(handler), **kwargs)
+
+    monkeypatch.setattr(download, "policy_client", mock_client)
+    dest = tmp_path / "cross-origin.mp4"
+    full_referer = "http://origin-a.example:8080/private/watch?token=inert-ref-marker"
+    extra_headers = {
+        "X-Session-Token": "inert-session-marker",
+        "Authorization": "Bearer secret-token",
+        "Referer": full_referer,
+    }
+    with cookie_scope(CookieOpts(cookiefile=str(cookie_file))):
+        result = download._http_download(
+            "http://origin-a.example:8080/private/start",
+            dest,
+            extra_headers=extra_headers,
+        )
+
+    assert result == dest
+    assert dest.read_bytes() == SYNTHETIC_MP4
+    assert len(client_kwargs) == 1
+    assert client_kwargs[0]["follow_redirects"] is False
+    assert isinstance(client_kwargs[0]["cookies"]._policy, NoStoreCookiePolicy)
+    assert closed_streams == ["hop1", "hop2", "final"]
+
+    # Hop 1: initial origin receives custom headers, full Referer, and scoped cookie.
+    assert seen[0][0] == "http://origin-a.example:8080/private/start"
+    assert seen[0][1].get("x-session-token") == "inert-session-marker"
+    assert seen[0][1].get("authorization") == "Bearer secret-token"
+    assert seen[0][1].get("referer") == full_referer
+    assert seen[0][1].get("cookie") == "sid=fake-a"
+
+    # Hop 2: same-origin redirect preserves custom headers, full Referer, and adds response cookie.
+    assert seen[1][0] == "http://origin-a.example:8080/private/same"
+    assert seen[1][1].get("x-session-token") == "inert-session-marker"
+    assert seen[1][1].get("authorization") == "Bearer secret-token"
+    assert seen[1][1].get("referer") == full_referer
+    assert set(seen[1][1].get("cookie", "").split("; ")) == {"sid=fake-a", "fresh=from-a"}
+
+    # Hop 3: cross-origin redirect strips custom headers & cookies and trims Referer to origin-only.
+    assert seen[2][0] == "http://origin-b.example:9090/final.mp4"
+    assert seen[2][1].get("x-session-token") is None
+    assert seen[2][1].get("authorization") is None
+    assert seen[2][1].get("cookie") is None
+    assert seen[2][1].get("referer") == "http://origin-a.example:8080/"
+    assert seen[2][1].get("accept-encoding") == "identity"
+
+
+def test_http_download_https_upgrade_preserves_headers_and_secure_cookies(tmp_path: Path, monkeypatch):
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text(
+        "# Netscape HTTP Cookie File\n"
+        "origin-a.example\tFALSE\t/private\tFALSE\t4102444800\tplain\tfake-plain\n"
+        "origin-a.example\tFALSE\t/private\tTRUE\t4102444800\tsec\tfake-sec\n",
+        encoding="utf-8",
+    )
+    seen: list[tuple[str, dict[str, str]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        seen.append((url, {k.lower(): v for k, v in request.headers.items()}))
+        if url.startswith("http://"):
+            return httpx.Response(302, headers={"Location": "https://origin-a.example/private/final.mp4"})
+        return httpx.Response(200, headers={"Content-Type": "video/mp4"}, content=SYNTHETIC_MP4)
+
+    monkeypatch.setattr(
+        download,
+        "policy_client",
+        lambda **kwargs: policy_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    dest = tmp_path / "upgrade.mp4"
+    full_referer = "http://origin-a.example/private/watch?token=inert-ref-marker"
+    with cookie_scope(CookieOpts(cookiefile=str(cookie_file))):
+        result = download._http_download(
+            "http://origin-a.example/private/start",
+            dest,
+            extra_headers={"X-Session-Token": "inert-session-marker", "Referer": full_referer},
+        )
+
+    assert result == dest
+    assert seen[0][1].get("cookie") == "plain=fake-plain"
+    assert seen[1][0] == "https://origin-a.example/private/final.mp4"
+    assert seen[1][1].get("x-session-token") == "inert-session-marker"
+    assert seen[1][1].get("referer") == full_referer
+    assert set(seen[1][1].get("cookie", "").split("; ")) == {"plain=fake-plain", "sec=fake-sec"}
