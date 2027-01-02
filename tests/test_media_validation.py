@@ -1076,10 +1076,16 @@ def test_sync_dual_url_probes_run_concurrently_propagate_contextvars_and_join_th
     import threading
     import time
     from app.network import BlockedUrlError
-    from app.resources import _has_unexpected_threads
 
     direct = "https://media.test/video.flv"
     preview = "https://media.test/preview.mp4"
+
+    threads_before = set(threading.enumerate())
+
+    def assert_no_leaked_probe_threads() -> None:
+        live = set(threading.enumerate())
+        assert not (live - threads_before)
+        assert not any(t.name == "media-preview-probe" for t in live)
 
     barrier = threading.Barrier(2, timeout=2.0)
     seen_cookies: dict[str, str | None] = {}
@@ -1104,7 +1110,8 @@ def test_sync_dual_url_probes_run_concurrently_propagate_contextvars_and_join_th
                 preview_direct_url=preview,
             )
         )
-    assert _has_unexpected_threads() is False
+    assert_no_leaked_probe_threads()
+    assert seen_threads[preview] not in {t.ident for t in threading.enumerate()}
     assert checked["ok"] is True
     assert checked["direct_url"] == direct
     assert checked["preview_direct_url"] == preview
@@ -1128,7 +1135,7 @@ def test_sync_dual_url_probes_run_concurrently_propagate_contextvars_and_join_th
         result(extractor="yt-dlp", needs_merge=False, direct_url=direct, preview_direct_url=preview)
     )
     assert preview_finished.is_set()
-    assert _has_unexpected_threads() is False
+    assert_no_leaked_probe_threads()
     assert res_both == {"ok": False, "blocked": True, "error": "primary blocked"}
 
     # Preview BlockedUrlError still rejects even if primary succeeds, with zero leaked threads.
@@ -1141,5 +1148,5 @@ def test_sync_dual_url_probes_run_concurrently_propagate_contextvars_and_join_th
     res_preview = media_validation.validate_result(
         result(extractor="yt-dlp", needs_merge=False, direct_url=direct, preview_direct_url=preview)
     )
-    assert _has_unexpected_threads() is False
+    assert_no_leaked_probe_threads()
     assert res_preview == {"ok": False, "blocked": True, "error": "preview blocked"}
