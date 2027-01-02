@@ -48,6 +48,7 @@ from .cookies import (
     validate_browser,
 )
 from .download import DownloadLimitExceeded, DownloadTimedOut, cleanup_job_artifacts, materialize
+from .engines import webparser
 from .engines.ytdlp import YtDlpEngine
 from .extract import engines_status, extract_media, normalize_input
 from .jobs import STORE, JobStore
@@ -172,6 +173,7 @@ async def _lifespan(_app: FastAPI):
         await close_preview_client()
         await images.close_client()
         await media_validation.close_client()
+        await webparser.close_client()
         _IMAGE_JOBS.close()
         await anyio.to_thread.run_sync(_AUDIO_JOBS.close)
         await anyio.to_thread.run_sync(STORE.close)

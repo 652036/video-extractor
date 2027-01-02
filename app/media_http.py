@@ -111,3 +111,34 @@ async def open_media_response(
             with anyio.CancelScope(shield=True):
                 await resp.aclose()
     raise httpx.TooManyRedirects(f"Exceeded {max_redirects} redirects")
+
+
+def open_media_response_sync(
+    client: httpx.Client,
+    url: str,
+    headers: dict[str, str],
+    cookies: httpx.Cookies,
+    *,
+    max_redirects: int,
+    deadline: float | None = None,
+) -> httpx.Response:
+    current_url: str | httpx.URL = url
+    current_headers = httpx.Headers(headers)
+    for _ in range(max_redirects + 1):
+        if deadline is not None and time.monotonic() > deadline:
+            raise TimeoutError("候选媒体读取超时")
+        current_headers.pop("Cookie", None)
+        req = client.build_request("GET", current_url, headers=current_headers)
+        req.headers.pop("Cookie", None)
+        cookies.set_cookie_header(req)
+        resp = client.send(req, stream=True, follow_redirects=False)
+        if not resp.has_redirect_location:
+            return resp
+        try:
+            cookies.extract_cookies(resp)
+            next_url = _resolve_redirect_url(req, resp)
+            current_headers = _redirect_headers(req, next_url)
+            current_url = next_url
+        finally:
+            resp.close()
+    raise httpx.TooManyRedirects(f"Exceeded {max_redirects} redirects")

@@ -9,11 +9,13 @@ import random
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import copy_context
+from http.cookiejar import CookieJar
 from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
 
+from ..media_http import NoStoreCookiePolicy
 from ..network import policy_async_client, policy_client
 from ..redaction import redact_exception, redact_text
 from ..urls import is_douyin, is_kuaishou
@@ -47,6 +49,38 @@ SITE_UA = (
 
 BACKEND_TIMEOUT = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
 RACE_TIMEOUT = 14.5
+_WEBPARSER_LIMITS = httpx.Limits(
+    max_connections=32,
+    max_keepalive_connections=16,
+    keepalive_expiry=30.0,
+)
+_CLIENT: httpx.AsyncClient | None = None
+_CLIENT_LOOP: asyncio.AbstractEventLoop | None = None
+
+
+def _get_client() -> httpx.AsyncClient:
+    global _CLIENT, _CLIENT_LOOP
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if _CLIENT is None or _CLIENT.is_closed or (loop is not None and _CLIENT_LOOP is not loop):
+        _CLIENT = policy_async_client(
+            follow_redirects=True,
+            timeout=BACKEND_TIMEOUT,
+            limits=_WEBPARSER_LIMITS,
+            cookies=CookieJar(policy=NoStoreCookiePolicy()),
+        )
+        _CLIENT_LOOP = loop
+    return _CLIENT
+
+
+async def close_client() -> None:
+    """Close the shared webparser HTTP client."""
+    global _CLIENT, _CLIENT_LOOP
+    client, _CLIENT, _CLIENT_LOOP = _CLIENT, None, None
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 def _sign_17(body: dict) -> dict:
@@ -422,45 +456,46 @@ class WebParserEngine:
         backends.append(("tenapi", _try_tenapi_async))
 
         errors: list[str] = []
-        async with policy_async_client(follow_redirects=True, timeout=BACKEND_TIMEOUT) as client:
-            async def checked_backend(fn):
-                return await validate_result_async(await fn(client, url))
+        client = _get_client()
 
-            tasks: dict[asyncio.Task, str] = {
-                asyncio.create_task(checked_backend(fn), name=f"webparser-{name}"): name
-                for name, fn in backends
-            }
-            deadline = time.monotonic() + RACE_TIMEOUT
-            try:
-                pending: set[asyncio.Task] = set(tasks)
-                while pending:
-                    remain = deadline - time.monotonic()
-                    if remain <= 0:
-                        errors.append("webparser: 公共解析超时")
-                        break
-                    done, pending = await asyncio.wait(
-                        pending, timeout=remain, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    if not done:
-                        errors.append("webparser: 公共解析超时")
-                        break
-                    for task in done:
-                        name = tasks[task]
-                        try:
-                            result = task.result()
-                        except asyncio.CancelledError:
-                            continue
-                        except Exception as exc:
-                            errors.append(f"{name}: {str(exc)[:120]}")
-                            continue
-                        if result and result.get("ok") and result.get("direct_url"):
-                            log.info("webparser win backend=%s", result.get("extractor_key") or name)
-                            return result
-                        errors.append((result or {}).get("error") or f"{name}: 失败")
-            finally:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+        async def checked_backend(fn):
+            return await validate_result_async(await fn(client, url))
+
+        tasks: dict[asyncio.Task, str] = {
+            asyncio.create_task(checked_backend(fn), name=f"webparser-{name}"): name
+            for name, fn in backends
+        }
+        deadline = time.monotonic() + RACE_TIMEOUT
+        try:
+            pending: set[asyncio.Task] = set(tasks)
+            while pending:
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    errors.append("webparser: 公共解析超时")
+                    break
+                done, pending = await asyncio.wait(
+                    pending, timeout=remain, return_when=asyncio.FIRST_COMPLETED
+                )
+                if not done:
+                    errors.append("webparser: 公共解析超时")
+                    break
+                for task in done:
+                    name = tasks[task]
+                    try:
+                        result = task.result()
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception as exc:
+                        errors.append(f"{name}: {str(exc)[:120]}")
+                        continue
+                    if result and result.get("ok") and result.get("direct_url"):
+                        log.info("webparser win backend=%s", result.get("extractor_key") or name)
+                        return result
+                    errors.append((result or {}).get("error") or f"{name}: 失败")
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         detail = "；".join(errors[:6]) if errors else "所有公共解析均失败"
         return {"ok": False, "error": detail[:400]}
