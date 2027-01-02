@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+import asyncio
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from contextlib import asynccontextmanager, nullcontext
+import inspect
 import ipaddress
 import logging
 import socket
@@ -20,6 +23,19 @@ log = logging.getLogger("video_extractor")
 _PW_ROUTE_TIMEOUT = 15.0
 _PW_MAX_REDIRECTS = 5
 _PW_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_PW_DEFAULT_BLOCKED_RESOURCE_TYPES: frozenset[str] = frozenset({
+    "image",
+    "stylesheet",
+    "font",
+})
+_PW_RESOURCE_MAX_BYTES: dict[str, int] = {
+    "document": 4 * 1024 * 1024,
+    "script": 4 * 1024 * 1024,
+    "xhr": 4 * 1024 * 1024,
+    "fetch": 4 * 1024 * 1024,
+    "media": 512 * 1024,
+}
+_PW_DEFAULT_RESOURCE_MAX_BYTES = 2 * 1024 * 1024
 _HOP_BY_HOP_REQUEST_HEADERS = frozenset({
     "host",
     "content-length",
@@ -350,6 +366,17 @@ def _origin_of(url: str) -> tuple[str, str, int]:
     return scheme, host, port
 
 
+def _clean_playwright_request_headers(raw_headers: dict[Any, Any]) -> dict[str, str]:
+    cleaned: dict[str, str] = {}
+    for key, value in raw_headers.items():
+        if not isinstance(key, str) or not key or key.startswith(":"):
+            continue
+        if key.lower() in _HOP_BY_HOP_REQUEST_HEADERS:
+            continue
+        cleaned[key] = str(value)
+    return cleaned
+
+
 def _extract_playwright_request_headers(request: Any) -> dict[str, str]:
     raw_headers: dict[str, str] = {}
     all_headers_fn = getattr(request, "all_headers", None)
@@ -362,15 +389,89 @@ def _extract_playwright_request_headers(request: Any) -> dict[str, str]:
         hdrs = getattr(request, "headers", None)
         if isinstance(hdrs, dict):
             raw_headers = dict(hdrs)
+    return _clean_playwright_request_headers(raw_headers)
 
-    cleaned: dict[str, str] = {}
-    for key, value in raw_headers.items():
-        if not isinstance(key, str) or not key or key.startswith(":"):
-            continue
-        if key.lower() in _HOP_BY_HOP_REQUEST_HEADERS:
-            continue
-        cleaned[key] = str(value)
-    return cleaned
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+async def _extract_playwright_request_headers_async(request: Any) -> dict[str, str]:
+    raw_headers: dict[str, str] = {}
+    all_headers_fn = getattr(request, "all_headers", None)
+    if callable(all_headers_fn):
+        try:
+            fetched = await _maybe_await(all_headers_fn())
+            raw_headers = dict(fetched or {})
+        except Exception:
+            raw_headers = {}
+    if not raw_headers:
+        hdrs = getattr(request, "headers", None)
+        if isinstance(hdrs, dict):
+            raw_headers = dict(hdrs)
+    return _clean_playwright_request_headers(raw_headers)
+
+
+def _normalize_blocked_resource_types(
+    blocked_resource_types: Iterable[str] | None,
+) -> frozenset[str]:
+    if blocked_resource_types is None:
+        return _PW_DEFAULT_BLOCKED_RESOURCE_TYPES
+    return frozenset(
+        str(rt).strip().lower()
+        for rt in blocked_resource_types
+        if str(rt).strip()
+    )
+
+
+def _max_response_bytes_for_resource(
+    resource_type: str,
+    response_size_limits: Mapping[str, int] | None = None,
+) -> int:
+    rt = (resource_type or "").strip().lower()
+    if response_size_limits is not None and rt in response_size_limits:
+        cap = int(response_size_limits[rt])
+    else:
+        cap = _PW_RESOURCE_MAX_BYTES.get(rt, _PW_DEFAULT_RESOURCE_MAX_BYTES)
+    return max(0, min(cap, _PW_MAX_RESPONSE_BYTES))
+
+
+@asynccontextmanager
+async def _borrowed_async_client(client: httpx.AsyncClient):
+    yield client
+
+
+def _is_closed_route_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "target page, context or browser has been closed" in msg
+        or "route is already handled" in msg
+        or "browser has been closed" in msg
+    )
+
+
+async def _safe_route_abort(route: Any, reason: str) -> None:
+    try:
+        await _maybe_await(route.abort(reason))
+    except Exception as exc:
+        if not _is_closed_route_error(exc):
+            raise
+
+
+async def _safe_route_fulfill(
+    route: Any,
+    *,
+    status: int,
+    headers: dict[str, str],
+    body: bytes,
+) -> None:
+    try:
+        await _maybe_await(route.fulfill(status=status, headers=headers, body=body))
+    except Exception as exc:
+        if not _is_closed_route_error(exc):
+            raise
 
 
 def _extract_playwright_request_body(request: Any) -> bytes | None:
@@ -556,6 +657,246 @@ def enforce_playwright_route(
 def enforce_playwright_websocket(ws: Any) -> None:
     """Block WebSocket egress from Playwright browser contexts."""
     ws.close(code=1008, reason="WebSocket blocked")
+
+
+async def enforce_playwright_websocket_async(ws: Any) -> None:
+    """Async counterpart of :func:`enforce_playwright_websocket`."""
+    try:
+        await _maybe_await(ws.close(code=1008, reason="WebSocket blocked"))
+    except Exception as exc:
+        if not _is_closed_route_error(exc):
+            raise
+
+
+async def enforce_playwright_route_async(
+    route: Any,
+    request: Any,
+    *,
+    context: Any = None,
+    client: httpx.AsyncClient | None = None,
+    blocked_resource_types: Iterable[str] | None = None,
+    response_size_limits: Mapping[str, int] | None = None,
+) -> None:
+    """Validate and fulfill a Playwright request asynchronously via the DNS-pinned policy client.
+
+    Aborts disallowed URLs and non-essential resource types immediately before querying
+    browser cookies or issuing outbound HTTP calls. Never falls back to unpinned
+    ``route.continue_()``.
+    """
+    url = str(getattr(request, "url", "") or "")
+    try:
+        ensure_allowed_url_static(url)
+    except BlockedUrlError:
+        await _safe_route_abort(route, "blockedbyclient")
+        return
+
+    resource_type = str(getattr(request, "resource_type", "") or "").strip().lower()
+    blocked_types = _normalize_blocked_resource_types(blocked_resource_types)
+    if resource_type and resource_type in blocked_types:
+        await _safe_route_abort(route, "blockedbyclient")
+        return
+
+    max_response_bytes = _max_response_bytes_for_resource(resource_type, response_size_limits)
+    method = str(getattr(request, "method", None) or "GET").upper()
+    headers = await _extract_playwright_request_headers_async(request)
+    body = _extract_playwright_request_body(request)
+
+    initial_cookie: str | None = None
+    for key in list(headers):
+        if key.lower() == "cookie":
+            initial_cookie = headers.pop(key)
+    initial_origin = _origin_of(url)
+    request_cookies = httpx.Cookies()
+
+    async def apply_scoped_cookies(req: httpx.Request) -> None:
+        target = str(req.url)
+        ensure_allowed_url_static(target)
+        req.headers.pop("Cookie", None)
+        request_cookies.set_cookie_header(req)
+        jar_cookie = req.headers.get("cookie")
+        if context is not None and callable(getattr(context, "cookies", None)):
+            try:
+                rows = (await _maybe_await(context.cookies([target]))) or []
+            except Exception:
+                rows = []
+            ctx_cookie = "; ".join(
+                f"{row['name']}={row['value']}"
+                for row in rows
+                if isinstance(row, dict) and row.get("name") is not None
+            )
+            merged = _merge_cookie_header(ctx_cookie or None, jar_cookie)
+            if merged:
+                req.headers["Cookie"] = merged
+            else:
+                req.headers.pop("Cookie", None)
+            return
+
+        if initial_cookie and _origin_of(target) == initial_origin:
+            merged = _merge_cookie_header(initial_cookie, jar_cookie)
+            if merged:
+                req.headers["Cookie"] = merged
+        elif not jar_cookie:
+            req.headers.pop("Cookie", None)
+
+    client_cm = (
+        _borrowed_async_client(client)
+        if client is not None
+        else policy_async_client(
+            follow_redirects=False,
+            timeout=_PW_ROUTE_TIMEOUT,
+            trust_env=False,
+        )
+    )
+
+    try:
+        async with client_cm as active_client:
+            req = active_client.build_request(
+                method,
+                url,
+                headers=headers,
+                content=body,
+                timeout=_PW_ROUTE_TIMEOUT,
+            )
+            payload = bytearray()
+            status_code = 0
+            resp_headers: dict[str, str] = {}
+            for hop in range(_PW_MAX_REDIRECTS + 1):
+                await apply_scoped_cookies(req)
+                resp = await active_client.send(req, stream=True, follow_redirects=False)
+                try:
+                    request_cookies.extract_cookies(resp)
+                    client_cookies = getattr(active_client, "cookies", None)
+                    if client_cookies is not None and callable(getattr(client_cookies, "clear", None)):
+                        client_cookies.clear()
+                    if resp.has_redirect_location:
+                        if hop >= _PW_MAX_REDIRECTS:
+                            raise httpx.TooManyRedirects(
+                                "Exceeded maximum allowed redirects.", request=req
+                            )
+                        next_req = resp.next_request
+                        if next_req is None:
+                            await _safe_route_abort(route, "failed")
+                            return
+                        drained = 0
+                        async for chunk in resp.aiter_bytes():
+                            drained += len(chunk)
+                            if drained > 64 * 1024:
+                                break
+                        req = next_req
+                        continue
+
+                    async for chunk in resp.aiter_bytes():
+                        if len(chunk) > max_response_bytes - len(payload):
+                            await _safe_route_abort(route, "failed")
+                            return
+                        payload.extend(chunk)
+                    status_code = resp.status_code
+                    resp_headers = _format_playwright_response_headers(resp)
+                    break
+                finally:
+                    await resp.aclose()
+    except asyncio.CancelledError:
+        raise
+    except BlockedUrlError:
+        await _safe_route_abort(route, "blockedbyclient")
+        return
+    except (httpx.HTTPError, OSError):
+        await _safe_route_abort(route, "failed")
+        return
+
+    await _safe_route_fulfill(
+        route,
+        status=status_code,
+        headers=resp_headers,
+        body=bytes(payload),
+    )
+
+
+async def configure_playwright_context_async(
+    ctx: Any,
+    *,
+    blocked_resource_types: Iterable[str] | None = None,
+    response_size_limits: Mapping[str, int] | None = None,
+) -> Callable[[], Awaitable[None]]:
+    """Register async DNS-pinned HTTP(S) routing and WebSocket blocking on a Playwright context.
+
+    Returns an idempotent async cleanup callable that cancels in-flight route tasks and
+    closes the shared ``policy_async_client``.
+    """
+    client = policy_async_client(
+        follow_redirects=False,
+        timeout=_PW_ROUTE_TIMEOUT,
+        trust_env=False,
+    )
+    blocked_types = _normalize_blocked_resource_types(blocked_resource_types)
+    limits = dict(response_size_limits) if response_size_limits is not None else None
+    in_flight: set[asyncio.Task[Any]] = set()
+    closed = False
+    close_task: asyncio.Task[Any] | None = None
+
+    async def close_client(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal closed
+        current_task = asyncio.current_task()
+        if close_task is not None and close_task is not current_task:
+            await close_task
+            return
+        if closed:
+            return
+        closed = True
+        pending = [t for t in list(in_flight) if t is not current_task and not t.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        try:
+            await client.aclose()
+        except Exception:
+            pass
+
+    def schedule_close(*_args: Any, **_kwargs: Any) -> None:
+        nonlocal close_task
+        if closed:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if close_task is None or close_task.done():
+            close_task = loop.create_task(close_client())
+
+    async def handle_route(route: Any, request: Any) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            in_flight.add(task)
+        try:
+            await enforce_playwright_route_async(
+                route,
+                request,
+                context=ctx,
+                client=client,
+                blocked_resource_types=blocked_types,
+                response_size_limits=limits,
+            )
+        finally:
+            if task is not None:
+                in_flight.discard(task)
+
+    try:
+        on_event = getattr(ctx, "on", None)
+        if callable(on_event):
+            on_event("close", schedule_close)
+
+        await _maybe_await(ctx.route("**/*", handle_route))
+        route_ws = getattr(ctx, "route_web_socket", None)
+        if callable(route_ws):
+            await _maybe_await(route_ws("**/*", enforce_playwright_websocket_async))
+        else:
+            log.warning("Playwright context missing route_web_socket; WebSocket interception unavailable")
+    except Exception:
+        await close_client()
+        raise
+
+    return close_client
 
 
 def configure_playwright_context(ctx: Any) -> None:

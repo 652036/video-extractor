@@ -11,6 +11,7 @@ can supply their own local `cookies.txt` or `--cookies-from-browser`.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -25,7 +26,7 @@ import httpx
 
 from ..config import BROWSER_TIMEOUT, UA
 from ..cookies import cookie_jar_for_domains, cookie_jar_to_dicts, current
-from ..network import configure_playwright_context, policy_client
+from ..network import configure_playwright_context_async, policy_client
 from ..redaction import redact_exception, redact_url
 from ..urls import expand_share_url, is_xianyu, xianyu_item_id_of
 from ..util import platform_of
@@ -484,10 +485,25 @@ def _extract_via_mtop(item_id: str, page_url: str, user_cookies: CookieJar | lis
 
 def _extract_via_browser(item_id: str, page_url: str, user_cookies: list[dict]) -> dict | None:
     try:
-        from playwright.sync_api import sync_playwright
+        from playwright.async_api import async_playwright  # noqa: F401
     except Exception:
         return None
-    from .douyin_browser import IPHONE_UA, _launch_browser
+
+    if not _LOCK.acquire(blocking=False):
+        return {"ok": False, "error": "xianyu-browser 正忙，请稍后重试", "busy": True}
+    try:
+        return asyncio.run(_extract_via_browser_async(item_id, page_url, user_cookies))
+    finally:
+        _LOCK.release()
+
+
+async def _extract_via_browser_async(
+    item_id: str,
+    page_url: str,
+    user_cookies: list[dict],
+) -> dict | None:
+    from playwright.async_api import async_playwright
+    from .douyin_browser import IPHONE_UA, _launch_browser_async
 
     deadline = time.monotonic() + min(BROWSER_TIMEOUT, 18.0)
     saw_auth_block = False
@@ -499,155 +515,155 @@ def _extract_via_browser(item_id: str, page_url: str, user_cookies: list[dict]) 
     h5_target = (h5_url, True)
     targets = (pc_target, h5_target) if user_cookies else (h5_target, pc_target)
 
-    if not _LOCK.acquire(blocking=False):
-        return {"ok": False, "error": "xianyu-browser 正忙，请稍后重试", "busy": True}
     try:
-        try:
-            with sync_playwright() as p:
-                browser = _launch_browser(p)
-                try:
-                    for target_url, is_mobile in targets:
-                        if time.monotonic() >= deadline - 2.0:
-                            break
-                        captured_detail: dict | None = None
-                        captured_hd: str | None = None
-                        captured_media: list[str] = []
-                        target_auth_block = False
+        async with async_playwright() as p:
+            browser = await _launch_browser_async(p)
+            try:
+                for target_url, is_mobile in targets:
+                    if time.monotonic() >= deadline - 2.0:
+                        break
+                    captured_detail: dict | None = None
+                    captured_hd: str | None = None
+                    captured_media: list[str] = []
+                    target_auth_block = False
 
-                        ctx = browser.new_context(
-                            locale="zh-CN",
-                            timezone_id="Asia/Shanghai",
-                            viewport={"width": 390, "height": 844} if is_mobile else {"width": 1280, "height": 800},
-                            user_agent=IPHONE_UA if is_mobile else UA,
-                            is_mobile=is_mobile,
-                            has_touch=is_mobile,
-                            service_workers="block",
-                            extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
+                    ctx = await browser.new_context(
+                        locale="zh-CN",
+                        timezone_id="Asia/Shanghai",
+                        viewport={"width": 390, "height": 844} if is_mobile else {"width": 1280, "height": 800},
+                        user_agent=IPHONE_UA if is_mobile else UA,
+                        is_mobile=is_mobile,
+                        has_touch=is_mobile,
+                        service_workers="block",
+                        extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
+                    )
+                    close_routes = None
+                    try:
+                        close_routes = await configure_playwright_context_async(ctx)
+                        await ctx.add_init_script(
+                            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                         )
-                        try:
-                            configure_playwright_context(ctx)
-                            ctx.add_init_script(
-                                "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
-                            )
-                            if user_cookies:
-                                pw_cookies = _build_playwright_cookies(user_cookies)
-                                if pw_cookies:
-                                    try:
-                                        ctx.add_cookies(pw_cookies)
-                                    except Exception as exc:
-                                        log.info("xianyu browser add_cookies skip: %s", redact_exception(exc))
-
-                            page = ctx.new_page()
-
-                            def on_response(resp):
-                                nonlocal captured_detail, captured_hd, target_auth_block, saw_auth_block
+                        if user_cookies:
+                            pw_cookies = _build_playwright_cookies(user_cookies)
+                            if pw_cookies:
                                 try:
-                                    u = resp.url or ""
-                                    low = u.lower()
-                                    if MTOP_VIDEO_QUERY in low:
-                                        hd = parse_video_query(resp.json())
-                                        if hd:
-                                            captured_hd = hd
-                                        return
-                                    if MTOP_DETAIL_PC in low or MTOP_DETAIL_H5 in low:
-                                        parsed = parse_xianyu_detail(resp.json(), page_url)
-                                        if parsed:
-                                            if parsed.get("needs_cookie"):
-                                                target_auth_block = True
-                                                saw_auth_block = True
-                                            else:
-                                                captured_detail = parsed
-                                        return
-                                    ct = ""
-                                    try:
-                                        ct = (resp.headers.get("content-type") or "").lower()
-                                    except Exception:
-                                        ct = ""
-                                    if "video/" in ct or _looks_media(u):
-                                        norm = _norm_http(u)
-                                        if norm and norm not in captured_media:
-                                            captured_media.append(norm)
-                                except Exception:
-                                    pass
+                                    await ctx.add_cookies(pw_cookies)
+                                except Exception as exc:
+                                    log.info("xianyu browser add_cookies skip: %s", redact_exception(exc))
 
-                            page.on("response", on_response)
-                            remain_ms = int(max(3.0, min(8.0, deadline - time.monotonic())) * 1000)
+                        page = await ctx.new_page()
+
+                        async def on_response(resp):
+                            nonlocal captured_detail, captured_hd, target_auth_block, saw_auth_block
                             try:
-                                page.goto(target_url, wait_until="domcontentloaded", timeout=remain_ms)
-                            except Exception as exc:
-                                log.info(
-                                    "xianyu browser goto fail %s: %s",
-                                    redact_url(target_url),
-                                    redact_exception(exc),
-                                )
-                                continue
-
-                            wait_until = min(deadline, time.monotonic() + 5.0)
-                            while time.monotonic() < wait_until:
-                                if captured_hd and captured_detail and captured_detail.get("ok"):
-                                    captured_detail["direct_url"] = captured_hd
-                                    return _build_ok(captured_detail)
-                                if captured_detail and captured_detail.get("no_video"):
-                                    return captured_detail
-                                if captured_detail and captured_detail.get("direct_url") and not captured_detail.get("_mts_vid"):
-                                    return _build_ok(captured_detail)
-                                if target_auth_block and not captured_detail and not captured_media:
-                                    # Stop early on Baxia/login gate — never attempt CAPTCHA bypass.
-                                    break
+                                u = resp.url or ""
+                                low = u.lower()
+                                if MTOP_VIDEO_QUERY in low:
+                                    hd = parse_video_query(await resp.json())
+                                    if hd:
+                                        captured_hd = hd
+                                    return
+                                if MTOP_DETAIL_PC in low or MTOP_DETAIL_H5 in low:
+                                    parsed = parse_xianyu_detail(await resp.json(), page_url)
+                                    if parsed:
+                                        if parsed.get("needs_cookie"):
+                                            target_auth_block = True
+                                            saw_auth_block = True
+                                        else:
+                                            captured_detail = parsed
+                                    return
+                                ct = ""
                                 try:
-                                    vsrc = page.evaluate(
-                                        """() => {
-                                            const v = document.querySelector('video');
-                                            if (v && v.currentSrc && v.currentSrc.startsWith('http')) return v.currentSrc;
-                                            if (v && v.src && v.src.startsWith('http')) return v.src;
-                                            const s = document.querySelector('video source');
-                                            return (s && s.src && s.src.startsWith('http')) ? s.src : '';
-                                        }"""
-                                    )
-                                    norm = _norm_http(vsrc)
+                                    ct = (resp.headers.get("content-type") or "").lower()
+                                except Exception:
+                                    ct = ""
+                                if "video/" in ct or _looks_media(u):
+                                    norm = _norm_http(u)
                                     if norm and norm not in captured_media:
                                         captured_media.append(norm)
-                                except Exception:
-                                    pass
-                                page.wait_for_timeout(250)
+                            except Exception:
+                                pass
 
-                            if captured_detail:
-                                if captured_hd:
-                                    captured_detail["direct_url"] = captured_hd
-                                if captured_detail.get("direct_url"):
-                                    return _build_ok(captured_detail)
-                                if captured_detail.get("no_video"):
-                                    return captured_detail
+                        page.on("response", on_response)
+                        remain_ms = int(max(3.0, min(8.0, deadline - time.monotonic())) * 1000)
+                        try:
+                            await page.goto(target_url, wait_until="domcontentloaded", timeout=remain_ms)
+                        except Exception as exc:
+                            log.info(
+                                "xianyu browser goto fail %s: %s",
+                                redact_url(target_url),
+                                redact_exception(exc),
+                            )
+                            continue
 
-                            if captured_media:
-                                try:
-                                    dom_title = (page.title() or "").replace(" - 闲鱼", "").strip()
-                                except Exception:
-                                    dom_title = ""
-                                return _build_ok(
-                                    {
-                                        "ok": True,
-                                        "title": dom_title or f"xianyu_{item_id}",
-                                        "thumbnail": None,
-                                        "extractor": NAME,
-                                        "extractor_key": "Xianyu",
-                                        "platform": platform_of(page_url, "Xianyu"),
-                                        "direct_url": captured_media[0],
-                                        "page_url": page_url,
-                                        "http_headers": {
-                                            "User-Agent": UA,
-                                            "Referer": "https://www.goofish.com/",
-                                        },
-                                    }
+                        wait_until = min(deadline, time.monotonic() + 5.0)
+                        while time.monotonic() < wait_until:
+                            if captured_hd and captured_detail and captured_detail.get("ok"):
+                                captured_detail["direct_url"] = captured_hd
+                                return _build_ok(captured_detail)
+                            if captured_detail and captured_detail.get("no_video"):
+                                return captured_detail
+                            if captured_detail and captured_detail.get("direct_url") and not captured_detail.get("_mts_vid"):
+                                return _build_ok(captured_detail)
+                            if target_auth_block and not captured_detail and not captured_media:
+                                # Stop early on Baxia/login gate — never attempt CAPTCHA bypass.
+                                break
+                            try:
+                                vsrc = await page.evaluate(
+                                    """() => {
+                                        const v = document.querySelector('video');
+                                        if (v && v.currentSrc && v.currentSrc.startsWith('http')) return v.currentSrc;
+                                        if (v && v.src && v.src.startsWith('http')) return v.src;
+                                        const s = document.querySelector('video source');
+                                        return (s && s.src && s.src.startsWith('http')) ? s.src : '';
+                                    }"""
                                 )
+                                norm = _norm_http(vsrc)
+                                if norm and norm not in captured_media:
+                                    captured_media.append(norm)
+                            except Exception:
+                                pass
+                            await page.wait_for_timeout(250)
+
+                        if captured_detail:
+                            if captured_hd:
+                                captured_detail["direct_url"] = captured_hd
+                            if captured_detail.get("direct_url"):
+                                return _build_ok(captured_detail)
+                            if captured_detail.get("no_video"):
+                                return captured_detail
+
+                        if captured_media:
+                            try:
+                                dom_title = (await page.title() or "").replace(" - 闲鱼", "").strip()
+                            except Exception:
+                                dom_title = ""
+                            return _build_ok(
+                                {
+                                    "ok": True,
+                                    "title": dom_title or f"xianyu_{item_id}",
+                                    "thumbnail": None,
+                                    "extractor": NAME,
+                                    "extractor_key": "Xianyu",
+                                    "platform": platform_of(page_url, "Xianyu"),
+                                    "direct_url": captured_media[0],
+                                    "page_url": page_url,
+                                    "http_headers": {
+                                        "User-Agent": UA,
+                                        "Referer": "https://www.goofish.com/",
+                                    },
+                                }
+                            )
+                    finally:
+                        try:
+                            await ctx.close()
                         finally:
-                            ctx.close()
-                finally:
-                    browser.close()
-        except Exception as exc:
-            log.info("xianyu browser fail: %s", redact_exception(exc))
-    finally:
-        _LOCK.release()
+                            if close_routes is not None:
+                                await close_routes()
+            finally:
+                await browser.close()
+    except Exception as exc:
+        log.info("xianyu browser fail: %s", redact_exception(exc))
 
     if saw_auth_block:
         return {
