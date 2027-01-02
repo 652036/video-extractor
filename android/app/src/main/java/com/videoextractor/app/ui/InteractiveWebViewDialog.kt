@@ -92,6 +92,7 @@ fun InteractiveWebViewDialog(
         WebViewRequestProxy.interactiveNonGetPolicyFor(initialUrl)
     }
     val observedHlsMediaPlaylistUrls = remember { LinkedHashSet<String>() }
+    val recordedVideoKeys = remember { GenerationVideoDeduplicator() }
     var coordinatorRef by remember { mutableStateOf<WebViewSessionCoordinator?>(null) }
     val latestTitleRef = remember { AtomicReference("内置浏览器嗅探") }
 
@@ -134,7 +135,8 @@ fun InteractiveWebViewDialog(
                 synchronized(observedHlsMediaPlaylistUrls) {
                     observedHlsMediaPlaylistUrls.clear()
                 }
-                coordinatorRef?.advanceGeneration()
+                val nextGeneration = coordinatorRef?.advanceGeneration()
+                recordedVideoKeys.reset(nextGeneration)
                 webViewRef?.reload()
             },
             onRetryExtract = { onDismiss(true) },
@@ -212,6 +214,7 @@ fun InteractiveWebViewDialog(
                                     ) return
                                     val clean = if (UrlUtils.isDouyin(initialUrl)) DouyinExtractor.dewatermark(rawUrl) else rawUrl
                                     if (!UrlUtils.isHttpsUrl(clean) || SniffHelper.checkWebViewUrlBlocked(clean) != null) return
+                                    if (!recordedVideoKeys.markIfNew(expectedGeneration, engineTag, clean)) return
                                     val resolvedTitle = (titleOverride ?: latestTitleRef.get())
                                         .trim()
                                         .ifBlank { "${platform}视频" }
@@ -324,7 +327,8 @@ fun InteractiveWebViewDialog(
                                     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                         super.onPageStarted(view, url, favicon)
                                         canGoBack = view?.canGoBack() == true
-                                        coordinator.advanceGeneration()
+                                        val nextGeneration = coordinator.advanceGeneration()
+                                        recordedVideoKeys.reset(nextGeneration)
                                         scopedBridge.onNavigationStarted()
                                         if (!UrlUtils.isHttpsUrl(url) || SniffHelper.checkWebViewUrlBlocked(url) != null) {
                                             view?.stopLoading()
@@ -473,6 +477,45 @@ fun InteractiveWebViewDialog(
 }
 
 private const val MAX_TRACKED_HLS_MEDIA_PLAYLIST_URLS = 128
+private const val MAX_TRACKED_VIDEO_KEYS = 512
+
+internal class GenerationVideoDeduplicator(
+    private val maxEntries: Int = MAX_TRACKED_VIDEO_KEYS,
+) {
+    private val lock = Any()
+    private var activeGeneration: Long = Long.MIN_VALUE
+    private val seen = LinkedHashSet<Pair<String, String>>()
+
+    fun markIfNew(generation: Long, engineTag: String, cleanUrl: String): Boolean {
+        val key = engineTag to cleanUrl
+        synchronized(lock) {
+            if (generation < activeGeneration) return false
+            if (generation > activeGeneration) {
+                activeGeneration = generation
+                seen.clear()
+            }
+            if (key in seen) return false
+            if (seen.size >= maxEntries) {
+                val oldest = seen.iterator()
+                if (oldest.hasNext()) {
+                    oldest.next()
+                    oldest.remove()
+                }
+            }
+            seen.add(key)
+            return true
+        }
+    }
+
+    fun reset(newGeneration: Long? = null) {
+        synchronized(lock) {
+            if (newGeneration != null && newGeneration > activeGeneration) {
+                activeGeneration = newGeneration
+            }
+            seen.clear()
+        }
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
