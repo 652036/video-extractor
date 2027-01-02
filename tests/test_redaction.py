@@ -271,45 +271,48 @@ def test_douyin_browser_logs_redacted_url_and_exception_type(monkeypatch, caplog
         def on(self, *_a, **_k):
             pass
 
-        def goto(self, target_url, **_k):
+        async def goto(self, target_url, **_k):
             raise RuntimeError(f"net::ERR_PROXY_CONNECTION_FAILED at {target_url} {CANARY_COOKIE_PATH}")
 
-        def title(self):
+        async def title(self):
             return ""
 
-        def content(self):
+        async def content(self):
             return ""
 
     class FakeContext:
-        def route(self, *_a, **_k):
+        async def route(self, *_a, **_k):
             pass
 
-        def add_init_script(self, *_a, **_k):
+        async def add_init_script(self, *_a, **_k):
             pass
 
-        def new_page(self):
+        async def new_page(self):
             return FakePage()
 
-        def close(self):
+        async def close(self):
             pass
 
     class FakeBrowser:
-        def new_context(self, **_k):
+        async def new_context(self, **_k):
             return FakeContext()
 
-        def close(self):
+        async def close(self):
             pass
 
     class FakePlaywright:
-        def __enter__(self):
-            return SimpleNamespace(chromium=SimpleNamespace(launch=lambda **_k: FakeBrowser()))
+        async def __aenter__(self):
+            async def launch(**_k):
+                return FakeBrowser()
 
-        def __exit__(self, *_a):
+            return SimpleNamespace(chromium=SimpleNamespace(launch=launch))
+
+        async def __aexit__(self, *_a):
             return False
 
-    import playwright.sync_api as pw_sync
+    import playwright.async_api as pw_async
 
-    monkeypatch.setattr(pw_sync, "sync_playwright", lambda: FakePlaywright())
+    monkeypatch.setattr(pw_async, "async_playwright", lambda: FakePlaywright())
     caplog.set_level(logging.INFO, logger="video_extractor")
 
     secret_url = f"https://user:pass@v.douyin.com/demo123?token={CANARY_TOKEN}"

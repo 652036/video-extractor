@@ -14,6 +14,7 @@ No user cookies, no VIP/DRM, no login.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import shutil
@@ -22,8 +23,16 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
+import anyio
+
 from ..config import MOBILE_UA, ROOT, UA
-from ..network import BlockedUrlError, configure_playwright_context, ensure_allowed_url, policy_client
+from ..network import (
+    BlockedUrlError,
+    configure_playwright_context_async,
+    ensure_allowed_url,
+    policy_async_client,
+    policy_client,
+)
 from ..media_content import media_kind
 from ..redaction import redact_exception, redact_url
 from ..urls import aweme_id_of, is_douyin
@@ -253,6 +262,135 @@ def _verify(url: str, page=None) -> bool:
     return False
 
 
+async def _verify_httpx_async(url: str, *, apply_cookies=None) -> bool:
+    try:
+        await anyio.to_thread.run_sync(ensure_allowed_url, url)
+        hooks = {"request": [apply_cookies]} if apply_cookies is not None else None
+        async with policy_async_client(
+            follow_redirects=True, max_redirects=_MAX_VERIFY_REDIRECTS,
+            timeout=8.0, headers=RANGE_HEADERS, event_hooks=hooks,
+        ) as client:
+            async with client.stream("GET", url) as resp:
+                buf = bytearray()
+                async for chunk in resp.aiter_bytes(2048):
+                    buf.extend(chunk)
+                    if len(buf) >= 2048:
+                        break
+                status = resp.status_code
+                ct = resp.headers.get("content-type") or ""
+        ok = _is_mp4(status, ct, bytes(buf[:2048]))
+        log.info(
+            "douyin-browser range status=%s ct=%s host=%s ok=%s",
+            status,
+            ct[:32],
+            urlparse(url).hostname,
+            ok,
+        )
+        return ok
+    except BlockedUrlError:
+        raise
+    except Exception as exc:
+        log.info("douyin-browser range fail host=%s err=%s", urlparse(url).hostname, redact_exception(exc))
+        return False
+
+
+async def _verify_page_async(page, url: str) -> bool:
+    # Keep verification on the pinned transport even when it needs browser cookies.
+    # Ask Playwright for only the cookies applicable to each particular redirect URL.
+    async def scoped_browser_cookies(request) -> None:
+        await anyio.to_thread.run_sync(ensure_allowed_url, str(request.url))
+        request.headers.pop("Cookie", None)
+        cookies = await page.context.cookies([str(request.url)])
+        if cookies:
+            request.headers["Cookie"] = "; ".join(f"{row['name']}={row['value']}" for row in cookies)
+
+    try:
+        return await _verify_httpx_async(url, apply_cookies=scoped_browser_cookies)
+    except BlockedUrlError:
+        return False
+
+
+async def _verify_async(url: str, page=None) -> bool:
+    try:
+        await anyio.to_thread.run_sync(ensure_allowed_url, url)
+        if await _verify_httpx_async(url):
+            return True
+    except BlockedUrlError:
+        return False
+    if page is not None:
+        return await _verify_page_async(page, url)
+    return False
+
+
+async def _collect_perf_async(page) -> list[str]:
+    try:
+        names = await page.evaluate(
+            """() => performance.getEntriesByType('resource').map(e => e.name || '')"""
+        )
+    except Exception:
+        return []
+    return [n for n in (names or []) if isinstance(n, str) and _looks_video(n)]
+
+
+async def _nudge_play_async(page) -> None:
+    try:
+        await page.evaluate(
+            """() => {
+                document.querySelectorAll('video').forEach(v => {
+                    try {
+                        v.muted = true;
+                        v.defaultMuted = true;
+                        v.volume = 0;
+                        const p = v.play();
+                        if (p && p.catch) p.catch(() => {});
+                    } catch (e) {}
+                });
+            }"""
+        )
+    except Exception:
+        pass
+
+
+async def _harvest_html_play_async(page) -> tuple[list[str], str | None, str | None]:
+    try:
+        html = await page.content() or ""
+    except Exception:
+        return [], None, None
+    try:
+        from .sharepage import _dewatermark, _parse_douyin_html
+
+        parsed = _parse_douyin_html(page.url or "", html)
+    except Exception:
+        return [], None, None
+    if not parsed:
+        return [], None, None
+    title = parsed.get("title")
+    thumb = parsed.get("thumbnail")
+    direct = parsed.get("direct_url")
+    if not direct:
+        return [], title, thumb
+    direct = _dewatermark(direct)
+    return [direct], title, thumb
+
+
+async def _title_of_async(page) -> str:
+    try:
+        title = await page.evaluate(
+            """() => {
+                const og = document.querySelector('meta[property="og:title"]');
+                if (og && og.content) return og.content;
+                return document.title || '';
+            }"""
+        )
+    except Exception:
+        title = ""
+    title = (title or "").strip()
+    for suffix in (" - 抖音", " - Douyin", "_抖音"):
+        if title.endswith(suffix):
+            title = title[: -len(suffix)].strip()
+    return title or "douyin"
+
+
 def _collect_perf(page) -> list[str]:
     try:
         names = page.evaluate(
@@ -344,7 +482,7 @@ class DouyinBrowserEngine:
 
     def available(self) -> bool:
         try:
-            from playwright.sync_api import sync_playwright  # noqa: F401
+            from playwright.async_api import async_playwright  # noqa: F401
         except Exception:
             return False
         return _browser_installed()
@@ -404,8 +542,34 @@ def _launch_browser(p):
             raise
 
 
+async def _launch_browser_async(p):
+    no_sandbox = _chrome_no_sandbox_enabled()
+    args = _chrome_launch_args()
+    sandbox = not no_sandbox
+    try:
+        return await p.chromium.launch(channel="chrome", headless=True, args=args, chromium_sandbox=sandbox)
+    except Exception as exc:
+        log.info("douyin-browser chrome channel failed: %s; trying bundled chromium", redact_exception(exc))
+        try:
+            return await p.chromium.launch(headless=True, args=args, chromium_sandbox=sandbox)
+        except Exception as fallback_exc:
+            if not no_sandbox:
+                log.warning(
+                    "Chromium sandboxed launch failed (%s). If running in an unprivileged container "
+                    "without user namespaces or setuid sandbox support, set %s=1 to explicitly opt in "
+                    "to --no-sandbox.",
+                    redact_exception(fallback_exc),
+                    CHROME_NO_SANDBOX_ENV,
+                )
+            raise
+
+
 def _extract_locked(url: str) -> dict:
-    from playwright.sync_api import sync_playwright
+    return asyncio.run(_extract_locked_async(url))
+
+
+async def _extract_locked_async(url: str) -> dict:
+    from playwright.async_api import async_playwright
 
     aid = aweme_id_of(url)
     target = _share_url(url)
@@ -451,33 +615,33 @@ def _extract_locked(url: str) -> dict:
         page.on("request", on_request)
         page.on("response", on_response)
 
-    def try_candidates(page) -> dict | None:
+    async def try_candidates(page) -> dict | None:
         nonlocal title
         for cand in sorted(candidates, key=_rank):
             if cand in failed_verify:
                 continue
-            if _verify(cand, page):
-                title = title if title and title != "douyin" else _title_of(page)
+            if await _verify_async(cand, page):
+                title = title if title and title != "douyin" else await _title_of_async(page)
                 log.info("douyin-browser ok host=%s title=%s", urlparse(cand).hostname, (title or "")[:40])
                 return _ok(url, title=title, direct=cand, page=page.url or page_url, thumb=thumb)
             failed_verify.add(cand)
         return None
 
-    def check_html(page) -> dict | None:
+    async def check_html(page) -> dict | None:
         nonlocal title, thumb
-        extras, html_title, html_thumb = _harvest_html_play(page)
+        extras, html_title, html_thumb = await _harvest_html_play_async(page)
         if html_title:
             title = html_title
         if html_thumb:
             thumb = html_thumb
         for extra in extras:
             try:
-                ensure_allowed_url(extra)
+                await anyio.to_thread.run_sync(ensure_allowed_url, extra)
             except BlockedUrlError:
                 failed_verify.add(extra)
                 continue
             add(extra)
-            if extra not in failed_verify and _verify(extra, page):
+            if extra not in failed_verify and await _verify_async(extra, page):
                 log.info("douyin-browser html-play ok host=%s", urlparse(extra).hostname)
                 return _ok(url, title=title, direct=extra, page=page.url or page_url, thumb=thumb)
             failed_verify.add(extra)
@@ -485,12 +649,12 @@ def _extract_locked(url: str) -> dict:
 
     last_err = "未捕获到视频地址"
     try:
-        with sync_playwright() as p:
-            browser = _launch_browser(p)
+        async with async_playwright() as p:
+            browser = await _launch_browser_async(p)
             try:
                 # 1) Mobile share flow first: www.douyin.com/video/{id} passes WAF and redirects
                 # to m.douyin.com/share/video/{id} whose SSR HTML immediately embeds play_addr.
-                mobile = browser.new_context(
+                mobile = await browser.new_context(
                     locale="zh-CN",
                     timezone_id="Asia/Shanghai",
                     viewport={"width": 390, "height": 844},
@@ -500,12 +664,13 @@ def _extract_locked(url: str) -> dict:
                     service_workers="block",
                     extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
                 )
+                close_mobile_routes = None
                 try:
-                    configure_playwright_context(mobile)
-                    mobile.add_init_script(
+                    close_mobile_routes = await configure_playwright_context_async(mobile)
+                    await mobile.add_init_script(
                         "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                     )
-                    mpage = mobile.new_page()
+                    mpage = await mobile.new_page()
                     attach(mpage)
                     mobile_targets = []
                     if aid:
@@ -515,7 +680,7 @@ def _extract_locked(url: str) -> dict:
                         if time.monotonic() >= deadline - 1.5:
                             break
                         try:
-                            mpage.goto(
+                            await mpage.goto(
                                 mt,
                                 wait_until="domcontentloaded",
                                 timeout=int(max(3.0, min(10.0, deadline - time.monotonic())) * 1000),
@@ -531,10 +696,10 @@ def _extract_locked(url: str) -> dict:
                         reloaded_share = False
                         mobile_until = min(deadline, time.monotonic() + 5.0)
                         while time.monotonic() < mobile_until:
-                            t = _title_of(mpage)
+                            t = await _title_of_async(mpage)
                             if t and t != "douyin":
                                 title = t
-                            hit = check_html(mpage)
+                            hit = await check_html(mpage)
                             if hit:
                                 return hit
                             if (
@@ -543,7 +708,7 @@ def _extract_locked(url: str) -> dict:
                                 and (deadline - time.monotonic()) > 2.5
                             ):
                                 try:
-                                    has_router_only = mpage.evaluate(
+                                    has_router_only = await mpage.evaluate(
                                         """() => {
                                             const rd = window._ROUTER_DATA && window._ROUTER_DATA.loaderData;
                                             if (!rd) return false;
@@ -555,7 +720,7 @@ def _extract_locked(url: str) -> dict:
                                 if has_router_only:
                                     reloaded_share = True
                                     try:
-                                        mpage.reload(
+                                        await mpage.reload(
                                             wait_until="domcontentloaded",
                                             timeout=int(max(3.0, min(8.0, deadline - time.monotonic())) * 1000),
                                         )
@@ -563,18 +728,22 @@ def _extract_locked(url: str) -> dict:
                                         continue
                                     except Exception:
                                         pass
-                            for name in _collect_perf(mpage):
+                            for name in await _collect_perf_async(mpage):
                                 add(name)
-                            hit = try_candidates(mpage)
+                            hit = await try_candidates(mpage)
                             if hit:
                                 return hit
-                            mpage.wait_for_timeout(250)
+                            await mpage.wait_for_timeout(250)
                 finally:
-                    mobile.close()
+                    try:
+                        await mobile.close()
+                    finally:
+                        if close_mobile_routes is not None:
+                            await close_mobile_routes()
 
                 # 2) Desktop fallback: iesdouyin trailing-slash -> www.douyin.com/video.
                 if time.monotonic() < deadline - 2.0:
-                    desktop = browser.new_context(
+                    desktop = await browser.new_context(
                         locale="zh-CN",
                         timezone_id="Asia/Shanghai",
                         viewport={"width": 1280, "height": 800},
@@ -582,41 +751,46 @@ def _extract_locked(url: str) -> dict:
                         service_workers="block",
                         extra_http_headers={"Accept-Language": "zh-CN,zh;q=0.9"},
                     )
+                    close_desktop_routes = None
                     try:
-                        configure_playwright_context(desktop)
-                        desktop.add_init_script(
+                        close_desktop_routes = await configure_playwright_context_async(desktop)
+                        await desktop.add_init_script(
                             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                         )
-                        dpage = desktop.new_page()
+                        dpage = await desktop.new_page()
                         attach(dpage)
                         remain_ms = int(max(3.0, min(10.0, deadline - time.monotonic())) * 1000)
-                        dpage.goto(target, wait_until="domcontentloaded", timeout=remain_ms)
+                        await dpage.goto(target, wait_until="domcontentloaded", timeout=remain_ms)
                         try:
-                            dpage.wait_for_url("**/*douyin.com/video/**", timeout=4000)
+                            await dpage.wait_for_url("**/*douyin.com/video/**", timeout=4000)
                         except Exception:
                             pass
                         page_url = dpage.url or target
-                        t = _title_of(dpage)
+                        t = await _title_of_async(dpage)
                         if t and t != "douyin":
                             title = t
                         # Login QR may appear. Do not click, dismiss, or fill it.
                         desktop_until = min(deadline, time.monotonic() + 6.0)
                         while time.monotonic() < desktop_until:
-                            _nudge_play(dpage)
-                            for name in _collect_perf(dpage):
+                            await _nudge_play_async(dpage)
+                            for name in await _collect_perf_async(dpage):
                                 add(name)
-                            hit = check_html(dpage)
+                            hit = await check_html(dpage)
                             if hit:
                                 return hit
-                            hit = try_candidates(dpage)
+                            hit = await try_candidates(dpage)
                             if hit:
                                 return hit
-                            dpage.wait_for_timeout(300)
+                            await dpage.wait_for_timeout(300)
                     finally:
-                        desktop.close()
+                        try:
+                            await desktop.close()
+                        finally:
+                            if close_desktop_routes is not None:
+                                await close_desktop_routes()
                 last_err = f"超时未拿到可播放地址（候选 {len(candidates)}）"
             finally:
-                browser.close()
+                await browser.close()
     except Exception as exc:
         last_err = redact_exception(exc)
         log.info("douyin-browser fail: %s", last_err)
@@ -624,6 +798,6 @@ def _extract_locked(url: str) -> dict:
     for cand in sorted(candidates, key=_rank):
         if cand in failed_verify:
             continue
-        if _verify(cand):
+        if await _verify_async(cand):
             return _ok(url, title=title, direct=cand, page=page_url, thumb=thumb)
     return {"ok": False, "error": last_err}
