@@ -51,7 +51,7 @@ from .download import DownloadLimitExceeded, DownloadTimedOut, cleanup_job_artif
 from .engines.ytdlp import YtDlpEngine
 from .extract import engines_status, extract_media, normalize_input
 from .jobs import STORE, JobStore
-from .network import async_blocked_result_url, ensure_allowed_url
+from .network import async_blocked_result_url, ensure_allowed_url_static
 from .preview import ManagedStreamingResponse, _open_upstream, stream_local_file
 from .preview import close_client as close_preview_client, router as preview_router
 from .redaction import redact_exception, redact_text
@@ -946,7 +946,7 @@ async def preview_audio(request: Request, job: str = Query(..., min_length=8, ma
         )
         if not opts.configured():
             opts = await anyio.to_thread.run_sync(current)
-        await anyio.to_thread.run_sync(ensure_allowed_url, item.direct_url)
+        ensure_allowed_url_static(item.direct_url)
         headers = audio._dl_headers(item.direct_url, item.page_url, extra.get("http_headers"))
         raw_range = request.headers.get("range")
         if raw_range:
