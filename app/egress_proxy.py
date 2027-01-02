@@ -10,6 +10,7 @@ import secrets
 import selectors
 import socket
 import threading
+import time
 from typing import Mapping
 from urllib.parse import urlsplit
 
@@ -19,6 +20,8 @@ _MAX_HEADER_BYTES = 64 * 1024
 _RELAY_CHUNK_BYTES = 64 * 1024
 _DEFAULT_CONNECT_TIMEOUT = 15.0
 _DEFAULT_IDLE_TIMEOUT = 60.0
+_DEFAULT_MAX_CLIENT_THREADS = 64
+_DEFAULT_DRAIN_TIMEOUT = 0.1
 
 _STRIPPED_PROXY_ENV_KEYS = frozenset(
     {
@@ -109,7 +112,12 @@ def _connect_pinned_ip(ips: list[str], port: int, timeout: float) -> socket.sock
     raise OSError("No validated IP addresses available")
 
 
-def _relay_bidirectional(client_sock: socket.socket, upstream_sock: socket.socket, idle_timeout: float) -> None:
+def _relay_bidirectional(
+    client_sock: socket.socket,
+    upstream_sock: socket.socket,
+    idle_timeout: float,
+    wakeup_sock: socket.socket | None = None,
+) -> None:
     """Relay bytes between client and upstream sockets until both sides finish."""
     sel = selectors.DefaultSelector()
     try:
@@ -117,11 +125,19 @@ def _relay_bidirectional(client_sock: socket.socket, upstream_sock: socket.socke
         upstream_sock.setblocking(False)
         sel.register(client_sock, selectors.EVENT_READ, upstream_sock)
         sel.register(upstream_sock, selectors.EVENT_READ, client_sock)
-        while sel.get_map():
+        if wakeup_sock is not None:
+            try:
+                wakeup_sock.setblocking(False)
+                sel.register(wakeup_sock, selectors.EVENT_READ, None)
+            except (OSError, ValueError):
+                return
+        while any(key.data is not None for key in sel.get_map().values()):
             events = sel.select(timeout=idle_timeout)
             if not events:
                 break
             for key, _ in events:
+                if key.data is None:
+                    return
                 src: socket.socket = key.fileobj  # type: ignore[assignment]
                 dst: socket.socket = key.data
                 try:
@@ -131,6 +147,12 @@ def _relay_bidirectional(client_sock: socket.socket, upstream_sock: socket.socke
                 except OSError:
                     data = b""
                 if not data:
+                    if src is client_sock:
+                        try:
+                            upstream_sock.close()
+                        except OSError:
+                            pass
+                        return
                     try:
                         sel.unregister(src)
                     except (KeyError, ValueError):
@@ -159,9 +181,13 @@ class ValidatingEgressProxy:
         *,
         connect_timeout: float = _DEFAULT_CONNECT_TIMEOUT,
         idle_timeout: float = _DEFAULT_IDLE_TIMEOUT,
+        max_client_threads: int = _DEFAULT_MAX_CLIENT_THREADS,
     ) -> None:
+        if max_client_threads < 1:
+            raise ValueError("max_client_threads must be positive")
         self._connect_timeout = connect_timeout
         self._idle_timeout = idle_timeout
+        self._max_client_threads = max_client_threads
         self.username = "veproxy"
         self.password = secrets.token_urlsafe(24)
         self._expected_auth = base64.b64encode(
@@ -175,6 +201,11 @@ class ValidatingEgressProxy:
         self.proxy_url = f"http://{self.username}:{self.password}@{self.host}:{self.port}"
 
         self._closed = threading.Event()
+        self._wakeup_r, self._wakeup_w = socket.socketpair()
+        self._wakeup_r.setblocking(False)
+        self._state_lock = threading.Lock()
+        self._active_handlers: dict[threading.Thread, set[socket.socket]] = {}
+        self._exiting_threads: set[threading.Thread] = set()
         self._accept_thread = threading.Thread(
             target=self._accept_loop,
             name=f"egress-proxy-{self.port}",
@@ -188,6 +219,56 @@ class ValidatingEgressProxy:
     def __exit__(self, *args) -> None:
         self.close()
 
+    def _prune_exiting_threads_locked(self) -> None:
+        dead = [thread for thread in self._exiting_threads if not thread.is_alive()]
+        for thread in dead:
+            self._exiting_threads.discard(thread)
+
+    def _register_socket(self, sock: socket.socket) -> bool:
+        current = threading.current_thread()
+        with self._state_lock:
+            if self._closed.is_set():
+                return False
+            sockets = self._active_handlers.get(current)
+            if sockets is not None:
+                sockets.add(sock)
+            return True
+
+    def _unregister_socket(self, sock: socket.socket) -> None:
+        current = threading.current_thread()
+        with self._state_lock:
+            sockets = self._active_handlers.get(current)
+            if sockets is not None:
+                sockets.discard(sock)
+
+    def drain_client_threads(self, timeout: float = _DEFAULT_DRAIN_TIMEOUT) -> bool:
+        """Wait up to *timeout* seconds for tracked client handler threads to exit.
+
+        Does not force-close active sockets so genuinely leaked connections remain
+        detectable by thread audits.
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        current = threading.current_thread()
+        while True:
+            with self._state_lock:
+                self._prune_exiting_threads_locked()
+                pending = [
+                    thread
+                    for thread in (*self._active_handlers, *self._exiting_threads)
+                    if thread is not current and thread.is_alive()
+                ]
+            if not pending:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            for thread in pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                if thread.ident is not None:
+                    thread.join(timeout=remaining)
+
     def close(self) -> None:
         if self._closed.is_set():
             return
@@ -196,8 +277,43 @@ class ValidatingEgressProxy:
             self._server_sock.close()
         except OSError:
             pass
+        try:
+            self._wakeup_w.close()
+        except OSError:
+            pass
         if self._accept_thread.is_alive() and threading.current_thread() is not self._accept_thread:
             self._accept_thread.join(timeout=1.0)
+        current = threading.current_thread()
+        with self._state_lock:
+            self._prune_exiting_threads_locked()
+            sockets = [sock for sock_set in self._active_handlers.values() for sock in sock_set]
+            threads = [
+                thread
+                for thread in (*self._active_handlers, *self._exiting_threads)
+                if thread is not current
+            ]
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        deadline = time.monotonic() + 1.0
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if thread.ident is not None and thread.is_alive():
+                thread.join(timeout=remaining)
+        try:
+            self._wakeup_r.close()
+        except OSError:
+            pass
+        with self._state_lock:
+            self._prune_exiting_threads_locked()
 
     def _accept_loop(self) -> None:
         while not self._closed.is_set():
@@ -210,7 +326,33 @@ class ValidatingEgressProxy:
                 args=(client_sock,),
                 daemon=True,
             )
-            worker.start()
+            reject_reason: str | None = None
+            with self._state_lock:
+                self._prune_exiting_threads_locked()
+                if self._closed.is_set():
+                    reject_reason = "closed"
+                elif len(self._active_handlers) >= self._max_client_threads:
+                    reject_reason = "limit"
+                else:
+                    self._active_handlers[worker] = {client_sock}
+                    try:
+                        worker.start()
+                    except Exception:
+                        self._active_handlers.pop(worker, None)
+                        reject_reason = "start_failed"
+            if reject_reason is not None:
+                if reject_reason == "limit":
+                    try:
+                        client_sock.settimeout(0.5)
+                    except OSError:
+                        pass
+                    _send_http_error(client_sock, 503, "Service Unavailable", "Too many proxy connections")
+                try:
+                    client_sock.close()
+                except OSError:
+                    pass
+                if reject_reason == "closed":
+                    break
 
     def _check_proxy_auth(self, headers: list[tuple[str, str]]) -> bool:
         for name, value in headers:
@@ -293,6 +435,11 @@ class ValidatingEgressProxy:
                 client_sock.close()
             except OSError:
                 pass
+            current = threading.current_thread()
+            with self._state_lock:
+                self._active_handlers.pop(current, None)
+                self._exiting_threads.add(current)
+                self._prune_exiting_threads_locked()
 
     def _handle_connect(self, client_sock: socket.socket, target: str, leftover: bytes = b"") -> None:
         parsed = _parse_connect_authority(target)
@@ -310,17 +457,20 @@ class ValidatingEgressProxy:
         sent_established = False
         try:
             upstream_sock = _connect_pinned_ip(ips, port, timeout=self._connect_timeout)
+            if not self._register_socket(upstream_sock):
+                return
             sent_established = True
             client_sock.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             if leftover:
                 upstream_sock.settimeout(self._idle_timeout)
                 upstream_sock.sendall(leftover)
-            _relay_bidirectional(client_sock, upstream_sock, self._idle_timeout)
+            _relay_bidirectional(client_sock, upstream_sock, self._idle_timeout, wakeup_sock=self._wakeup_r)
         except OSError as exc:
             if not sent_established:
                 _send_http_error(client_sock, 502, "Bad Gateway", str(exc))
         finally:
             if upstream_sock is not None:
+                self._unregister_socket(upstream_sock)
                 try:
                     upstream_sock.close()
                 except OSError:
@@ -401,6 +551,8 @@ class ValidatingEgressProxy:
         sent_any = False
         try:
             upstream_sock = _connect_pinned_ip(ips, port, timeout=self._connect_timeout)
+            if not self._register_socket(upstream_sock):
+                return
             upstream_sock.settimeout(self._idle_timeout)
 
             req_lines = [f"{method} {origin_path} {version}"]
@@ -424,6 +576,7 @@ class ValidatingEgressProxy:
                 _send_http_error(client_sock, 502, "Bad Gateway", str(exc))
         finally:
             if upstream_sock is not None:
+                self._unregister_socket(upstream_sock)
                 try:
                     upstream_sock.close()
                 except OSError:
@@ -527,6 +680,15 @@ def known_background_threads() -> tuple[threading.Thread, ...]:
     if not accept_thread.is_alive():
         return ()
     return (accept_thread,)
+
+
+def drain_egress_proxy_threads(timeout: float = _DEFAULT_DRAIN_TIMEOUT) -> bool:
+    """Wait briefly for tracked client handler threads on the singleton proxy to exit."""
+    with _PROXY_SINGLETON_LOCK:
+        proxy = _PROXY_SINGLETON
+    if proxy is None or proxy._closed.is_set():
+        return True
+    return proxy.drain_client_threads(timeout=timeout)
 
 
 def _shutdown_egress_proxy() -> None:

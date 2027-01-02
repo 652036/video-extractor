@@ -105,6 +105,15 @@ class SlidingWindowRateLimiter:
             return True
 
 
+def _drain_egress_proxy_threads() -> None:
+    """Wait briefly for closing egress proxy handler threads before auditing worker threads."""
+    egress_mod = sys.modules.get(f"{__package__}.egress_proxy" if __package__ else "egress_proxy")
+    if egress_mod is not None:
+        drain = getattr(egress_mod, "drain_egress_proxy_threads", None)
+        if callable(drain):
+            drain()
+
+
 def _has_unexpected_threads() -> bool:
     """Return True if any live thread exists outside main and allowlisted background threads."""
     allowed: list[threading.Thread] = [threading.main_thread()]
@@ -143,11 +152,13 @@ def _worker_loop(conn) -> None:
 
                     with cookie_scope(cookie_opts):
                         result = fn(*args, **kwargs)
+                _drain_egress_proxy_threads()
                 dirty = _has_unexpected_threads()
                 conn.send(("result", result, dirty))
                 if dirty:
                     break
             except BaseException as exc:
+                _drain_egress_proxy_threads()
                 dirty = _has_unexpected_threads() or isinstance(exc, (KeyboardInterrupt, SystemExit))
                 try:
                     from .redaction import redact_text

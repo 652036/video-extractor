@@ -115,6 +115,83 @@ def _egress_proxy_with_lingering_client_thread():
     return os.getpid()
 
 
+def _egress_proxy_clean_connect(upstream_port: int):
+    import base64
+    from app import egress_proxy
+
+    proxy = get_egress_proxy()
+    orig_validate = egress_proxy.validate_and_resolve_url
+    orig_connect = egress_proxy._connect_pinned_ip
+    egress_proxy.validate_and_resolve_url = lambda url, require_resolution=True: ["93.184.216.34"]
+    egress_proxy._connect_pinned_ip = lambda ips, port, timeout: socket.create_connection(
+        ("127.0.0.1", upstream_port), timeout=timeout
+    )
+    try:
+        tok = base64.b64encode(f"{proxy.username}:{proxy.password}".encode("utf-8")).decode("ascii")
+        with socket.create_connection((proxy.host, proxy.port), timeout=5.0) as sock:
+            sock.settimeout(5.0)
+            sock.sendall(
+                (
+                    "CONNECT public.example:443 HTTP/1.1\r\n"
+                    "Host: public.example:443\r\n"
+                    f"Proxy-Authorization: Basic {tok}\r\n\r\n"
+                ).encode("ascii")
+            )
+            buf = bytearray()
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    raise RuntimeError("proxy closed before CONNECT 200")
+                buf.extend(chunk)
+            if not bytes(buf).startswith(b"HTTP/1.1 200 "):
+                raise RuntimeError(f"unexpected CONNECT response: {bytes(buf[:64])!r}")
+            sock.sendall(b"PING")
+            reply = bytearray()
+            while len(reply) < 4:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                reply.extend(chunk)
+        return os.getpid(), proxy.port, bytes(reply)
+    finally:
+        egress_proxy.validate_and_resolve_url = orig_validate
+        egress_proxy._connect_pinned_ip = orig_connect
+
+
+def _egress_proxy_clean_http(upstream_port: int):
+    import base64
+    from app import egress_proxy
+
+    proxy = get_egress_proxy()
+    orig_validate = egress_proxy.validate_and_resolve_url
+    orig_connect = egress_proxy._connect_pinned_ip
+    egress_proxy.validate_and_resolve_url = lambda url, require_resolution=True: ["93.184.216.34"]
+    egress_proxy._connect_pinned_ip = lambda ips, port, timeout: socket.create_connection(
+        ("127.0.0.1", upstream_port), timeout=timeout
+    )
+    try:
+        tok = base64.b64encode(f"{proxy.username}:{proxy.password}".encode("utf-8")).decode("ascii")
+        with socket.create_connection((proxy.host, proxy.port), timeout=5.0) as sock:
+            sock.settimeout(5.0)
+            sock.sendall(
+                (
+                    "GET http://public.example/ping HTTP/1.1\r\n"
+                    "Host: public.example\r\n"
+                    f"Proxy-Authorization: Basic {tok}\r\n\r\n"
+                ).encode("ascii")
+            )
+            chunks = []
+            while True:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+        return os.getpid(), proxy.port, b"".join(chunks)
+    finally:
+        egress_proxy.validate_and_resolve_url = orig_validate
+        egress_proxy._connect_pinned_ip = orig_connect
+
+
 @pytest.mark.parametrize("value", [{"ok": True}, None, False])
 def test_spawn_preserves_result_after_ready_and_pipe_close(value):
     worker = ProcessWork(1)
@@ -336,6 +413,126 @@ def test_known_background_threads_reflects_egress_proxy_lifecycle(monkeypatch):
         proxy.close()
 
     assert known_background_threads() == ()
+
+
+@pytest.mark.parametrize("upstream_fin_delay", [0.0, 0.03], ids=["0ms-fin", "30ms-fin"])
+def test_warm_worker_reuses_pid_across_clean_proxied_connect_requests(upstream_fin_delay):
+    stop = threading.Event()
+    upstream_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    upstream_srv.bind(("127.0.0.1", 0))
+    upstream_srv.listen(16)
+    upstream_srv.settimeout(0.2)
+    upstream_port = upstream_srv.getsockname()[1]
+
+    def serve_connect_upstream():
+        while not stop.is_set():
+            try:
+                conn, _ = upstream_srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                with conn:
+                    conn.settimeout(2.0)
+                    data = conn.recv(4096)
+                    if data == b"PING":
+                        conn.sendall(b"PONG")
+                    if upstream_fin_delay > 0:
+                        time.sleep(upstream_fin_delay)
+            except OSError:
+                pass
+
+    server_thread = threading.Thread(target=serve_connect_upstream, daemon=True)
+    server_thread.start()
+
+    worker = ProcessWork(1)
+    existing_children = {child.pid for child in multiprocessing.active_children()}
+
+    async def scenario():
+        try:
+            seen: list[tuple[int, int]] = []
+            for _ in range(5):
+                pid, port, reply = await worker.run(_egress_proxy_clean_connect, upstream_port, timeout=10)
+                assert reply == b"PONG"
+                assert pid != os.getpid()
+                assert len(worker._idle) == 1
+                assert worker._limiter.active == 0
+                seen.append((pid, port))
+            assert len(set(seen)) == 1
+        finally:
+            await worker.close()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        stop.set()
+        upstream_srv.close()
+        server_thread.join(timeout=2.0)
+
+    assert worker._limiter.active == 0
+    assert {child.pid for child in multiprocessing.active_children()} <= existing_children
+
+
+def test_warm_worker_reuses_pid_across_clean_proxied_http_requests():
+    stop = threading.Event()
+    upstream_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    upstream_srv.bind(("127.0.0.1", 0))
+    upstream_srv.listen(16)
+    upstream_srv.settimeout(0.2)
+    upstream_port = upstream_srv.getsockname()[1]
+
+    def serve_http_upstream():
+        while not stop.is_set():
+            try:
+                conn, _ = upstream_srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                with conn:
+                    conn.settimeout(2.0)
+                    buf = bytearray()
+                    while b"\r\n\r\n" not in buf:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+            except OSError:
+                pass
+
+    server_thread = threading.Thread(target=serve_http_upstream, daemon=True)
+    server_thread.start()
+
+    worker = ProcessWork(1)
+    existing_children = {child.pid for child in multiprocessing.active_children()}
+
+    async def scenario():
+        try:
+            seen: list[tuple[int, int]] = []
+            for _ in range(5):
+                pid, port, resp = await worker.run(_egress_proxy_clean_http, upstream_port, timeout=10)
+                assert resp.startswith(b"HTTP/1.1 200 OK\r\n")
+                assert resp.endswith(b"\r\n\r\nOK")
+                assert pid != os.getpid()
+                assert len(worker._idle) == 1
+                assert worker._limiter.active == 0
+                seen.append((pid, port))
+            assert len(set(seen)) == 1
+        finally:
+            await worker.close()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        stop.set()
+        upstream_srv.close()
+        server_thread.join(timeout=2.0)
+
+    assert worker._limiter.active == 0
+    assert {child.pid for child in multiprocessing.active_children()} <= existing_children
 
 
 def test_warm_worker_isolates_cookie_scope_across_calls(tmp_path):
