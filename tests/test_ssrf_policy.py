@@ -1610,6 +1610,122 @@ def test_egress_proxy_connect_leftover_and_http_parser_edge_cases(monkeypatch):
             t_chunk.join(timeout=2.0)
 
 
+def test_egress_proxy_close_closes_tracked_sockets_and_joins_handlers(monkeypatch):
+    import base64
+    import threading
+    from app import egress_proxy
+    from app.egress_proxy import ValidatingEgressProxy
+
+    orig_create_connection = socket.create_connection
+    upstream_connected = threading.Event()
+    release_upstream = threading.Event()
+    upstream_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    upstream_srv.bind(("127.0.0.1", 0))
+    upstream_srv.listen(4)
+    upstream_port = upstream_srv.getsockname()[1]
+
+    def serve_hold_open():
+        try:
+            conn, _ = upstream_srv.accept()
+            with conn:
+                upstream_connected.set()
+                release_upstream.wait(timeout=5.0)
+        except OSError:
+            pass
+
+    t_up = threading.Thread(target=serve_hold_open, daemon=True)
+    t_up.start()
+
+    monkeypatch.setattr(egress_proxy, "validate_and_resolve_url", lambda url, require_resolution=True: ["93.184.216.34"])
+    monkeypatch.setattr(
+        egress_proxy,
+        "_connect_pinned_ip",
+        lambda ips, port, timeout: orig_create_connection(("127.0.0.1", upstream_port), timeout=timeout),
+    )
+
+    proxy = ValidatingEgressProxy()
+    client_sock: socket.socket | None = None
+    try:
+        tok = base64.b64encode(f"{proxy.username}:{proxy.password}".encode()).decode("ascii")
+        client_sock = orig_create_connection((proxy.host, proxy.port), timeout=5.0)
+        client_sock.settimeout(5.0)
+        client_sock.sendall(
+            (
+                "CONNECT public.example:443 HTTP/1.1\r\n"
+                "Host: public.example:443\r\n"
+                f"Proxy-Authorization: Basic {tok}\r\n\r\n"
+            ).encode("ascii")
+        )
+        assert upstream_connected.wait(timeout=2.0)
+        established = client_sock.recv(4096)
+        assert established.startswith(b"HTTP/1.1 200 ")
+
+        with proxy._state_lock:
+            assert len(proxy._active_handlers) == 1
+            handler_thread, tracked_sockets = next(iter(proxy._active_handlers.items()))
+            tracked_sockets_snapshot = list(tracked_sockets)
+        assert handler_thread.is_alive()
+        assert len(tracked_sockets_snapshot) == 2
+
+        # Post-task drain must not force-close genuinely open connections.
+        assert proxy.drain_client_threads(timeout=0.02) is False
+        assert handler_thread.is_alive()
+
+        # close() must close all tracked sockets and join handler threads cleanly.
+        proxy.close()
+        assert not handler_thread.is_alive()
+        assert all(sock.fileno() == -1 for sock in tracked_sockets_snapshot)
+        with proxy._state_lock:
+            assert not proxy._active_handlers
+            assert not proxy._exiting_threads
+    finally:
+        release_upstream.set()
+        if client_sock is not None:
+            client_sock.close()
+        proxy.close()
+        upstream_srv.close()
+        t_up.join(timeout=2.0)
+
+
+def test_egress_proxy_enforces_max_client_threads_cap():
+    from app.egress_proxy import ValidatingEgressProxy
+
+    orig_create_connection = socket.create_connection
+    open_clients: list[socket.socket] = []
+    with ValidatingEgressProxy(max_client_threads=2) as proxy:
+        try:
+            for _ in range(2):
+                sock = orig_create_connection((proxy.host, proxy.port), timeout=5.0)
+                sock.sendall(b"GET http://example.com/ HTTP/1.1\r\n")
+                open_clients.append(sock)
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with proxy._state_lock:
+                    if len(proxy._active_handlers) == 2:
+                        break
+                time.sleep(0.01)
+            with proxy._state_lock:
+                assert len(proxy._active_handlers) == 2
+
+            with orig_create_connection((proxy.host, proxy.port), timeout=5.0) as extra:
+                extra.settimeout(2.0)
+                chunks = []
+                while True:
+                    data = extra.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+            resp = b"".join(chunks)
+            assert resp.startswith(b"HTTP/1.1 503 ")
+            with proxy._state_lock:
+                assert len(proxy._active_handlers) == 2
+        finally:
+            for sock in open_clients:
+                sock.close()
+        assert proxy.drain_client_threads(timeout=2.0) is True
+
+
 @pytest.mark.usefixtures("mock_public_dns")
 def test_ytdlp_fail_closed_handler_wiring_and_4xx_5xx_client_cleanup(monkeypatch):
     from app.engines import ytdlp as ytdlp_mod
