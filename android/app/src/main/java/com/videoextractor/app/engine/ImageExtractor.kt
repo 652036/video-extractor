@@ -42,7 +42,7 @@ internal object ImageExtractor {
         !UrlUtils.isNonPublicUrl(url) && UrlUtils.checkBlocked(url) == null
 
     internal fun candidates(html: String, page: HttpUrl): List<String> {
-        if (TargetItemSelector.hasLoginWall(html) || TargetItemSelector.hasUnavailablePage(html)) return emptyList()
+        if (TargetItemSelector.pageStatus(html) != PageStatus.OK) return emptyList()
         val doc = Jsoup.parse(html)
         fun resolve(raw: String): String? {
             val value = raw.trim()
