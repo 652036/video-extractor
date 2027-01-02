@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import atexit
 from contextlib import suppress
+from contextvars import copy_context
 from http.cookiejar import CookieJar
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -13,7 +16,7 @@ import httpx
 
 from .cookies import CookieOpts, current, httpx_cookie_jar
 from .media_content import media_kind, parse_content_range
-from .media_http import NoStoreCookiePolicy, open_media_response
+from .media_http import NoStoreCookiePolicy, open_media_response, open_media_response_sync
 from .network import BlockedUrlError, async_blocked_result_url, blocked_result_url, policy_async_client, policy_client
 
 PROBE_BYTES = 4096
@@ -27,6 +30,8 @@ _PROBE_LIMITS = httpx.Limits(
 )
 _CLIENT: httpx.AsyncClient | None = None
 _CLIENT_LOOP: asyncio.AbstractEventLoop | None = None
+_PROBE_CLIENT: httpx.Client | None = None
+_PROBE_CLIENT_LOCK = threading.Lock()
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -54,8 +59,33 @@ async def close_client() -> None:
         await client.aclose()
 
 
+def _get_probe_client() -> httpx.Client:
+    global _PROBE_CLIENT
+    with _PROBE_CLIENT_LOCK:
+        if _PROBE_CLIENT is None or getattr(_PROBE_CLIENT, "is_closed", False):
+            _PROBE_CLIENT = policy_client(
+                follow_redirects=False,
+                timeout=_PROBE_TIMEOUT,
+                limits=_PROBE_LIMITS,
+                cookies=CookieJar(policy=NoStoreCookiePolicy()),
+            )
+        return _PROBE_CLIENT
+
+
+def close_probe_client() -> None:
+    """Close the shared synchronous media validation HTTP client."""
+    global _PROBE_CLIENT
+    with _PROBE_CLIENT_LOCK:
+        client, _PROBE_CLIENT = _PROBE_CLIENT, None
+    if client is not None and not getattr(client, "is_closed", False):
+        client.close()
+
+
+atexit.register(close_probe_client)
+
+
 def _probe(url: str, page_url: str | None, headers: dict | None) -> dict:
-    # Use the same request headers and scoped cookie policy as the actual download.
+    # Use the same request headers, outbound URL policy, and scoped cookie policy as the actual download.
     from .download import _dl_headers
 
     parsed = urlsplit(url)
@@ -65,35 +95,51 @@ def _probe(url: str, page_url: str | None, headers: dict | None) -> dict:
     request_headers.update({"Range": f"bytes=0-{PROBE_BYTES - 1}", "Accept-Encoding": "identity"})
     cookies = httpx.Cookies(httpx_cookie_jar())
 
-    def apply_cookie_scope(request: httpx.Request) -> None:
-        request.headers.pop("Cookie", None)
-        cookies.set_cookie_header(request)
-
     deadline = time.monotonic() + PROBE_SECONDS
-    with policy_client(
-        follow_redirects=True,
-        timeout=httpx.Timeout(PROBE_SECONDS, connect=4.0),
-        max_redirects=5,
-        headers=request_headers,
-        cookies=cookies.jar,
-        event_hooks={"request": [apply_cookie_scope]},
-    ) as client:
-        with client.stream("GET", url) as response:
-            if response.status_code not in {200, 206}:
-                return {"error": f"候选媒体地址返回 HTTP {response.status_code}", "http_status": response.status_code}
-            if response.status_code == 206 and not response.headers.get("content-range", "").startswith("bytes 0-"):
+    client = _get_probe_client()
+    response = open_media_response_sync(
+        client, url, request_headers, cookies, max_redirects=_MAX_REDIRECTS, deadline=deadline
+    )
+    try:
+        if response.status_code not in {200, 206}:
+            return {"error": f"候选媒体地址返回 HTTP {response.status_code}", "http_status": response.status_code}
+        if response.status_code == 206:
+            bounds = parse_content_range(response.headers.get("content-range"))
+            if bounds is None or bounds[0] != 0 or bounds[1] >= PROBE_BYTES:
                 return {"error": "候选媒体返回了错误的分段范围"}
-            prefix = bytearray()
-            for chunk in response.iter_bytes(chunk_size=1024):
+        declared_len = response.headers.get("content-length")
+        can_drain_206 = (
+            response.status_code == 206
+            and (
+                declared_len is None
+                or (len(declared_len) <= 20 and declared_len.isascii() and declared_len.isdigit() and int(declared_len) <= PROBE_BYTES)
+            )
+        )
+        prefix = bytearray()
+        total_read = 0
+        chunks = response.iter_bytes(chunk_size=1024)
+        try:
+            for chunk in chunks:
                 if time.monotonic() > deadline:
                     return {"error": "候选媒体读取超时"}
-                prefix.extend(chunk[: PROBE_BYTES - len(prefix)])
+                total_read += len(chunk)
+                if len(prefix) < PROBE_BYTES:
+                    prefix.extend(chunk[: PROBE_BYTES - len(prefix)])
                 if len(prefix) >= PROBE_BYTES:
+                    if can_drain_206 and total_read <= PROBE_BYTES:
+                        if deadline - time.monotonic() > 0:
+                            with suppress(TimeoutError, httpx.HTTPError):
+                                next(chunks, b"")
                     break
-            kind = media_kind(bytes(prefix), response.headers.get("content-type", ""))
-            if not kind:
-                return {"error": "候选地址未返回可识别的视频内容（可能是网页、错误响应或失效地址）"}
-            return {"kind": kind, "http_status": response.status_code}
+        finally:
+            with suppress(Exception):
+                chunks.close()
+        kind = media_kind(bytes(prefix), response.headers.get("content-type", ""))
+        if not kind:
+            return {"error": "候选地址未返回可识别的视频内容（可能是网页、错误响应或失效地址）"}
+        return {"kind": kind, "http_status": response.status_code}
+    finally:
+        response.close()
 
 
 async def _probe_async(url: str, page_url: str | None, headers: dict | None) -> dict:
@@ -195,8 +241,8 @@ def _prepare_validation(result: dict) -> tuple[dict | None, dict | None]:
     }
 
 
-def _optional_preview(ctx: dict, probe: dict) -> str | None:
-    if probe.get("error") or ctx["merge_metadata"]:
+def _distinct_preview(ctx: dict) -> str | None:
+    if ctx["merge_metadata"]:
         return None
     preview = ctx["out"].get("preview_direct_url")
     if isinstance(preview, str) and preview and preview != ctx["direct"]:
@@ -289,22 +335,62 @@ def validate_result(result: dict) -> dict:
         return early
     assert ctx is not None
     out = ctx["out"]
-    try:
-        probe = _probe(ctx["target"], out.get("page_url"), ctx["headers"])
-    except BlockedUrlError as error:
-        return {"ok": False, "blocked": True, "error": str(error)}
-    except Exception:
-        probe = {"error": "候选媒体读取失败或超时，尚未确认可用"}
-    preview_probe = None
-    preview = _optional_preview(ctx, probe)
-    if preview:
+    preview = _distinct_preview(ctx)
+    probe_res: dict | BaseException
+    preview_res: dict | BaseException | None = None
+
+    if preview is not None:
+        preview_box: list[dict | BaseException] = []
+        preview_ctx = copy_context()
+
+        def _probe_preview() -> None:
+            try:
+                preview_box.append(_probe(preview, out.get("page_url"), out.get("preview_http_headers")))
+            except BaseException as exc:
+                preview_box.append(exc)
+
+        helper = threading.Thread(
+            target=preview_ctx.run,
+            args=(_probe_preview,),
+            name="media-preview-probe",
+            daemon=True,
+        )
+        helper.start()
         try:
-            preview_probe = _probe(preview, out.get("page_url"), out.get("preview_http_headers"))
-        except BlockedUrlError as error:
-            # Keep URL policy failures distinct from ordinary playback errors.
-            return {"ok": False, "blocked": True, "error": str(error)}
-        except Exception:
+            try:
+                probe_res = _probe(ctx["target"], out.get("page_url"), ctx["headers"])
+            except BaseException as exc:
+                probe_res = exc
+        finally:
+            helper.join()
+        preview_res = preview_box[0] if preview_box else RuntimeError("preview probe did not complete")
+    else:
+        try:
+            probe_res = _probe(ctx["target"], out.get("page_url"), ctx["headers"])
+        except BaseException as exc:
+            probe_res = exc
+
+    if isinstance(probe_res, BaseException):
+        if isinstance(probe_res, BlockedUrlError):
+            return {"ok": False, "blocked": True, "error": str(probe_res)}
+        if not isinstance(probe_res, Exception):
+            raise probe_res
+        probe = {"error": "候选媒体读取失败或超时，尚未确认可用"}
+    else:
+        probe = probe_res
+
+    preview_probe = None
+    if preview is not None:
+        if isinstance(preview_res, BaseException):
+            if isinstance(preview_res, BlockedUrlError):
+                # Keep URL policy failures distinct from ordinary playback errors.
+                return {"ok": False, "blocked": True, "error": str(preview_res)}
+            if not isinstance(preview_res, Exception):
+                raise preview_res
             preview_probe = {"error": "候选媒体读取失败或超时，尚未确认可用"}
+        else:
+            preview_probe = preview_res
+
     return _finalize_validation(
         out,
         probe,
@@ -329,11 +415,7 @@ async def validate_result_async(result: dict) -> dict:
         return early
     assert ctx is not None
     out = ctx["out"]
-    preview: str | None = None
-    if not ctx["merge_metadata"]:
-        candidate_preview = out.get("preview_direct_url")
-        if isinstance(candidate_preview, str) and candidate_preview and candidate_preview != ctx["direct"]:
-            preview = candidate_preview
+    preview = _distinct_preview(ctx)
 
     if preview is not None:
         probe_res, preview_res = await asyncio.gather(

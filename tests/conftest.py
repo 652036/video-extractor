@@ -14,15 +14,25 @@ def allow_testclient_host(monkeypatch):
 def isolate_media_validation_client():
     """Ensure tests do not inherit a stale pooled client or mock transport."""
     from app import media_validation
+    from app.engines import webparser
 
     media_validation._CLIENT = None
     media_validation._CLIENT_LOOP = None
+    media_validation.close_probe_client()
+    webparser._CLIENT = None
+    webparser._CLIENT_LOOP = None
     yield
     if media_validation._CLIENT is not None and not media_validation._CLIENT.is_closed:
         asyncio.run(media_validation.close_client())
     else:
         media_validation._CLIENT = None
         media_validation._CLIENT_LOOP = None
+    media_validation.close_probe_client()
+    if webparser._CLIENT is not None and not webparser._CLIENT.is_closed:
+        asyncio.run(webparser.close_client())
+    else:
+        webparser._CLIENT = None
+        webparser._CLIENT_LOOP = None
 
 
 @pytest.fixture(autouse=True)

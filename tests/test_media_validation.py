@@ -35,6 +35,8 @@ def test_actual_content_required(prefix, content_type, expected):
 
 
 def install_transport(monkeypatch, handler, module=media_validation):
+    if module is media_validation:
+        media_validation.close_probe_client()
     monkeypatch.setattr(module, "policy_client", lambda **kwargs: policy_client(transport=httpx.MockTransport(handler), **kwargs))
 
 
@@ -222,10 +224,11 @@ def test_non_merge_distinct_preview_validation_and_fallbacks(monkeypatch):
                 preview_http_headers={"X-Probe-Role": "preview"},
             )
         )
-    assert seen == [
+    assert len(seen) == 2
+    assert set(seen) == {
         ("https://media.test/video.flv", "direct"),
         ("https://media.test/muxed.mp4", "preview"),
-    ]
+    }
     assert checked["ok"] is True
     assert checked["needs_merge"] is False
     assert checked["direct_url"] == "https://media.test/video.flv"
@@ -784,3 +787,359 @@ def test_async_pooled_client_reuses_loopback_tcp_connections_on_206_and_closes_o
     asyncio.run(scenario())
     assert requests_served == 4
     assert accepted_connections == 1
+
+
+def test_webparser_async_reuses_loopback_tcp_connections_and_closes_on_lifespan(monkeypatch):
+    from app import main as main_mod
+
+    payload = json.dumps(
+        {
+            "code": 200,
+            "data": {
+                "title": "KeepAlive",
+                "video": "https://media.test/video.mp4",
+            },
+        }
+    ).encode("utf-8")
+    accepted_connections = 0
+    requests_served = 0
+    seen_cookies: list[str | None] = []
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal accepted_connections, requests_served
+        accepted_connections += 1
+        try:
+            while True:
+                req_line = await reader.readline()
+                if not req_line:
+                    break
+                content_length = 0
+                cookie_header: str | None = None
+                while True:
+                    line = await reader.readline()
+                    if not line or line in (b"\r\n", b"\n"):
+                        break
+                    decoded = line.decode("latin-1").strip()
+                    lower = decoded.lower()
+                    if lower.startswith("content-length:"):
+                        content_length = int(decoded.split(":", 1)[1].strip())
+                    elif lower.startswith("cookie:"):
+                        cookie_header = decoded.split(":", 1)[1].strip()
+                if content_length > 0:
+                    await reader.readexactly(content_length)
+                requests_served += 1
+                seen_cookies.append(cookie_header)
+                headers = (
+                    f"HTTP/1.1 200 OK\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Set-Cookie: tracker=must-not-persist; Path=/\r\n"
+                    f"Content-Length: {len(payload)}\r\n"
+                    f"Connection: keep-alive\r\n"
+                    f"\r\n"
+                ).encode("ascii")
+                writer.write(headers + payload)
+                await writer.drain()
+        except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    monkeypatch.setattr(webparser, "policy_async_client", lambda **kwargs: httpx.AsyncClient(**kwargs))
+
+    async def fail_tenapi(_client, _url: str) -> dict:
+        return {"ok": False, "error": "webparser/tenapi: disabled"}
+
+    async def passthrough_validate(res: dict) -> dict:
+        return res
+
+    monkeypatch.setattr(webparser, "_try_tenapi_async", fail_tenapi)
+    monkeypatch.setattr(media_validation, "validate_result_async", passthrough_validate)
+
+    async def scenario():
+        server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        monkeypatch.setattr(webparser, "PARSE_17", f"http://127.0.0.1:{port}/parse/video")
+        try:
+            async with main_mod._lifespan(main_mod.app):
+                engine = webparser.WebParserEngine()
+                for _ in range(4):
+                    parsed = await engine.extract_async("https://www.kuaishou.com/short-video/3xright12")
+                    assert parsed["ok"] is True
+                    assert parsed["direct_url"] == "https://media.test/video.mp4"
+                pooled = webparser._CLIENT
+                assert pooled is not None and not pooled.is_closed
+                assert len(pooled.cookies) == 0
+            # FastAPI lifespan shutdown must close the pooled webparser client cleanly.
+            assert pooled.is_closed
+            assert webparser._CLIENT is None
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    asyncio.run(scenario())
+    assert requests_served == 4
+    assert accepted_connections == 1
+    assert seen_cookies == [None, None, None, None]
+
+
+def test_sync_pooled_probe_reuses_loopback_tcp_connections_on_200_and_bounded_206(monkeypatch):
+    import socket
+    import threading
+
+    full_206_body = MP4 + b"\x00" * (media_validation.PROBE_BYTES - len(MP4))
+    accepted_connections = 0
+    requests_served = 0
+    stop_event = threading.Event()
+
+    server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server_sock.bind(("127.0.0.1", 0))
+    port = server_sock.getsockname()[1]
+    server_sock.listen(8)
+    server_sock.settimeout(0.2)
+
+    def handle_conn(conn: socket.socket) -> None:
+        nonlocal requests_served
+        conn.settimeout(2.0)
+        try:
+            buf = b""
+            while not stop_event.is_set():
+                while b"\r\n\r\n" not in buf:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        return
+                    buf += chunk
+                head, buf = buf.split(b"\r\n\r\n", 1)
+                first_line = head.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+                requests_served += 1
+                if "/ok200" in first_line:
+                    resp = (
+                        f"HTTP/1.1 200 OK\r\n"
+                        f"Content-Type: video/mp4\r\n"
+                        f"Content-Length: {len(MP4)}\r\n"
+                        f"Connection: keep-alive\r\n"
+                        f"\r\n"
+                    ).encode("ascii") + MP4
+                else:
+                    resp = (
+                        f"HTTP/1.1 206 Partial Content\r\n"
+                        f"Content-Type: video/mp4\r\n"
+                        f"Content-Range: bytes 0-{len(full_206_body) - 1}/{len(full_206_body) * 4}\r\n"
+                        f"Content-Length: {len(full_206_body)}\r\n"
+                        f"Connection: keep-alive\r\n"
+                        f"\r\n"
+                    ).encode("ascii") + full_206_body
+                conn.sendall(resp)
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def serve() -> None:
+        nonlocal accepted_connections
+        workers: list[threading.Thread] = []
+        while not stop_event.is_set():
+            try:
+                conn, _ = server_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            accepted_connections += 1
+            t = threading.Thread(target=handle_conn, args=(conn,), daemon=True)
+            t.start()
+            workers.append(t)
+        for t in workers:
+            t.join(timeout=1.0)
+
+    server_thread = threading.Thread(target=serve, daemon=True)
+    server_thread.start()
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, p, *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (host, int(p)))],
+    )
+    monkeypatch.setattr(media_validation, "policy_client", lambda **kwargs: httpx.Client(**kwargs))
+    try:
+        with cookie_scope(CookieOpts()):
+            for _ in range(2):
+                probed = media_validation._probe(f"http://127.0.0.1:{port}/ok200.mp4", None, None)
+                assert probed == {"kind": "mp4", "http_status": 200}
+            for _ in range(3):
+                probed = media_validation._probe(f"http://127.0.0.1:{port}/part206.mp4", None, None)
+                assert probed == {"kind": "mp4", "http_status": 206}
+        pooled = media_validation._PROBE_CLIENT
+        assert pooled is not None and not pooled.is_closed
+        media_validation.close_probe_client()
+        assert pooled.is_closed
+        assert media_validation._PROBE_CLIENT is None
+    finally:
+        stop_event.set()
+        server_sock.close()
+        server_thread.join(timeout=2.0)
+
+    assert requests_served == 5
+    assert accepted_connections == 1
+
+
+def test_sync_pooled_client_isolates_cookies_and_strips_cross_origin_redirect_headers(monkeypatch, tmp_path):
+    file_a = tmp_path / "sync_a.txt"
+    file_a.write_text("# Netscape HTTP Cookie File\nmedia.test\tFALSE\t/private\tTRUE\t4102444800\tsid\tfake-a\n")
+    file_b = tmp_path / "sync_b.txt"
+    file_b.write_text("# Netscape HTTP Cookie File\nmedia.test\tFALSE\t/private\tTRUE\t4102444800\tsid\tfake-b\n")
+
+    clients: list[httpx.Client] = []
+    seen_requests: list[tuple[str, str | None, str | None, str | None]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_requests.append((
+            str(req.url),
+            req.headers.get("cookie"),
+            req.headers.get("authorization"),
+            req.headers.get("referer"),
+        ))
+        if req.url.path == "/private/start-a":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://cdn.other.test/final-a.mp4",
+                    "Set-Cookie": "resp=from-a; Path=/; Secure",
+                },
+            )
+        if req.url.path == "/private/start-b":
+            return httpx.Response(
+                302,
+                headers={"Location": "https://media.test/public/final-b.mp4"},
+            )
+        return httpx.Response(
+            206,
+            headers={"Content-Range": f"bytes 0-{len(MP4) - 1}/{len(MP4)}", "Content-Type": "video/mp4"},
+            content=MP4,
+        )
+
+    def patched_policy_client(**kwargs):
+        client = policy_client(transport=httpx.MockTransport(handler), **kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(media_validation, "policy_client", patched_policy_client)
+
+    with cookie_scope(CookieOpts(cookiefile=str(file_a))):
+        res_a = media_validation.validate_result(
+            result(
+                direct_url="https://media.test/private/start-a",
+                http_headers={
+                    "Cookie": "unscoped=must-not-leak",
+                    "Authorization": "Bearer secret-token",
+                    "Referer": "https://media.test/private/watch?token=123",
+                },
+            )
+        )
+    assert res_a["ok"] is True
+
+    with cookie_scope(CookieOpts(cookiefile=str(file_b))):
+        res_b = media_validation.validate_result(
+            result(direct_url="https://media.test/private/start-b")
+        )
+    assert res_b["ok"] is True
+
+    with cookie_scope(CookieOpts()):
+        res_none = media_validation.validate_result(
+            result(direct_url="https://media.test/public/final-none.mp4")
+        )
+    assert res_none["ok"] is True
+
+    assert len(clients) == 1
+    assert not clients[0].is_closed
+    assert len(clients[0].cookies) == 0
+
+    media_validation.close_probe_client()
+    assert clients[0].is_closed
+
+    assert seen_requests[0][0] == "https://media.test/private/start-a"
+    assert seen_requests[0][1] == "sid=fake-a"
+    assert seen_requests[0][2] == "Bearer secret-token"
+    assert seen_requests[1] == ("https://cdn.other.test/final-a.mp4", None, None, "https://media.test/")
+    assert seen_requests[2][0] == "https://media.test/private/start-b"
+    assert seen_requests[2][1] == "sid=fake-b"
+    assert seen_requests[3][0] == "https://media.test/public/final-b.mp4"
+    assert seen_requests[3][1] is None
+    assert seen_requests[4][0] == "https://media.test/public/final-none.mp4"
+    assert seen_requests[4][1] is None
+
+
+def test_sync_dual_url_probes_run_concurrently_propagate_contextvars_and_join_threads(monkeypatch):
+    import threading
+    import time
+    from app.network import BlockedUrlError
+    from app.resources import _has_unexpected_threads
+
+    direct = "https://media.test/video.flv"
+    preview = "https://media.test/preview.mp4"
+
+    barrier = threading.Barrier(2, timeout=2.0)
+    seen_cookies: dict[str, str | None] = {}
+    seen_threads: dict[str, int] = {}
+
+    def barrier_probe(url, page_url, headers):
+        seen_cookies[url] = current().cookiefile
+        seen_threads[url] = threading.get_ident()
+        barrier.wait()
+        if url == direct:
+            return {"kind": "flv", "http_status": 206}
+        return {"kind": "mp4", "http_status": 206}
+
+    monkeypatch.setattr(media_validation, "_probe", barrier_probe)
+    with cookie_scope(CookieOpts(cookiefile="sync-dual-cookies.txt")):
+        checked = media_validation.validate_result(
+            result(
+                extractor="yt-dlp",
+                ext="flv",
+                needs_merge=False,
+                direct_url=direct,
+                preview_direct_url=preview,
+            )
+        )
+    assert _has_unexpected_threads() is False
+    assert checked["ok"] is True
+    assert checked["direct_url"] == direct
+    assert checked["preview_direct_url"] == preview
+    assert checked["preview_available"] is True
+    assert checked["media_verification"] == "header"
+    assert seen_cookies == {direct: "sync-dual-cookies.txt", preview: "sync-dual-cookies.txt"}
+    assert seen_threads[direct] != seen_threads[preview]
+
+    # Primary BlockedUrlError takes precedence and still joins the slower preview helper thread.
+    preview_finished = threading.Event()
+
+    def both_blocked(url, page_url, headers):
+        if url == direct:
+            raise BlockedUrlError("primary blocked")
+        time.sleep(0.05)
+        preview_finished.set()
+        raise BlockedUrlError("preview blocked")
+
+    monkeypatch.setattr(media_validation, "_probe", both_blocked)
+    res_both = media_validation.validate_result(
+        result(extractor="yt-dlp", needs_merge=False, direct_url=direct, preview_direct_url=preview)
+    )
+    assert preview_finished.is_set()
+    assert _has_unexpected_threads() is False
+    assert res_both == {"ok": False, "blocked": True, "error": "primary blocked"}
+
+    # Preview BlockedUrlError still rejects even if primary succeeds, with zero leaked threads.
+    def preview_blocked(url, page_url, headers):
+        if url == preview:
+            raise BlockedUrlError("preview blocked")
+        return {"kind": "mp4", "http_status": 206}
+
+    monkeypatch.setattr(media_validation, "_probe", preview_blocked)
+    res_preview = media_validation.validate_result(
+        result(extractor="yt-dlp", needs_merge=False, direct_url=direct, preview_direct_url=preview)
+    )
+    assert _has_unexpected_threads() is False
+    assert res_preview == {"ok": False, "blocked": True, "error": "preview blocked"}
