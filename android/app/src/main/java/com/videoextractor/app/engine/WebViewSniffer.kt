@@ -161,6 +161,7 @@ object SniffHelper {
         val currentIsStructured = isStructuredCapture(current)
         if (currentIsStructured && !candidateIsStructured) return false
         if (candidateIsStructured) return true
+        if (current.directUrl == candidate.directUrl && current.engine == candidate.engine) return false
         if (current.isHls && candidate.isHls && candidateIsHlsMediaPlaylist) return false
         val currentIsManifest = current.isHls || current.isDash
         val candidateIsManifest = candidate.isHls || candidate.isDash
@@ -349,20 +350,71 @@ object SniffHelper {
         }
     }
 
+    const val MAX_REPORTED_VIDEO_URLS = 512
+
     /**
-     * Passive main-frame-only JS hook injected into trusted WebView pages to report:
-     * - Hydrated `window._ROUTER_DATA` (Douyin share page with watermark-free play_addr & title)
-     * - `<video>` / `<source>` elements (with muted play nudge so lazy videos start loading)
-     * - `performance.getEntriesByType('resource')` media URLs across all supported platforms
-     * - Public MTOP JSON responses (Xianyu detail / video query)
+     * Builds the passive main-frame-only JS hook script for [targetUrl]:
+     * - Enables DOM `<video>`/`<source>` and `performance` resource scanning only when
+     *   [requiresStructuredTarget] is `false`.
+     * - Polls hydrated `window._ROUTER_DATA` only on Douyin URLs and stops once delivered.
+     * - Keeps public MTOP JSON response hooks (`fetch`/`XMLHttpRequest`) active for Xianyu.
      */
-    const val HOOK_JS = """
+    fun buildHookJs(targetUrl: String): String = buildHookJs(
+        scanDomMedia = !requiresStructuredTarget(targetUrl),
+        pollRouterData = UrlUtils.isDouyin(targetUrl),
+    )
+
+    fun buildHookJs(
+        scanDomMedia: Boolean = true,
+        pollRouterData: Boolean = true,
+    ): String = """
         (function() {
           if (window !== window.top) return;
           if (window.__veHooked) return;
           window.__veHooked = true;
+          var scanDomMedia = $scanDomMedia;
+          var pollRouterData = $pollRouterData;
           var sentRouter = false;
+          var timerId = null;
+          var lastResourceIndex = 0;
+          var maxReportedUrls = $MAX_REPORTED_VIDEO_URLS;
+          var reportedUrls = typeof Set === 'function' ? new Set() : null;
+          var reportedUrlList = reportedUrls ? null : [];
+          var reportedUrlMap = reportedUrls ? null : Object.create(null);
+          var nudgedVideos = typeof WeakSet === 'function' ? new WeakSet() : null;
           var queue = [];
+          function clearTimer() {
+            if (timerId !== null) {
+              clearInterval(timerId);
+              timerId = null;
+            }
+          }
+          function hasNudged(v) {
+            return nudgedVideos ? nudgedVideos.has(v) : !!v.__veNudged;
+          }
+          function markNudged(v) {
+            if (nudgedVideos) nudgedVideos.add(v);
+            else v.__veNudged = true;
+          }
+          function rememberVideoUrl(url) {
+            if (reportedUrls) {
+              if (reportedUrls.has(url)) return false;
+              if (reportedUrls.size >= maxReportedUrls) {
+                var oldest = reportedUrls.values().next().value;
+                if (oldest !== undefined) reportedUrls.delete(oldest);
+              }
+              reportedUrls.add(url);
+              return true;
+            }
+            if (reportedUrlMap[url]) return false;
+            if (reportedUrlList.length >= maxReportedUrls) {
+              var oldestKey = reportedUrlList.shift();
+              if (oldestKey !== undefined) delete reportedUrlMap[oldestKey];
+            }
+            reportedUrlMap[url] = true;
+            reportedUrlList.push(url);
+            return true;
+          }
           window.__veDrainEvents = function() {
             if (!queue.length) return '';
             var batch = queue.splice(0, 20);
@@ -371,7 +423,10 @@ object SniffHelper {
           function report(type, val) {
             try {
               if (!val) return;
-              var msg = { type: String(type), value: String(val) };
+              var t = String(type);
+              var v = String(val);
+              if (t === 'video' && !rememberVideoUrl(v)) return;
+              var msg = { type: t, value: v };
               if (window.__veChannel && typeof window.__veChannel.postMessage === 'function') {
                 window.__veChannel.postMessage(JSON.stringify(msg));
               } else if (queue.length < 32) {
@@ -380,22 +435,27 @@ object SniffHelper {
             } catch (e) {}
           }
           function scanPage() {
-            try {
-              if (!sentRouter && window._ROUTER_DATA) {
-                var s = JSON.stringify(window._ROUTER_DATA);
-                if (s && (s.indexOf('play_addr') !== -1 || s.indexOf('aweme_id') !== -1)) {
-                  sentRouter = true;
-                  report('douyin_router', s);
+            if (pollRouterData && !sentRouter) {
+              try {
+                if (window._ROUTER_DATA) {
+                  var s = JSON.stringify(window._ROUTER_DATA);
+                  if (s && (s.indexOf('play_addr') !== -1 || s.indexOf('aweme_id') !== -1)) {
+                    sentRouter = true;
+                    report('douyin_router', s);
+                    if (!scanDomMedia) clearTimer();
+                  }
                 }
-              }
-            } catch (e) {}
+              } catch (e) {}
+            }
+            if (!scanDomMedia) return;
             try {
               var vids = document.querySelectorAll('video, source');
               for (var i = 0; i < vids.length; i++) {
                 var v = vids[i];
                 var src = v.currentSrc || v.src || v.getAttribute('src');
                 if (src && src.indexOf('http') === 0) report('video', src);
-                if (v.tagName === 'VIDEO') {
+                if (v.tagName === 'VIDEO' && !hasNudged(v)) {
+                  markNudged(v);
                   try {
                     v.muted = true;
                     v.defaultMuted = true;
@@ -409,8 +469,10 @@ object SniffHelper {
             try {
               if (window.performance && performance.getEntriesByType) {
                 var entries = performance.getEntriesByType('resource') || [];
-                for (var j = 0; j < entries.length; j++) {
-                  var n = entries[j] && entries[j].name;
+                if (entries.length < lastResourceIndex) lastResourceIndex = 0;
+                for (var j = lastResourceIndex; j < entries.length; j++) {
+                  var entry = entries[j];
+                  var n = entry && entry.name;
                   if (n && (
                     n.indexOf('.mp4') !== -1 ||
                     n.indexOf('.m3u8') !== -1 ||
@@ -425,6 +487,7 @@ object SniffHelper {
                     report('video', n);
                   }
                 }
+                lastResourceIndex = entries.length;
               }
             } catch (e) {}
           }
@@ -459,10 +522,19 @@ object SniffHelper {
             });
             return origSend.apply(this, arguments);
           };
-          setInterval(scanPage, 900);
-          scanPage();
+          if (scanDomMedia || pollRouterData) {
+            scanPage();
+            if (scanDomMedia || (pollRouterData && !sentRouter)) {
+              timerId = setInterval(scanPage, 900);
+            }
+          }
         })();
     """
+
+    /**
+     * Default passive main-frame-only JS hook with both DOM media scanning and router polling enabled.
+     */
+    val HOOK_JS: String = buildHookJs(scanDomMedia = true, pollRouterData = true)
 }
 
 /**
@@ -476,6 +548,7 @@ internal class ScopedWebViewBridge(
     private val onEvent: suspend (type: String, value: String, observedUrl: String, generation: Long) -> Unit,
 ) {
     private val allowedOrigins = SniffHelper.allowedBridgeOrigins(targetUrl)
+    internal val hookJs: String = SniffHelper.buildHookJs(targetUrl)
     @Volatile
     private var active = true
     private var messageListenerAttached = false
@@ -487,7 +560,7 @@ internal class ScopedWebViewBridge(
         if (allowedOrigins.isEmpty()) return
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             runCatching {
-                documentStartScript = WebViewCompat.addDocumentStartJavaScript(webView, SniffHelper.HOOK_JS, allowedOrigins)
+                documentStartScript = WebViewCompat.addDocumentStartJavaScript(webView, hookJs, allowedOrigins)
             }
         }
         if (WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
@@ -534,7 +607,7 @@ internal class ScopedWebViewBridge(
         if (documentStartScript == null) {
             val originLiteral = JSONObject.quote(origin)
             view.evaluateJavascript(
-                "if (window.location.origin === $originLiteral) { ${SniffHelper.HOOK_JS} }",
+                "if (window.location.origin === $originLiteral) { $hookJs }",
                 null,
             )
         }

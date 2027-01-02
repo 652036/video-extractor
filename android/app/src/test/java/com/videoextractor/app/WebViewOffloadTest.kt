@@ -1,10 +1,13 @@
 package com.videoextractor.app
 
 import com.videoextractor.app.core.HttpClients
+import com.videoextractor.app.engine.ScopedWebViewBridge
 import com.videoextractor.app.engine.SniffHelper
 import com.videoextractor.app.engine.WebViewSessionCoordinator
 import com.videoextractor.app.engine.XWebCapture
 import com.videoextractor.app.model.ExtractResult
+import com.videoextractor.app.model.ExtractedVideo
+import com.videoextractor.app.ui.GenerationVideoDeduplicator
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.ensureActive
@@ -425,6 +428,344 @@ class WebViewOffloadTest {
             assertTrue(nextPollScheduled.await(5, TimeUnit.SECONDS))
             assertTrue("Next poll must run after parse completes", nextPollObservedCompletedParse.get())
             assertEquals(1, nextPollCount.get())
+        } finally {
+            coordinator.cancel()
+        }
+    }
+
+    @Test
+    fun shouldReplaceCapturedVideoRejectsRepeatedIdenticalNonStructuredCandidate() {
+        val pageUrl = "https://vimeo.com/123456789"
+        val first = ExtractedVideo(
+            title = "demo",
+            directUrl = "https://cdn.example.com/video.mp4",
+            pageUrl = pageUrl,
+            platform = "Vimeo",
+            engine = "browser-dom",
+        )
+        val identicalRepeat = first.copy(title = "demo updated title")
+        val distinctEngine = first.copy(engine = "browser-sniff")
+        val distinctUrl = first.copy(directUrl = "https://cdn.example.com/video_hd.mp4")
+        val structuredUpgrade = first.copy(engine = "browser-router")
+
+        assertTrue(SniffHelper.shouldReplaceCapturedVideo(null, first))
+        assertFalse(SniffHelper.shouldReplaceCapturedVideo(first, identicalRepeat))
+        assertTrue(SniffHelper.shouldReplaceCapturedVideo(first, distinctEngine))
+        assertTrue(SniffHelper.shouldReplaceCapturedVideo(first, distinctUrl))
+        assertTrue(SniffHelper.shouldReplaceCapturedVideo(first, structuredUpgrade))
+        // Repeated structured payload is still allowed to update.
+        assertTrue(SniffHelper.shouldReplaceCapturedVideo(structuredUpgrade, structuredUpgrade))
+    }
+
+    @Test
+    fun buildHookJsParameterizesDomScanningAndRouterPollingByTargetUrl() {
+        val nonStructuredScript = SniffHelper.buildHookJs("https://vimeo.com/123456789")
+        assertTrue(nonStructuredScript.contains("var scanDomMedia = true;"))
+        assertTrue(nonStructuredScript.contains("var pollRouterData = false;"))
+
+        val douyinScript = SniffHelper.buildHookJs("https://www.douyin.com/video/7321000000000000001")
+        assertTrue(douyinScript.contains("var scanDomMedia = false;"))
+        assertTrue(douyinScript.contains("var pollRouterData = true;"))
+
+        val xianyuScript = SniffHelper.buildHookJs("https://h5.m.goofish.com/item?id=987654321")
+        assertTrue(xianyuScript.contains("var scanDomMedia = false;"))
+        assertTrue(xianyuScript.contains("var pollRouterData = false;"))
+
+        val tiktokScript = SniffHelper.buildHookJs("https://www.tiktok.com/@user/video/7321000000000000001")
+        assertTrue(tiktokScript.contains("var scanDomMedia = false;"))
+        assertTrue(tiktokScript.contains("var pollRouterData = false;"))
+
+        // ScopedWebViewBridge wires target-specific hook scripts.
+        val coordinator = WebViewSessionCoordinator()
+        try {
+            val nonStructuredBridge = ScopedWebViewBridge("https://vimeo.com/123456789", coordinator) { _, _, _, _ -> }
+            val structuredBridge = ScopedWebViewBridge("https://www.tiktok.com/@user/video/7321000000000000001", coordinator) { _, _, _, _ -> }
+            assertEquals(nonStructuredScript, nonStructuredBridge.hookJs)
+            assertEquals(tiktokScript, structuredBridge.hookJs)
+        } finally {
+            coordinator.cancel()
+        }
+    }
+
+    @Test
+    fun hookJsDeduplicatesBridgeEventsWatermarksResourcesGuardsPlayAndSilencesStructuredTargets() {
+        val nonStructuredScript = SniffHelper.buildHookJs("https://vimeo.com/123456789")
+        val douyinScript = SniffHelper.buildHookJs("https://www.douyin.com/video/7321000000000000001")
+        val xianyuScript = SniffHelper.buildHookJs("https://h5.m.goofish.com/item?id=987654321")
+
+        val harness = """
+            const vm = require('vm');
+            const input = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+
+            function runSimulation(scriptSource, opts) {
+              const messages = [];
+              let playCalls = 0;
+              let resourceScans = 0;
+              let intervalFn = null;
+              let intervalScheduled = 0;
+              let intervalCleared = 0;
+              let nextTimerId = 1;
+              let activeTimerId = null;
+
+              const videoEl = {
+                tagName: 'VIDEO',
+                currentSrc: opts.videoSrc || '',
+                src: opts.videoSrc || '',
+                muted: false,
+                defaultMuted: false,
+                volume: 1,
+                getAttribute: function() { return this.src; },
+                play: function() { playCalls++; return Promise.resolve(); },
+              };
+
+              let rawEntries = (opts.initialEntries || []).slice();
+              const trackedEntries = () => new Proxy(rawEntries, {
+                get(target, prop, receiver) {
+                  if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+                    resourceScans++;
+                  }
+                  return Reflect.get(target, prop, receiver);
+                },
+              });
+
+              function FakeXHR() {
+                this._listeners = {};
+                this.responseText = '';
+              }
+              FakeXHR.prototype.open = function() {};
+              FakeXHR.prototype.send = function() {};
+              FakeXHR.prototype.addEventListener = function(ev, cb) {
+                (this._listeners[ev] = this._listeners[ev] || []).push(cb);
+              };
+
+              const sandbox = {
+                console,
+                Promise,
+                Set: opts.disableSet ? undefined : Set,
+                WeakSet: opts.disableWeakSet ? undefined : WeakSet,
+                XMLHttpRequest: FakeXHR,
+                document: {
+                  querySelectorAll: () => (opts.includeVideo === false ? [] : [videoEl]),
+                },
+                performance: {
+                  getEntriesByType: (type) => (type === 'resource' ? trackedEntries() : []),
+                },
+                setInterval: (fn, ms) => {
+                  intervalScheduled++;
+                  intervalFn = fn;
+                  activeTimerId = nextTimerId++;
+                  return activeTimerId;
+                },
+                clearInterval: (id) => {
+                  if (id === activeTimerId) {
+                    intervalCleared++;
+                    intervalFn = null;
+                    activeTimerId = null;
+                  }
+                },
+              };
+              sandbox.window = sandbox;
+              sandbox.top = sandbox;
+              if (opts.useChannel !== false) {
+                sandbox.__veChannel = {
+                  postMessage: (raw) => messages.push(JSON.parse(raw)),
+                };
+              }
+              sandbox.fetch = () => Promise.resolve({
+                clone: () => ({ text: () => Promise.resolve('{"data":{"itemDO":{"itemId":"987654321"}}}') }),
+              });
+
+              vm.runInNewContext(scriptSource, sandbox);
+
+              return {
+                sandbox,
+                messages,
+                get playCalls() { return playCalls; },
+                get resourceScans() { return resourceScans; },
+                get intervalScheduled() { return intervalScheduled; },
+                get intervalCleared() { return intervalCleared; },
+                get hasActiveTimer() { return intervalFn !== null; },
+                pushEntry(name) { rawEntries.push({ name }); },
+                replaceEntries(names) { rawEntries = names.map((name) => ({ name })); },
+                tick() { if (intervalFn) intervalFn(); },
+              };
+            }
+
+            // 1. Non-structured page: 12 scans (initial + 11 ticks at 900 ms) with 1 <video> element and 15 cumulative media entries.
+            const nonStruct = runSimulation(input.nonStructuredScript, {
+              videoSrc: 'https://cdn.example.com/media_0.mp4',
+              initialEntries: [
+                { name: 'https://cdn.example.com/media_0.mp4' },
+                { name: 'https://cdn.example.com/media_1.mp4' },
+                { name: 'https://cdn.example.com/media_2.mp4' },
+                { name: 'https://cdn.example.com/media_3.mp4' },
+              ],
+            });
+            for (let t = 1; t < 12; t++) {
+              nonStruct.pushEntry('https://cdn.example.com/media_' + (t + 3) + '.mp4');
+              nonStruct.tick();
+            }
+            const nonStructStats = {
+              postMessages: nonStruct.messages.length,
+              playCalls: nonStruct.playCalls,
+              resourceScans: nonStruct.resourceScans,
+              intervalScheduled: nonStruct.intervalScheduled,
+            };
+
+            // Verify watermark resets to 0 when performance resource buffer shrinks.
+            nonStruct.replaceEntries(['https://cdn.example.com/after_clear.mp4']);
+            nonStruct.tick();
+            const afterClearMessages = nonStruct.messages.length;
+
+            // 2. WeakSet fallback still guards v.play() to 1 call.
+            const weakFallback = runSimulation(input.nonStructuredScript, {
+              videoSrc: 'https://cdn.example.com/fallback.mp4',
+              disableWeakSet: true,
+            });
+            for (let t = 0; t < 5; t++) weakFallback.tick();
+
+            // 3. Fallback __veDrainEvents when __veChannel is absent deduplicates queued video URLs.
+            const drainFallback = runSimulation(input.nonStructuredScript, {
+              videoSrc: 'https://cdn.example.com/drain.mp4',
+              useChannel: false,
+            });
+            for (let t = 0; t < 5; t++) drainFallback.tick();
+            const drained = JSON.parse(drainFallback.sandbox.__veDrainEvents());
+
+            // 4. Structured-target Douyin page: 0 video messages, router emitted once, timer cleared.
+            const douyin = runSimulation(input.douyinScript, {
+              videoSrc: 'https://cdn.example.com/ignored.mp4',
+              initialEntries: [{ name: 'https://cdn.example.com/ignored_res.mp4' }],
+            });
+            douyin.tick();
+            douyin.sandbox._ROUTER_DATA = { items: [{ aweme_id: '7321000000000000001', video: { play_addr: { url_list: ['https://cdn.example.com/dy.mp4'] } } }] };
+            douyin.tick();
+            douyin.tick();
+
+            // 5. Structured-target Xianyu page: 0 video messages, 0 timers scheduled, MTOP fetch still captured.
+            const xianyu = runSimulation(input.xianyuScript, {
+              videoSrc: 'https://cdn.example.com/ignored.mp4',
+              initialEntries: [{ name: 'https://cdn.example.com/ignored_res.mp4' }],
+            });
+            Promise.resolve(xianyu.sandbox.fetch('https://h5api.m.goofish.com/h5/mtop.taobao.idle.pc.detail/1.0/'))
+              .then(() => new Promise((r) => setImmediate(r)))
+              .then(() => {
+                process.stdout.write(JSON.stringify({
+                  nonStructStats,
+                  afterClearMessages,
+                  weakFallbackPlayCalls: weakFallback.playCalls,
+                  drainedCount: drained.length,
+                  drainedType: drained[0] && drained[0].type,
+                  douyinMessages: douyin.messages.map((m) => m.type),
+                  douyinPlayCalls: douyin.playCalls,
+                  douyinResourceScans: douyin.resourceScans,
+                  douyinTimerCleared: douyin.intervalCleared,
+                  douyinHasActiveTimer: douyin.hasActiveTimer,
+                  xianyuMessages: xianyu.messages.map((m) => m.type),
+                  xianyuPlayCalls: xianyu.playCalls,
+                  xianyuResourceScans: xianyu.resourceScans,
+                  xianyuIntervalScheduled: xianyu.intervalScheduled,
+                }));
+              });
+        """.trimIndent()
+
+        val payload = JSONObject()
+            .put("nonStructuredScript", nonStructuredScript)
+            .put("douyinScript", douyinScript)
+            .put("xianyuScript", xianyuScript)
+            .toString()
+
+        val process = ProcessBuilder("node", "-e", harness)
+            .redirectErrorStream(false)
+            .start()
+        process.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
+        val stdout = process.inputStream.bufferedReader(Charsets.UTF_8).readText()
+        val stderr = process.errorStream.bufferedReader(Charsets.UTF_8).readText()
+        assertTrue("Node simulation timed out", process.waitFor(15, TimeUnit.SECONDS))
+        assertEquals("Node simulation failed: $stderr", 0, process.exitValue())
+
+        val result = JSONObject(stdout)
+        val nonStruct = result.getJSONObject("nonStructStats")
+        assertEquals(15, nonStruct.getInt("postMessages"))
+        assertEquals(1, nonStruct.getInt("playCalls"))
+        assertEquals(15, nonStruct.getInt("resourceScans"))
+        assertEquals(1, nonStruct.getInt("intervalScheduled"))
+        assertEquals(16, result.getInt("afterClearMessages"))
+
+        assertEquals(1, result.getInt("weakFallbackPlayCalls"))
+        assertEquals(1, result.getInt("drainedCount"))
+        assertEquals("video", result.getString("drainedType"))
+
+        val douyinMsgs = result.getJSONArray("douyinMessages")
+        assertEquals(1, douyinMsgs.length())
+        assertEquals("douyin_router", douyinMsgs.getString(0))
+        assertEquals(0, result.getInt("douyinPlayCalls"))
+        assertEquals(0, result.getInt("douyinResourceScans"))
+        assertEquals(1, result.getInt("douyinTimerCleared"))
+        assertFalse(result.getBoolean("douyinHasActiveTimer"))
+
+        val xianyuMsgs = result.getJSONArray("xianyuMessages")
+        assertEquals(1, xianyuMsgs.length())
+        assertEquals("mtop", xianyuMsgs.getString(0))
+        assertEquals(0, result.getInt("xianyuPlayCalls"))
+        assertEquals(0, result.getInt("xianyuResourceScans"))
+        assertEquals(0, result.getInt("xianyuIntervalScheduled"))
+    }
+
+    @Test
+    fun generationVideoDeduplicatorPreventsDuplicateLaunchIoWithinSameGenerationAndResetsOnNavigation() {
+        val mainDispatcher = singleThreadDispatcher("test-main")
+        val defaultDispatcher = singleThreadDispatcher("test-default")
+        val ioDispatcher = singleThreadDispatcher("test-io")
+        val coordinator = WebViewSessionCoordinator(defaultDispatcher, ioDispatcher, mainDispatcher)
+        val deduplicator = GenerationVideoDeduplicator()
+
+        try {
+            val ioLaunches = AtomicInteger(0)
+            val firstBatchDone = CountDownLatch(2)
+            val secondGenDone = CountDownLatch(1)
+
+            fun simulateRecordVideo(
+                url: String,
+                engineTag: String,
+                expectedGeneration: Long,
+                latch: CountDownLatch,
+            ) {
+                if (!coordinator.isGenerationActive(expectedGeneration)) return
+                if (!deduplicator.markIfNew(expectedGeneration, engineTag, url)) return
+                coordinator.launchIo(expectedGeneration = expectedGeneration) {
+                    ioLaunches.incrementAndGet()
+                    latch.countDown()
+                }
+            }
+
+            val gen1 = coordinator.currentGeneration()
+            val videoUrl = "https://cdn.example.com/stream.mp4"
+
+            // Repeated identical ("browser-dom", videoUrl) events in the same generation launch IO only once.
+            repeat(5) {
+                simulateRecordVideo(videoUrl, "browser-dom", gen1, firstBatchDone)
+            }
+            // A distinct engineTag for the same URL still launches once.
+            simulateRecordVideo(videoUrl, "browser-sniff", gen1, firstBatchDone)
+            simulateRecordVideo(videoUrl, "browser-sniff", gen1, firstBatchDone)
+
+            assertTrue("Expected 2 distinct IO launches in gen1", firstBatchDone.await(5, TimeUnit.SECONDS))
+            assertEquals(2, ioLaunches.get())
+
+            // Advancing navigation generation resets the deduplication set.
+            val gen2 = coordinator.advanceGeneration()
+            deduplicator.reset(gen2)
+
+            // Stale gen1 events are rejected and never rewind gen2.
+            assertFalse(deduplicator.markIfNew(gen1, "browser-dom", "https://cdn.example.com/stale.mp4"))
+
+            // Same (engineTag, cleanUrl) is accepted again in gen2 and deduplicated thereafter.
+            simulateRecordVideo(videoUrl, "browser-dom", gen2, secondGenDone)
+            simulateRecordVideo(videoUrl, "browser-dom", gen2, secondGenDone)
+
+            assertTrue("Expected 1 IO launch in gen2", secondGenDone.await(5, TimeUnit.SECONDS))
+            assertEquals(3, ioLaunches.get())
         } finally {
             coordinator.cancel()
         }
