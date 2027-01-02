@@ -2,6 +2,7 @@ package com.videoextractor.app
 
 import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.engine.SniffHelper
+import com.videoextractor.app.engine.WebViewInterceptResult
 import com.videoextractor.app.engine.WebViewSessionCoordinator
 import com.videoextractor.app.engine.XWebCapture
 import com.videoextractor.app.model.ExtractResult
@@ -14,8 +15,12 @@ import org.json.JSONTokener
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.IOException
+import java.io.InputStream
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -428,5 +433,198 @@ class WebViewOffloadTest {
         } finally {
             coordinator.cancel()
         }
+    }
+
+    private class TrackingInputStream(
+        bytes: ByteArray = byteArrayOf(1, 2, 3, 4),
+        private val throwOnClose: Boolean = false,
+    ) : InputStream() {
+        private val delegate = ByteArrayInputStream(bytes)
+        val closed = AtomicBoolean(false)
+        val closeCount = AtomicInteger(0)
+
+        override fun read(): Int = delegate.read()
+
+        override fun close() {
+            closed.set(true)
+            closeCount.incrementAndGet()
+            delegate.close()
+            if (throwOnClose) {
+                throw IOException("Simulated reset socket on close")
+            }
+        }
+    }
+
+    private fun proxiedResponse(body: InputStream, mimeType: String = "video/mp4"): WebViewInterceptResult.Proxied =
+        WebViewInterceptResult.Proxied(
+            mimeType = mimeType,
+            encoding = null,
+            statusCode = 200,
+            reasonPhrase = "OK",
+            responseHeaders = emptyMap(),
+            body = body,
+        )
+
+    @Test
+    fun interceptSniffRequestSkipsProxyAfterCompletionOrCoordinatorCancel() {
+        val mainDispatcher = singleThreadDispatcher("test-main")
+        val defaultDispatcher = singleThreadDispatcher("test-default")
+        val ioDispatcher = singleThreadDispatcher("test-io")
+        val coordinator = WebViewSessionCoordinator(defaultDispatcher, ioDispatcher, mainDispatcher)
+        val deferred = CompletableDeferred<ExtractResult?>()
+        val proxyCalls = AtomicInteger(0)
+
+        try {
+            // Case 1: deferred is already completed.
+            deferred.complete(null)
+            val completedResult = SniffHelper.interceptSniffRequest(
+                canonicalUrl = "https://vimeo.com/123456789",
+                requestUrl = "https://cdn.example.com/subresource.js",
+                referer = "https://vimeo.com/",
+                isSessionActive = { !deferred.isCompleted && coordinator.isActive },
+                proxyRequest = {
+                    proxyCalls.incrementAndGet()
+                    proxiedResponse(TrackingInputStream())
+                },
+            )
+            assertTrue("Expected Blocked response after completion", completedResult is WebViewInterceptResult.Blocked)
+            assertFalse((completedResult as WebViewInterceptResult.Blocked).stopNavigation)
+            assertEquals("Zero proxy calls allowed after deferred completion", 0, proxyCalls.get())
+
+            // Case 2: deferred is not completed, but coordinator is cancelled/inactive.
+            val activeDeferred = CompletableDeferred<ExtractResult?>()
+            coordinator.cancel()
+            val inactiveResult = SniffHelper.interceptSniffRequest(
+                canonicalUrl = "https://www.tiktok.com/@user/video/7321000000000000001",
+                requestUrl = "https://www.tiktok.com/api/item/detail/",
+                referer = "https://www.tiktok.com/",
+                isSessionActive = { !activeDeferred.isCompleted && coordinator.isActive },
+                proxyRequest = {
+                    proxyCalls.incrementAndGet()
+                    proxiedResponse(TrackingInputStream(), mimeType = "application/json")
+                },
+            )
+            assertTrue("Expected Blocked response after coordinator cancel", inactiveResult is WebViewInterceptResult.Blocked)
+            assertEquals("Zero proxy calls allowed after coordinator cancel", 0, proxyCalls.get())
+        } finally {
+            coordinator.cancel()
+        }
+    }
+
+    @Test
+    fun interceptSniffRequestClosesBodyOnNonStructuredMediaCaptureAndSwallowsCloseError() {
+        val mediaBody = TrackingInputStream()
+        val captured = AtomicReference<Pair<String, String?>?>()
+        val mediaUrl = "https://cdn.example.com/streams/video.mp4"
+
+        val mediaResult = SniffHelper.interceptSniffRequest(
+            canonicalUrl = "https://vimeo.com/123456789",
+            requestUrl = mediaUrl,
+            referer = "https://vimeo.com/123456789",
+            isSessionActive = { true },
+            proxyRequest = { proxiedResponse(mediaBody) },
+            onMediaCaptured = { url, ref -> captured.set(url to ref) },
+        )
+
+        assertEquals(mediaUrl to "https://vimeo.com/123456789", captured.get())
+        assertTrue("Captured media body must be closed immediately", mediaBody.closed.get())
+        assertEquals(1, mediaBody.closeCount.get())
+        assertTrue("Captured media must return Blocked response instead of open stream", mediaResult is WebViewInterceptResult.Blocked)
+        assertFalse((mediaResult as WebViewInterceptResult.Blocked).stopNavigation)
+
+        // Closing a reset socket must not crash Chromium IO threads.
+        val failingBody = TrackingInputStream(throwOnClose = true)
+        val failingResult = SniffHelper.interceptSniffRequest(
+            canonicalUrl = "https://vimeo.com/123456789",
+            requestUrl = mediaUrl,
+            referer = null,
+            isSessionActive = { true },
+            proxyRequest = { proxiedResponse(failingBody) },
+        )
+        assertTrue("Close must still be attempted when body throws IOException", failingBody.closed.get())
+        assertTrue("IOException on close must be swallowed and return Blocked", failingResult is WebViewInterceptResult.Blocked)
+
+        // Non-media subresources on non-structured pages must continue streaming while active.
+        val htmlBody = TrackingInputStream()
+        val htmlProxied = proxiedResponse(htmlBody, mimeType = "text/html")
+        val htmlResult = SniffHelper.interceptSniffRequest(
+            canonicalUrl = "https://vimeo.com/123456789",
+            requestUrl = "https://vimeo.com/123456789",
+            referer = null,
+            isSessionActive = { true },
+            proxyRequest = { htmlProxied },
+        )
+        assertSame("Non-media page HTML must remain proxied", htmlProxied, htmlResult)
+        assertFalse("Non-media body must stay open", htmlBody.closed.get())
+    }
+
+    @Test
+    fun interceptSniffRequestClosesBodyOnPostCaptureRace() {
+        val deferred = CompletableDeferred<ExtractResult?>()
+        val raceBody = TrackingInputStream()
+        val captured = AtomicBoolean(false)
+
+        val result = SniffHelper.interceptSniffRequest(
+            canonicalUrl = "https://vimeo.com/123456789",
+            requestUrl = "https://cdn.example.com/streams/late-video.mp4",
+            referer = "https://vimeo.com/",
+            isSessionActive = { !deferred.isCompleted },
+            proxyRequest = {
+                // Simulate another thread completing the sniff while this proxy call was in flight.
+                deferred.complete(null)
+                proxiedResponse(raceBody)
+            },
+            onMediaCaptured = { _, _ -> captured.set(true) },
+        )
+
+        assertTrue("In-flight body must be closed when session completes mid-request", raceBody.closed.get())
+        assertFalse("onMediaCaptured must not fire after completion race", captured.get())
+        assertTrue("Post-capture race must return Blocked response", result is WebViewInterceptResult.Blocked)
+        assertFalse((result as WebViewInterceptResult.Blocked).stopNavigation)
+    }
+
+    @Test
+    fun interceptSniffRequestPreservesStreamingForStructuredTargetsWhileActive() {
+        val structuredPages = listOf(
+            "https://www.douyin.com/video/7321000000000000001",
+            "https://www.tiktok.com/@user/video/7321000000000000001",
+            "https://x.com/example/status/7321000000000000001",
+            "https://h5.m.goofish.com/item?id=987654321",
+        )
+        for (pageUrl in structuredPages) {
+            assertTrue("Expected structured target for $pageUrl", SniffHelper.requiresStructuredTarget(pageUrl))
+            val body = TrackingInputStream()
+            val proxied = proxiedResponse(body)
+            val captured = AtomicBoolean(false)
+
+            val result = SniffHelper.interceptSniffRequest(
+                canonicalUrl = pageUrl,
+                requestUrl = "https://cdn.example.com/video.mp4",
+                referer = pageUrl,
+                isSessionActive = { true },
+                proxyRequest = { proxied },
+                onMediaCaptured = { _, _ -> captured.set(true) },
+            )
+
+            assertSame("Structured target $pageUrl must keep receiving proxied stream while active", proxied, result)
+            assertFalse("Structured target $pageUrl must not close stream while active", body.closed.get())
+            assertFalse("Structured target $pageUrl must not trigger media-sniff completion", captured.get())
+        }
+
+        // Once a structured target completes, in-flight responses are still closed and blocked.
+        val deferred = CompletableDeferred<ExtractResult?>()
+        val postCompleteBody = TrackingInputStream()
+        val postCompleteResult = SniffHelper.interceptSniffRequest(
+            canonicalUrl = "https://www.douyin.com/video/7321000000000000001",
+            requestUrl = "https://cdn.example.com/video.mp4",
+            referer = null,
+            isSessionActive = { !deferred.isCompleted },
+            proxyRequest = {
+                deferred.complete(null)
+                proxiedResponse(postCompleteBody)
+            },
+        )
+        assertTrue("Structured target in-flight body must close after completion", postCompleteBody.closed.get())
+        assertTrue("Structured target post-capture race must return Blocked", postCompleteResult is WebViewInterceptResult.Blocked)
     }
 }
