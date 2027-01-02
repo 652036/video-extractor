@@ -319,6 +319,54 @@ object SniffHelper {
         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
     }
 
+    internal fun interceptSniffRequest(
+        canonicalUrl: String,
+        requestUrl: String?,
+        referer: String?,
+        isSessionActive: () -> Boolean,
+        proxyRequest: () -> WebViewInterceptResult,
+        onBlockedNavigation: (reason: String) -> Unit = {},
+        onMediaCaptured: (mediaUrl: String, referer: String?) -> Unit = { _, _ -> },
+    ): WebViewInterceptResult {
+        if (!isSessionActive()) {
+            return WebViewInterceptResult.Blocked(
+                reason = "Sniff session already completed",
+                stopNavigation = false,
+            )
+        }
+        return when (val result = proxyRequest()) {
+            is WebViewInterceptResult.Blocked -> {
+                if (result.stopNavigation) {
+                    onBlockedNavigation(result.reason)
+                }
+                result
+            }
+            is WebViewInterceptResult.Proxied -> {
+                if (!isSessionActive()) {
+                    runCatching { result.body.close() }
+                    return WebViewInterceptResult.Blocked(
+                        reason = "Sniff session already completed",
+                        stopNavigation = false,
+                    )
+                }
+                if (!requestUrl.isNullOrBlank() &&
+                    !requiresStructuredTarget(canonicalUrl) &&
+                    looksLikeMediaUrl(requestUrl)
+                ) {
+                    onMediaCaptured(requestUrl, referer)
+                    runCatching { result.body.close() }
+                    return WebViewInterceptResult.Blocked(
+                        reason = "Media URL captured",
+                        stopNavigation = false,
+                    )
+                }
+                result
+            }
+            is WebViewInterceptResult.NetworkError -> result
+            WebViewInterceptResult.AllowNative -> result
+        }
+    }
+
     fun checkWebViewUrlBlocked(url: String?): String? {
         if (url.isNullOrBlank()) return null
         if (UrlUtils.isNonPublicUrl(url)) return UrlUtils.NON_PUBLIC_HOST_ERROR
@@ -1028,32 +1076,32 @@ class WebViewSniffer internal constructor(
                         view: WebView?,
                         request: WebResourceRequest?,
                     ): WebResourceResponse? {
-                        val reqUrl = request?.url?.toString()
-                        val activeClient = proxyClient ?: HttpClients.webViewProxy
-                        val result = WebViewRequestProxy.interceptRequest(
-                            request = request,
-                            client = activeClient,
-                            dns = webViewDns ?: activeClient.dns,
-                            nonGetPolicy = NonGetRequestPolicy.BlockAll,
-                        )
-                        return when (result) {
-                            is WebViewInterceptResult.Blocked -> {
-                                if (result.stopNavigation) {
-                                    if (!deferred.isCompleted) deferred.complete(ExtractResult.Blocked(result.reason))
-                                    view?.let { blockedView -> blockedView.post { blockedView.stopLoading() } }
-                                }
-                                result.toWebResourceResponse()
-                            }
-                            is WebViewInterceptResult.Proxied -> {
-                                if (!reqUrl.isNullOrBlank() && !deferred.isCompleted && SniffHelper.looksLikeMediaUrl(reqUrl)) {
-                                    val ref = request.requestHeaders?.get("Referer")
-                                    completeVideo(reqUrl, "webview-sniff", refererOverride = ref)
-                                }
-                                result.toWebResourceResponse()
-                            }
-                            is WebViewInterceptResult.NetworkError -> result.toWebResourceResponse()
-                            WebViewInterceptResult.AllowNative -> null
+                        if (deferred.isCompleted || !coordinator.isActive) {
+                            return SniffHelper.blockedWebResponse()
                         }
+                        val reqUrl = request?.url?.toString()
+                        return SniffHelper.interceptSniffRequest(
+                            canonicalUrl = canonicalUrl,
+                            requestUrl = reqUrl,
+                            referer = request?.requestHeaders?.get("Referer"),
+                            isSessionActive = { !deferred.isCompleted && coordinator.isActive },
+                            proxyRequest = {
+                                val activeClient = proxyClient ?: HttpClients.webViewProxy
+                                WebViewRequestProxy.interceptRequest(
+                                    request = request,
+                                    client = activeClient,
+                                    dns = webViewDns ?: activeClient.dns,
+                                    nonGetPolicy = NonGetRequestPolicy.BlockAll,
+                                )
+                            },
+                            onBlockedNavigation = { reason ->
+                                if (!deferred.isCompleted) deferred.complete(ExtractResult.Blocked(reason))
+                                view?.let { blockedView -> blockedView.post { blockedView.stopLoading() } }
+                            },
+                            onMediaCaptured = { mediaUrl, referer ->
+                                completeVideo(mediaUrl, "webview-sniff", refererOverride = referer)
+                            },
+                        ).toWebResourceResponse()
                     }
                 }
 
