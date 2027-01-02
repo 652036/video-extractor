@@ -165,6 +165,18 @@ async def _probe_async(url: str, page_url: str | None, headers: dict | None) -> 
             await response.aclose()
 
 
+def _probed_url_fields(result: dict) -> tuple[str, ...]:
+    """Return media URL fields that will be immediately probed via the DNS-pinned client."""
+    merge_metadata = bool(result.get("needs_merge")) and result.get("extractor") in {"yt-dlp", "you-get"}
+    if merge_metadata:
+        target = result.get("preview_direct_url")
+        return ("preview_direct_url",) if isinstance(target, str) and target else ()
+    direct = result.get("direct_url")
+    if not isinstance(direct, str) or not direct:
+        return ()
+    return ("direct_url", "preview_direct_url")
+
+
 def _prepare_validation(result: dict) -> tuple[dict | None, dict | None]:
     out = dict(result)
     # A yt-dlp or you-get merge result describes formats, not a verified downloadable single file.
@@ -179,6 +191,7 @@ def _prepare_validation(result: dict) -> tuple[dict | None, dict | None]:
                 preview_available=False,
                 preview_direct_url=None,
                 media_warning=out.get("media_warning") or "该视频需要合并音视频轨道，暂无可用的单文件预览",
+                _url_policy_checked=True,
             )
             return out, None
         return {"ok": False, "error": "解析结果缺少可检查的媒体地址", "resolved_url": out.get("resolved_url")}, None
@@ -220,6 +233,7 @@ def _finalize_validation(
                 media_warning=probe["error"],
                 preview_available=False,
                 preview_direct_url=None,
+                _url_policy_checked=True,
             )
             if browser_cookie_download:
                 # Browser cookies are loaded by yt-dlp, not flattened into this HTTP probe.
@@ -239,6 +253,7 @@ def _finalize_validation(
         media_verification="manifest" if manifest else "header",
         preview_available=not manifest,
         _media_checked=True,
+        _url_policy_checked=True,
     )
     if not merge_metadata:
         if manifest:
@@ -280,7 +295,7 @@ def validate_result(result: dict) -> dict:
     # WebParser validates each backend before racing; its enclosing worker must not re-probe it.
     if result.get("_media_checked") is True:
         return result
-    violation = blocked_result_url(result)
+    violation = blocked_result_url(result, skip_dns_fields=_probed_url_fields(result))
     if violation:
         field, blocked = violation
         return {"ok": False, "blocked": True, "error": f"不支持会员/DRM 平台：{blocked}（{field}）"}
@@ -320,7 +335,7 @@ async def validate_result_async(result: dict) -> dict:
         return result
     if result.get("_media_checked") is True:
         return result
-    violation = await async_blocked_result_url(result)
+    violation = await async_blocked_result_url(result, skip_dns_fields=_probed_url_fields(result))
     if violation:
         field, blocked = violation
         return {"ok": False, "blocked": True, "error": f"不支持会员/DRM 平台：{blocked}（{field}）"}

@@ -550,7 +550,6 @@ def test_audio_preview_offloads_cookie_jar_and_reuses_shared_client(monkeypatch,
         monkeypatch.setattr(main_mod, "_AUDIO_JOBS", store)
         monkeypatch.setattr(main_mod, "PREVIEW_RATE", SlidingWindowRateLimiter(limit=100, window=60.0))
         monkeypatch.setattr(main_mod, "PREVIEW_ADMISSION", CapacityLimiter(4))
-        monkeypatch.setattr(main_mod, "ensure_allowed_url", lambda _url: None)
         monkeypatch.setattr(preview_mod, "_CLIENT", None)
 
         orig_cookie_jar = main_mod.httpx_cookie_jar

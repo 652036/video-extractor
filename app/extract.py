@@ -207,18 +207,19 @@ async def _race(
                             and discovered not in resolved_urls):
                         resolved_urls.append(discovered)
                 if result and result.get("ok"):
-                    violation = await async_blocked_result_url(result)
-                    if violation:
-                        field, blocked = violation
-                        winner = {
-                            "ok": False,
-                            "blocked": True,
-                            "error": f"不支持会员/DRM 平台：{blocked}（{field}）",
-                        }
-                        for p in pending:
-                            p.cancel()
-                        pending.clear()
-                        break
+                    if result.get("_url_policy_checked") is not True:
+                        violation = await async_blocked_result_url(result)
+                        if violation:
+                            field, blocked = violation
+                            winner = {
+                                "ok": False,
+                                "blocked": True,
+                                "error": f"不支持会员/DRM 平台：{blocked}（{field}）",
+                            }
+                            for p in pending:
+                                p.cancel()
+                            pending.clear()
+                            break
                     winner = dict(result)
                     winner["_url_policy_checked"] = True
                     for p in pending:

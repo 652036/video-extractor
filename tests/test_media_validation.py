@@ -784,3 +784,179 @@ def test_async_pooled_client_reuses_loopback_tcp_connections_on_206_and_closes_o
     asyncio.run(scenario())
     assert requests_served == 4
     assert accepted_connections == 1
+
+
+def test_validation_skips_preflight_dns_for_probed_fields_and_sets_url_policy_checked(monkeypatch):
+    import socket
+    from app import extract, network
+
+    dns_hosts: list[str] = []
+
+    def counting_getaddrinfo(host, port, type=0):
+        dns_hosts.append(host)
+        ip = "10.0.0.5" if host == "private.example" else "93.184.216.34"
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, port))]
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", counting_getaddrinfo)
+
+    def mp4_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            206,
+            headers={"Content-Range": f"bytes 0-{len(MP4) - 1}/{len(MP4)}", "Content-Type": "video/mp4"},
+            content=MP4,
+        )
+
+    install_transport(monkeypatch, mp4_handler)
+    real_policy_async_client = media_validation.policy_async_client
+    monkeypatch.setattr(
+        media_validation,
+        "policy_async_client",
+        lambda **kwargs: real_policy_async_client(transport=httpx.MockTransport(mp4_handler), **kwargs),
+    )
+
+    candidate = {
+        "ok": True,
+        "extractor": "share-page",
+        "page_url": "https://page.example/video/1",
+        "direct_url": "https://cdn.example/video.mp4",
+        "preview_direct_url": "https://preview.example/preview.mp4",
+        "thumbnail": "https://thumb.example/poster.jpg",
+    }
+
+    # 1. Sync validate_result: pre-flight resolves page_url + thumbnail; probes resolve direct_url + preview_direct_url once each.
+    dns_hosts.clear()
+    with cookie_scope(CookieOpts()):
+        sync_checked = media_validation.validate_result(candidate)
+    assert sync_checked["ok"] is True
+    assert sync_checked["_url_policy_checked"] is True
+    assert sync_checked["_media_checked"] is True
+    assert dns_hosts == ["page.example", "thumb.example", "cdn.example", "preview.example"]
+
+    # 2. Async validate_result_async: same 4 total lookups (no pre-flight duplicate for probed media fields).
+    async def run_async_checks():
+        await media_validation.close_client()
+        dns_hosts.clear()
+        with cookie_scope(CookieOpts()):
+            async_checked = await media_validation.validate_result_async(candidate)
+        assert async_checked["ok"] is True
+        assert async_checked["_url_policy_checked"] is True
+        assert async_checked["_media_checked"] is True
+        assert set(dns_hosts) == {"page.example", "thumb.example", "cdn.example", "preview.example"}
+        assert len(dns_hosts) == 4
+
+        # 3. _race skips async_blocked_result_url when _url_policy_checked is True.
+        race_calls: list[dict] = []
+        orig_async_blocked = extract.async_blocked_result_url
+
+        async def spy_async_blocked(res):
+            race_calls.append(res)
+            return await orig_async_blocked(res)
+
+        monkeypatch.setattr(extract, "async_blocked_result_url", spy_async_blocked)
+
+        class CheckedAsyncEngine:
+            name = "checked-async"
+
+            async def extract_async(self, _url: str) -> dict:
+                return dict(async_checked)
+
+        winner, errors, _ = await extract._race(
+            [CheckedAsyncEngine()],
+            "https://page.example/video/1",
+            deadline=asyncio.get_running_loop().time() + 10.0,
+            per_timeout=5.0,
+        )
+        assert winner is not None and winner["ok"] is True
+        assert winner["_url_policy_checked"] is True
+        assert errors == []
+        assert race_calls == []
+
+        # 4. _race still runs async_blocked_result_url when _url_policy_checked is absent.
+        async def unflagged_run_engine(_engine, _url, _timeout):
+            return {
+                "ok": True,
+                "extractor": "raw",
+                "page_url": "https://page.example/video/1",
+                "direct_url": "https://private.example/secret.mp4",
+            }
+
+        monkeypatch.setattr(extract, "_run_engine", unflagged_run_engine)
+        winner_blocked, _, _ = await extract._race(
+            [CheckedAsyncEngine()],
+            "https://page.example/video/1",
+            deadline=asyncio.get_running_loop().time() + 10.0,
+            per_timeout=5.0,
+        )
+        assert winner_blocked is not None
+        assert winner_blocked["ok"] is False
+        assert winner_blocked.get("blocked") is True
+        assert len(race_calls) == 1
+        await media_validation.close_client()
+
+    asyncio.run(run_async_checks())
+
+    # 5. Unprobed merge_metadata URLs (direct_url when preview_direct_url is absent) are always resolved in pre-flight.
+    dns_hosts.clear()
+    with cookie_scope(CookieOpts()):
+        merge_ok = media_validation.validate_result(
+            {
+                "ok": True,
+                "extractor": "yt-dlp",
+                "needs_merge": True,
+                "page_url": "https://page.example/video/2",
+                "direct_url": "https://unprobed.example/video_only.mp4",
+                "preview_direct_url": None,
+                "thumbnail": "https://thumb.example/poster.jpg",
+            }
+        )
+    assert merge_ok["ok"] is True
+    assert merge_ok["media_verification"] == "requires_merge"
+    assert merge_ok["_url_policy_checked"] is True
+    assert dns_hosts == ["page.example", "unprobed.example", "thumb.example"]
+
+    dns_hosts.clear()
+    with cookie_scope(CookieOpts()):
+        merge_blocked = media_validation.validate_result(
+            {
+                "ok": True,
+                "extractor": "yt-dlp",
+                "needs_merge": True,
+                "page_url": "https://page.example/video/3",
+                "direct_url": "https://private.example/video_only.mp4",
+                "preview_direct_url": None,
+            }
+        )
+    assert merge_blocked["ok"] is False
+    assert merge_blocked.get("blocked") is True
+
+    # 6. Passing fallback branches (merge_metadata with 403 preview, browser_cookie_download fallback) set _url_policy_checked=True.
+    install_transport(monkeypatch, lambda _req: httpx.Response(403, content=b"Forbidden"))
+    with cookie_scope(CookieOpts()):
+        merge_fallback = media_validation.validate_result(
+            {
+                "ok": True,
+                "extractor": "yt-dlp",
+                "needs_merge": True,
+                "page_url": "https://page.example/video/4",
+                "direct_url": "https://unprobed.example/v.mp4",
+                "preview_direct_url": "https://preview.example/p.mp4",
+            }
+        )
+    assert merge_fallback["ok"] is True
+    assert merge_fallback["media_verification"] == "preview_unavailable"
+    assert merge_fallback["preview_direct_url"] is None
+    assert merge_fallback["_url_policy_checked"] is True
+
+    with cookie_scope(CookieOpts(cookies_from_browser="chrome")):
+        browser_fallback = media_validation.validate_result(
+            {
+                "ok": True,
+                "extractor": "yt-dlp",
+                "needs_merge": False,
+                "page_url": "https://page.example/video/5",
+                "direct_url": "https://cdn.example/v.mp4",
+            }
+        )
+    assert browser_fallback["ok"] is True
+    assert browser_fallback["direct_url"] is None
+    assert browser_fallback["_url_policy_checked"] is True

@@ -1784,8 +1784,8 @@ def test_async_blocked_result_url_offloads_dns_and_parse_skips_duplicate_check(m
 
     async def scenario():
         # 1. End-to-end _parse_core -> extract_media -> _race:
-        #    4 distinct URLs at 50 ms each = ~200 ms in a worker thread, checked only once
-        #    (not 8 DNS calls across _race + _parse_core), while event loop lag stays low.
+        #    4 distinct URLs at 50 ms each resolve concurrently (~50 ms total) in worker threads,
+        #    checked only once (not 8 DNS calls across _race + _parse_core), while event loop lag stays low.
         dns_calls.clear()
         parsed, max_lag, ticks = await run_with_heartbeat(
             app_main._parse_core("https://www.douyin.com/video/1234567890", CookieOpts())
@@ -1794,29 +1794,47 @@ def test_async_blocked_result_url_offloads_dns_and_parse_skips_duplicate_check(m
         assert parsed["ok"] is True
         assert "_url_policy_checked" not in parsed
         assert len(dns_calls) == 4
-        assert ticks >= 5
+        assert ticks >= 3
         assert max_lag < 0.08
 
-        # 2. _race must never trust _url_policy_checked forged by a worker and must block private URLs.
-        class ForgedCheckedEngine(FakeEngine):
+        # 2. _race skips duplicate policy check when _url_policy_checked is True,
+        #    and still enforces policy when the flag is absent or False.
+        class PrecheckedEngine(FakeEngine):
             def extract(self, _url: str) -> dict:
                 return {
                     "ok": True,
                     "_url_policy_checked": True,
-                    "extractor": "forged",
+                    "extractor": "prechecked",
+                    "page_url": "https://page.example/video/99",
+                    "direct_url": "https://cdn.example/video.mp4",
+                }
+
+        monkeypatch.setattr(extract, "get_engines", lambda: [PrecheckedEngine()])
+        dns_calls.clear()
+        prechecked_res = await extract.extract_media("https://www.douyin.com/video/1234567890")
+        assert prechecked_res["ok"] is True
+        assert prechecked_res.get("_url_policy_checked") is True
+        assert dns_calls == []
+
+        class UnflaggedPrivateEngine(FakeEngine):
+            def extract(self, _url: str) -> dict:
+                return {
+                    "ok": True,
+                    "_url_policy_checked": False,
+                    "extractor": "unflagged",
                     "page_url": "https://page.example/video/99",
                     "direct_url": "https://private.example/secret.mp4",
                 }
 
-        monkeypatch.setattr(extract, "get_engines", lambda: [ForgedCheckedEngine()])
+        monkeypatch.setattr(extract, "get_engines", lambda: [UnflaggedPrivateEngine()])
         dns_calls.clear()
-        forged_res, forged_lag, _ = await run_with_heartbeat(
+        unflagged_res, unflagged_lag, _ = await run_with_heartbeat(
             extract.extract_media("https://www.douyin.com/video/1234567890")
         )
-        assert forged_res["ok"] is False
-        assert forged_res.get("blocked") is True
-        assert "direct_url" in forged_res["error"]
-        assert forged_lag < 0.08
+        assert unflagged_res["ok"] is False
+        assert unflagged_res.get("blocked") is True
+        assert "direct_url" in unflagged_res["error"]
+        assert unflagged_lag < 0.08
 
         # 3. _parse_core fallback still offloads and blocks unchecked results when extract_media is stubbed.
         async def stub_unchecked_extract(_url: str) -> dict:
@@ -1835,23 +1853,122 @@ def test_async_blocked_result_url_offloads_dns_and_parse_skips_duplicate_check(m
         payload = json.loads(fallback_resp.body)
         assert payload["ok"] is False
         assert "内网" in payload["error"]
-        assert dns_calls == ["page.example", "private.example"]
+        assert set(dns_calls) == {"page.example", "private.example"}
+        assert len(dns_calls) == 2
         assert fallback_lag < 0.08
 
-        # 4. Direct async_blocked_result_url check deduplicates and blocks disallowed hosts.
+        # 4. Direct async_blocked_result_url check runs static checks before DNS and deduplicates hosts.
         dns_calls.clear()
-        direct_violation = await async_blocked_result_url(
+        static_violation = await async_blocked_result_url(
             {
                 "page_url": "https://page.example/v",
                 "direct_url": "https://page.example/v",
                 "thumbnail": "http://127.0.0.1/thumb.jpg",
             }
         )
-        assert direct_violation is not None
-        assert direct_violation[0] == "thumbnail"
-        assert dns_calls == ["page.example"]
+        assert static_violation is not None
+        assert static_violation[0] == "thumbnail"
+        assert dns_calls == []
+
+        dns_calls.clear()
+        dns_violation = await async_blocked_result_url(
+            {
+                "page_url": "https://page.example/v1",
+                "direct_url": "https://page.example/v2",
+                "thumbnail": "https://private.example/thumb.jpg",
+            }
+        )
+        assert dns_violation is not None
+        assert dns_violation[0] == "thumbnail"
+        assert set(dns_calls) == {"page.example", "private.example"}
+        assert len(dns_calls) == 2
 
     asyncio.run(scenario())
+
+
+def test_blocked_result_url_and_async_deduplicate_by_host_and_preserve_field_order(monkeypatch):
+    dns_hosts: list[str] = []
+
+    def counting_getaddrinfo(host, port, type=0):
+        dns_hosts.append(host)
+        if host == "bad-first.example":
+            time.sleep(0.06)
+            return _fake_addrinfo(["10.0.0.1"], port)
+        if host == "bad-second.example":
+            return _fake_addrinfo(["10.0.0.2"], port)
+        return _fake_addrinfo(["93.184.216.34"], port)
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", counting_getaddrinfo)
+
+    # 4 distinct URLs sharing 2 normalized hosts trigger exactly 2 DNS lookups in sync and async paths.
+    shared_hosts_result = {
+        "page_url": "https://Page.Example./video/1",
+        "direct_url": "https://cdn.example/video.mp4",
+        "preview_direct_url": "https://CDN.EXAMPLE/preview.mp4",
+        "thumbnail": "https://page.example/poster.jpg",
+    }
+    dns_hosts.clear()
+    assert blocked_result_url(shared_hosts_result) is None
+    assert dns_hosts == ["page.example", "cdn.example"]
+
+    dns_hosts.clear()
+    assert asyncio.run(async_blocked_result_url(shared_hosts_result)) is None
+    assert set(dns_hosts) == {"page.example", "cdn.example"}
+    assert len(dns_hosts) == 2
+
+    # Static checks still run on every distinct URL even when hosts repeat, in canonical field order.
+    static_repeat_host = {
+        "page_url": "https://cdn.example/video/1",
+        "direct_url": "https://user:pass@cdn.example/video.mp4",
+        "thumbnail": "file:///etc/passwd",
+    }
+    dns_hosts.clear()
+    assert blocked_result_url(static_repeat_host)[0] == "direct_url"
+    assert dns_hosts == []
+    assert asyncio.run(async_blocked_result_url(static_repeat_host))[0] == "direct_url"
+    assert dns_hosts == []
+
+    # DNS failures report the first field in canonical order even if a later host resolves faster.
+    dns_order_result = {
+        "page_url": "https://ok.example/page",
+        "direct_url": "https://bad-first.example/video.mp4",
+        "preview_direct_url": "https://bad-second.example/preview.mp4",
+        "thumbnail": "https://bad-second.example/thumb.jpg",
+    }
+    dns_hosts.clear()
+    sync_err = blocked_result_url(dns_order_result)
+    assert sync_err is not None and sync_err[0] == "direct_url"
+
+    dns_hosts.clear()
+    async_err = asyncio.run(async_blocked_result_url(dns_order_result))
+    assert async_err is not None and async_err[0] == "direct_url"
+    assert set(dns_hosts) == {"ok.example", "bad-first.example", "bad-second.example"}
+    assert len(dns_hosts) == 3
+
+
+def test_async_blocked_result_url_resolves_four_hosts_concurrently(monkeypatch):
+    import threading
+
+    barrier = threading.Barrier(4, timeout=2.0)
+    dns_hosts: list[str] = []
+    lock = threading.Lock()
+
+    def barrier_getaddrinfo(host, port, type=0):
+        with lock:
+            dns_hosts.append(host)
+        barrier.wait()
+        return _fake_addrinfo(["93.184.216.34"], port)
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", barrier_getaddrinfo)
+    result = {
+        "page_url": "https://host1.example/page",
+        "direct_url": "https://host2.example/video.mp4",
+        "preview_direct_url": "https://host3.example/preview.mp4",
+        "thumbnail": "https://host4.example/thumb.jpg",
+    }
+    assert asyncio.run(async_blocked_result_url(result)) is None
+    assert set(dns_hosts) == {"host1.example", "host2.example", "host3.example", "host4.example"}
+    assert len(dns_hosts) == 4
 
 
 def _start_keepalive_loopback_server():

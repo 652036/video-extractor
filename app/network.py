@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from contextlib import nullcontext
 import ipaddress
 import logging
@@ -598,27 +599,101 @@ def configure_playwright_context(ctx: Any) -> None:
         raise
 
 
-def blocked_result_url(result: dict) -> tuple[str, str] | None:
-    """Return the first blocked URL-bearing extraction field, if any."""
-    seen: set[str] = set()
-    for field in ("page_url", "direct_url", "preview_direct_url", "thumbnail"):
+_RESULT_URL_FIELDS = ("page_url", "direct_url", "preview_direct_url", "thumbnail")
+
+
+def _resolve_policy_host(hostname: str, port: int) -> None:
+    try:
+        resolve_allowed_ips(hostname, port, require_resolution=False)
+    except OSError as exc:
+        raise BlockedUrlError(f"无法解析目标地址：{hostname}") from exc
+
+
+def _collect_result_url_dns_targets(
+    result: dict,
+    *,
+    skip_dns_fields: Collection[str] = (),
+) -> tuple[tuple[str, str] | None, list[tuple[str, str, int]]]:
+    """Run static URL checks in canonical field order and collect unique hostnames needing DNS."""
+    static_cache: dict[str, tuple[str, int, str | None]] = {}
+    seen_hosts: set[str] = set()
+    targets: list[tuple[str, str, int]] = []
+    skip_set = frozenset(skip_dns_fields)
+
+    for field in _RESULT_URL_FIELDS:
         value = result.get(field)
         if not isinstance(value, str):
             continue
         candidate = value.strip()
-        if not candidate or candidate in seen:
+        if not candidate:
             continue
-        seen.add(candidate)
-        blocked = is_blocked(candidate)
-        if blocked:
-            return field, blocked
+        cached = static_cache.get(candidate)
+        if cached is None:
+            blocked = is_blocked(candidate)
+            if blocked:
+                return (field, blocked), []
+            try:
+                cached = _validate_url_static(candidate)
+            except BlockedUrlError as exc:
+                return (field, str(exc)), []
+            static_cache[candidate] = cached
+        if field in skip_set:
+            continue
+        normalized, effective_port, ip_literal = cached
+        if ip_literal is None and normalized not in seen_hosts:
+            seen_hosts.add(normalized)
+            targets.append((field, normalized, effective_port))
+
+    return None, targets
+
+
+def blocked_result_url(
+    result: dict,
+    *,
+    skip_dns_fields: Collection[str] = (),
+) -> tuple[str, str] | None:
+    """Return the first blocked URL-bearing extraction field, if any."""
+    violation, targets = _collect_result_url_dns_targets(result, skip_dns_fields=skip_dns_fields)
+    if violation is not None:
+        return violation
+    for field, hostname, effective_port in targets:
         try:
-            ensure_allowed_url(candidate)
+            _resolve_policy_host(hostname, effective_port)
         except BlockedUrlError as exc:
             return field, str(exc)
     return None
 
 
-async def async_blocked_result_url(result: dict) -> tuple[str, str] | None:
-    """Offload URL policy checks and synchronous DNS lookups off the event loop."""
-    return await anyio.to_thread.run_sync(blocked_result_url, result)
+async def async_blocked_result_url(
+    result: dict,
+    *,
+    skip_dns_fields: Collection[str] = (),
+) -> tuple[str, str] | None:
+    """Run static URL checks in field order and resolve unique hostnames concurrently off-loop."""
+    violation, targets = _collect_result_url_dns_targets(result, skip_dns_fields=skip_dns_fields)
+    if violation is not None or not targets:
+        return violation
+    if len(targets) == 1:
+        field, hostname, effective_port = targets[0]
+        try:
+            await anyio.to_thread.run_sync(_resolve_policy_host, hostname, effective_port)
+        except BlockedUrlError as exc:
+            return field, str(exc)
+        return None
+
+    errors: list[tuple[str, str] | None] = [None] * len(targets)
+
+    async def _check_one(index: int, field: str, hostname: str, effective_port: int) -> None:
+        try:
+            await anyio.to_thread.run_sync(_resolve_policy_host, hostname, effective_port)
+        except BlockedUrlError as exc:
+            errors[index] = (field, str(exc))
+
+    async with anyio.create_task_group() as tg:
+        for idx, (field, hostname, effective_port) in enumerate(targets):
+            tg.start_soon(_check_one, idx, field, hostname, effective_port)
+
+    for err in errors:
+        if err is not None:
+            return err
+    return None

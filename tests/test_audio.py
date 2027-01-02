@@ -637,7 +637,6 @@ def test_audio_preview_reuses_shared_client_across_range_requests_and_errors(mon
     monkeypatch.setattr(main, "_AUDIO_JOBS", store)
     monkeypatch.setattr(main, "PREVIEW_RATE", SlidingWindowRateLimiter(limit=100, window=60.0))
     monkeypatch.setattr(main, "PREVIEW_ADMISSION", limiter)
-    monkeypatch.setattr(main, "ensure_allowed_url", lambda _url: None)
     monkeypatch.setattr(preview, "_CLIENT", None)
 
     clients: list[httpx.AsyncClient] = []
@@ -767,7 +766,6 @@ def test_audio_preview_closes_upstream_on_send_failure(monkeypatch, disconnect_a
     monkeypatch.setattr(main, "PREVIEW_ADMISSION", limiter)
     monkeypatch.setattr(main, "PREVIEW_RATE", SlidingWindowRateLimiter(limit=10, window=60.0))
     monkeypatch.setattr(main, "current", main.CookieOpts)
-    monkeypatch.setattr(main, "ensure_allowed_url", lambda _: None)
     monkeypatch.setattr(preview, "_get_client", lambda: None)
 
     class Stream(httpx.AsyncByteStream):
@@ -801,3 +799,144 @@ def test_audio_preview_closes_upstream_on_send_failure(monkeypatch, disconnect_a
         assert stream.closes == 1
 
     asyncio.run(scenario())
+
+
+def test_audio_preview_cold_connection_resolves_dns_once_and_blocks_rebinding(monkeypatch, tmp_path: Path):
+    import socket
+    import httpcore
+
+    mp3_payload = b"ID3\x04\x00\x00\x00\x00\x00\x00" + bytes(range(64))
+    server_hits: list[str] = []
+
+    class _AudioHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            server_hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "audio/mpeg")
+            self.send_header("Content-Length", str(len(mp3_payload)))
+            self.end_headers()
+            self.wfile.write(mp3_payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _AudioHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    store = JobStore(ttl=3600.0, max_jobs=10, download_dir=tmp_path, cookie_upload_dir=tmp_path)
+    limiter = CapacityLimiter(4)
+    monkeypatch.setattr(main, "_AUDIO_JOBS", store)
+    monkeypatch.setattr(main, "PREVIEW_RATE", SlidingWindowRateLimiter(limit=100, window=60.0))
+    monkeypatch.setattr(main, "PREVIEW_ADMISSION", limiter)
+    monkeypatch.setattr(preview, "_CLIENT", None)
+
+    dns_calls: list[tuple[str, int]] = []
+    dns_answers = ["93.184.216.34"]
+
+    def fake_getaddrinfo(host, p, type=0):
+        dns_calls.append((host, p))
+        ip = dns_answers[0]
+        return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (ip, p))]
+
+    monkeypatch.setattr(network.socket, "getaddrinfo", fake_getaddrinfo)
+
+    orig_auto_connect = httpcore._backends.auto.AutoBackend.connect_tcp
+
+    async def loopback_connect(self, host, p, *args, **kwargs):
+        assert host == "93.184.216.34"
+        return await orig_auto_connect(self, "127.0.0.1", p, *args, **kwargs)
+
+    monkeypatch.setattr(httpcore._backends.auto.AutoBackend, "connect_tcp", loopback_connect)
+
+    public_job = store.create(
+        page_url="https://www.youtube.com/watch?v=coldaudio",
+        title="Cold Audio",
+        ext="mp3",
+        filesize=len(mp3_payload),
+        thumbnail=None,
+        extractor="direct-audio",
+        platform="example.test",
+        direct_url=f"http://audio-cdn.example.test:{port}/track.mp3",
+        extra={
+            "source_ext": "mp3",
+            "audio_only": True,
+            "preview_available": True,
+            "http_headers": {},
+        },
+    )
+    rebind_job = store.create(
+        page_url="https://www.youtube.com/watch?v=rebindaudio",
+        title="Rebind Audio",
+        ext="mp3",
+        filesize=len(mp3_payload),
+        thumbnail=None,
+        extractor="direct-audio",
+        platform="example.test",
+        direct_url=f"http://rebind-cdn.example.test:{port}/secret.mp3",
+        extra={
+            "source_ext": "mp3",
+            "audio_only": True,
+            "preview_available": True,
+            "http_headers": {},
+        },
+    )
+    static_blocked_job = store.create(
+        page_url="https://www.youtube.com/watch?v=loopbackaudio",
+        title="Loopback Audio",
+        ext="mp3",
+        filesize=len(mp3_payload),
+        thumbnail=None,
+        extractor="direct-audio",
+        platform="example.test",
+        direct_url=f"http://127.0.0.1:{port}/loopback.mp3",
+        extra={
+            "source_ext": "mp3",
+            "audio_only": True,
+            "preview_available": True,
+            "http_headers": {},
+        },
+    )
+
+    async def scenario():
+        transport = httpx.ASGITransport(app=main.app)
+        try:
+            async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
+                # 1. Cold connection resolves DNS exactly once (inside _PinnedAsyncBackend.connect_tcp).
+                resp = await client.get(f"/api/audio/preview?job={public_job.id}")
+                assert resp.status_code == 200
+                assert resp.content == mp3_payload
+                assert dns_calls == [("audio-cdn.example.test", port)]
+                assert server_hits == ["/track.mp3"]
+                assert limiter.active == 0
+
+                # 2. Private/rebinding DNS answer is rejected at connect time with 1 lookup and 0 server hits.
+                await preview.close_client()
+                dns_calls.clear()
+                dns_answers[0] = "127.0.0.1"
+                rebind_resp = await client.get(f"/api/audio/preview?job={rebind_job.id}")
+                assert rebind_resp.status_code == 502
+                assert mp3_payload not in rebind_resp.content
+                assert dns_calls == [("rebind-cdn.example.test", port)]
+                assert server_hits == ["/track.mp3"]
+                assert limiter.active == 0
+
+                # 3. Static blocked IP literal is rejected before any DNS lookup or upstream connect.
+                dns_calls.clear()
+                static_resp = await client.get(f"/api/audio/preview?job={static_blocked_job.id}")
+                assert static_resp.status_code == 502
+                assert dns_calls == []
+                assert server_hits == ["/track.mp3"]
+                assert limiter.active == 0
+        finally:
+            await preview.close_client()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
