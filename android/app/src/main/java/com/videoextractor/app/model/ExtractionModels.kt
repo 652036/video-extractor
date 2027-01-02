@@ -1,5 +1,14 @@
 package com.videoextractor.app.model
 
+data class VerifiedProbeMetadata(
+    val originUrl: String,
+    val resolvedUrl: String,
+    val totalBytes: Long,
+    val supportsRange: Boolean,
+    val contentType: String?,
+    val verifiedAtNanos: Long,
+)
+
 data class ExtractedVideo(
     val title: String,
     val directUrl: String,
@@ -12,6 +21,7 @@ data class ExtractedVideo(
     val filesizeBytes: Long? = null,
     /** Why this result is available for preview but cannot be saved as a complete file. */
     val downloadRestriction: String? = null,
+    val verifiedProbe: VerifiedProbeMetadata? = null,
 ) {
     val isHls: Boolean
         get() = ext.equals("m3u8", ignoreCase = true) || directUrl.lowercase().contains(".m3u8")

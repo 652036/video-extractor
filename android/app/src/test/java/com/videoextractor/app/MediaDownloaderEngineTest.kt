@@ -8,6 +8,7 @@ import com.videoextractor.app.download.MediaDownloader
 import com.videoextractor.app.download.MediaDownloaderEngine
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractedVideo
+import com.videoextractor.app.model.VerifiedProbeMetadata
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.DisposableHandle
@@ -85,6 +86,7 @@ class MediaDownloaderEngineTest {
         availableBytesProvider: (File) -> Long = { 2L * 1024L * 1024L * 1024L },
         store: GalleryStore = galleryStore,
         retryDelayMs: (Int) -> Long = { 0L },
+        nowNanos: () -> Long = System::nanoTime,
     ): MediaDownloaderEngine = MediaDownloaderEngine(
         httpClient = httpClient,
         singleStreamClient = singleStreamClient,
@@ -93,6 +95,7 @@ class MediaDownloaderEngineTest {
         tempDirProvider = { tempDir },
         galleryStore = store,
         retryDelayMs = retryDelayMs,
+        nowNanos = nowNanos,
     )
 
     private fun fixtureMp4(totalBytes: Int): ByteArray {
@@ -111,6 +114,7 @@ class MediaDownloaderEngineTest {
         ext: String = "mp4",
         headers: Map<String, String> = emptyMap(),
         downloadRestriction: String? = null,
+        verifiedProbe: VerifiedProbeMetadata? = null,
     ): ExtractedVideo {
         val url = server.url(path).toString()
         return ExtractedVideo(
@@ -122,6 +126,7 @@ class MediaDownloaderEngineTest {
             ext = ext,
             headers = headers,
             downloadRestriction = downloadRestriction,
+            verifiedProbe = verifiedProbe,
         )
     }
 
@@ -1086,6 +1091,287 @@ class MediaDownloaderEngineTest {
         assertFalse("Superseded download must not be marked complete", entry.completed.get())
         assertTrue("Superseded download must clean up its gallery entry", entry.cleanedUp.get())
         assertTrue(tempFiles().isEmpty())
+    }
+
+    @Test
+    fun freshVerifiedProbeSkipsProbeAndSingleStreamClientAndReevaluatesCookiesForResolvedUrl() = runBlocking {
+        val payload = fixtureMp4(1_200_000)
+        val originUrl = server.url("/origin.mp4").toString()
+        val resolvedUrl = server.url("/cdn/resolved.mp4").toString()
+        val h1Calls = AtomicInteger(0)
+        val singleStreamCalls = AtomicInteger(0)
+        val probeRequests = AtomicInteger(0)
+        val seenPathsAndCookies = CopyOnWriteArrayList<Pair<String, String?>>()
+        val rangeCounter = AtomicInteger(0)
+        val delegate = rangeDispatcher(payload, rangeCounter)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.getHeader("Range") == "bytes=0-${MediaDownloader.MEDIA_PREFIX_BYTES - 1}") {
+                    probeRequests.incrementAndGet()
+                }
+                seenPathsAndCookies.add(request.path.orEmpty() to request.getHeader("Cookie"))
+                return delegate.dispatch(request)
+            }
+        }
+
+        val h1Client = client.newBuilder()
+            .addInterceptor { chain ->
+                h1Calls.incrementAndGet()
+                chain.proceed(chain.request())
+            }
+            .build()
+        val singleClient = client.newBuilder()
+            .addInterceptor { chain ->
+                singleStreamCalls.incrementAndGet()
+                chain.proceed(chain.request())
+            }
+            .build()
+
+        val verifiedAt = 10_000_000_000L
+        val video = videoFor(
+            path = "/origin.mp4",
+            headers = mapOf("Cookie" to "unscoped=must_ignore"),
+            verifiedProbe = VerifiedProbeMetadata(
+                originUrl = originUrl,
+                resolvedUrl = resolvedUrl,
+                totalBytes = payload.size.toLong(),
+                supportsRange = true,
+                contentType = "video/mp4",
+                verifiedAtNanos = verifiedAt,
+            ),
+        )
+
+        val state = newEngine(
+            httpClient = h1Client,
+            singleStreamClient = singleClient,
+            cookieProvider = { url ->
+                when {
+                    url.contains("/cdn/resolved.mp4") -> "cdn_cookie=valid"
+                    url.contains("/origin.mp4") -> "origin_cookie=do_not_leak"
+                    else -> null
+                }
+            },
+            nowNanos = { verifiedAt + TimeUnit.SECONDS.toNanos(15) },
+        ).downloadToGallery(video) {}
+
+        assertTrue("Expected Saved, got $state", state is DownloadState.Saved)
+        assertEquals("Fresh verifiedProbe must issue zero 0-4095 probe requests", 0, probeRequests.get())
+        assertEquals("Fresh verifiedProbe must issue zero singleStreamClient requests", 0, singleStreamCalls.get())
+        assertTrue("Expected parallel requests on httpClient, got ${h1Calls.get()}", h1Calls.get() >= 2)
+        assertTrue(
+            "Expected all parallel requests to target resolvedUrl with re-evaluated cookie",
+            seenPathsAndCookies.isNotEmpty() &&
+                seenPathsAndCookies.all { (path, cookie) -> path == "/cdn/resolved.mp4" && cookie == "cdn_cookie=valid" },
+        )
+        assertEquals(1, galleryStore.entries.size)
+        val entry = galleryStore.entries.single()
+        assertTrue(entry.completed.get())
+        assertFalse(entry.cleanedUp.get())
+        assertArrayEquals(payload, entry.bytes())
+        assertTrue(tempFiles().isEmpty())
+    }
+
+    @Test
+    fun staleOrMismatchedOrIneligibleVerifiedProbeRunsLiveProbe() = runBlocking {
+        val payload = fixtureMp4(1_200_000)
+        val verifiedAt = 100_000_000_000L
+        val originUrl = server.url("/origin.mp4").toString()
+        val resolvedUrl = server.url("/cdn/resolved.mp4").toString()
+
+        data class Case(
+            val name: String,
+            val nowNanos: Long,
+            val meta: VerifiedProbeMetadata,
+        )
+
+        val cases = listOf(
+            Case(
+                name = "stale_60s",
+                nowNanos = verifiedAt + MediaDownloader.VERIFIED_PROBE_MAX_AGE_NANOS,
+                meta = VerifiedProbeMetadata(originUrl, resolvedUrl, payload.size.toLong(), true, "video/mp4", verifiedAt),
+            ),
+            Case(
+                name = "mismatched_origin",
+                nowNanos = verifiedAt + TimeUnit.SECONDS.toNanos(5),
+                meta = VerifiedProbeMetadata(
+                    server.url("/other.mp4").toString(),
+                    resolvedUrl,
+                    payload.size.toLong(),
+                    true,
+                    "video/mp4",
+                    verifiedAt,
+                ),
+            ),
+            Case(
+                name = "non_range",
+                nowNanos = verifiedAt + TimeUnit.SECONDS.toNanos(5),
+                meta = VerifiedProbeMetadata(originUrl, resolvedUrl, payload.size.toLong(), false, "video/mp4", verifiedAt),
+            ),
+            Case(
+                name = "below_min_parallel_bytes",
+                nowNanos = verifiedAt + TimeUnit.SECONDS.toNanos(5),
+                meta = VerifiedProbeMetadata(originUrl, resolvedUrl, 128 * 1024L, true, "video/mp4", verifiedAt),
+            ),
+            Case(
+                name = "invalid_content_type",
+                nowNanos = verifiedAt + TimeUnit.SECONDS.toNanos(5),
+                meta = VerifiedProbeMetadata(originUrl, resolvedUrl, payload.size.toLong(), true, "text/html", verifiedAt),
+            ),
+        )
+
+        for (c in cases) {
+            val probeRequests = AtomicInteger(0)
+            val singleStreamCalls = AtomicInteger(0)
+            val rangeCounter = AtomicInteger(0)
+            val delegate = rangeDispatcher(payload, rangeCounter)
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    if (request.getHeader("Range") == "bytes=0-${MediaDownloader.MEDIA_PREFIX_BYTES - 1}") {
+                        probeRequests.incrementAndGet()
+                    }
+                    return delegate.dispatch(request)
+                }
+            }
+            val singleClient = client.newBuilder()
+                .addInterceptor { chain ->
+                    singleStreamCalls.incrementAndGet()
+                    chain.proceed(chain.request())
+                }
+                .build()
+            val caseStore = FakeGalleryStore(tempDir)
+            val state = newEngine(
+                httpClient = client,
+                singleStreamClient = singleClient,
+                store = caseStore,
+                nowNanos = { c.nowNanos },
+            ).downloadToGallery(videoFor(path = "/origin.mp4", verifiedProbe = c.meta)) {}
+
+            assertTrue("Expected Saved for ${c.name}, got $state", state is DownloadState.Saved)
+            assertEquals("Expected live probe on singleStreamClient for ${c.name}", 1, singleStreamCalls.get())
+            assertEquals("Expected 1 0-4095 probe request for ${c.name}", 1, probeRequests.get())
+            assertArrayEquals(payload, caseStore.entries.single().bytes())
+        }
+    }
+
+    @Test
+    fun verifiedProbeParallelHttp403410416AndRangeMismatchFallBackToLiveProbe() = runBlocking {
+        val payload = fixtureMp4(1_200_000)
+        val verifiedAt = 50_000_000_000L
+        val originUrl = server.url("/origin.mp4").toString()
+        val expiredUrl = server.url("/cdn/expired.mp4").toString()
+        val freshUrl = server.url("/cdn/fresh.mp4").toString()
+
+        val failureModes = listOf("http_403", "http_410", "http_416", "range_mismatch", "http_403_to_200_single")
+        for (mode in failureModes) {
+            val expiredHits = AtomicInteger(0)
+            val liveProbeHits = AtomicInteger(0)
+            val singleStreamCalls = AtomicInteger(0)
+            val rangeCounter = AtomicInteger(0)
+            val delegate = rangeDispatcher(payload, rangeCounter)
+
+            server.dispatcher = object : Dispatcher() {
+                override fun dispatch(request: RecordedRequest): MockResponse {
+                    val path = request.path.orEmpty()
+                    if (path == "/cdn/expired.mp4") {
+                        expiredHits.incrementAndGet()
+                        return when (mode) {
+                            "http_403", "http_403_to_200_single" -> MockResponse().setResponseCode(403)
+                            "http_410" -> MockResponse().setResponseCode(410)
+                            "http_416" -> MockResponse().setResponseCode(416)
+                            else -> MockResponse()
+                                .setResponseCode(206)
+                                .addHeader("Content-Type", "video/mp4")
+                                .addHeader("Content-Range", "bytes 0-100/${payload.size}")
+                                .addHeader("Content-Length", "101")
+                                .setBody(Buffer().write(payload, 0, 101))
+                        }
+                    }
+                    if (path == "/origin.mp4") {
+                        if (request.getHeader("Range") == "bytes=0-${MediaDownloader.MEDIA_PREFIX_BYTES - 1}") {
+                            liveProbeHits.incrementAndGet()
+                        }
+                        return if (mode == "http_403_to_200_single") {
+                            MockResponse()
+                                .setResponseCode(200)
+                                .addHeader("Content-Type", "video/mp4")
+                                .addHeader("Content-Length", payload.size.toString())
+                                .setBody(Buffer().write(payload))
+                        } else {
+                            MockResponse()
+                                .setResponseCode(302)
+                                .addHeader("Location", freshUrl)
+                        }
+                    }
+                    return delegate.dispatch(request)
+                }
+            }
+
+            val singleClient = client.newBuilder()
+                .addInterceptor { chain ->
+                    singleStreamCalls.incrementAndGet()
+                    chain.proceed(chain.request())
+                }
+                .build()
+            val caseStore = FakeGalleryStore(tempDir)
+            val video = videoFor(
+                path = "/origin.mp4",
+                verifiedProbe = VerifiedProbeMetadata(
+                    originUrl = originUrl,
+                    resolvedUrl = expiredUrl,
+                    totalBytes = payload.size.toLong(),
+                    supportsRange = true,
+                    contentType = "video/mp4",
+                    verifiedAtNanos = verifiedAt,
+                ),
+            )
+
+            val state = newEngine(
+                httpClient = client,
+                singleStreamClient = singleClient,
+                store = caseStore,
+                nowNanos = { verifiedAt + TimeUnit.SECONDS.toNanos(5) },
+            ).downloadToGallery(video) {}
+
+            assertTrue("Expected Saved after fallback for $mode, got $state", state is DownloadState.Saved)
+            assertTrue("Expected cached expired URL to be attempted first for $mode", expiredHits.get() >= 1)
+            assertEquals("Expected live probe against origin URL after $mode", 1, liveProbeHits.get())
+            assertTrue("Expected singleStreamClient to run live probe for $mode", singleStreamCalls.get() >= 1)
+            val completedEntries = caseStore.entries.filter { it.completed.get() }
+            assertEquals("Expected exactly one completed entry for $mode", 1, completedEntries.size)
+            assertTrue(
+                "Expected failed parallel target to be cleaned up for $mode",
+                caseStore.entries.filterNot { it.completed.get() }.all { it.cleanedUp.get() },
+            )
+            assertArrayEquals(payload, completedEntries.single().bytes())
+            assertTrue(tempFiles().isEmpty())
+        }
+    }
+
+    @Test
+    fun freshVerifiedProbeStillEnforcesStorageCapacityWithoutNetworkRequests() = runBlocking {
+        val verifiedAt = 10_000_000_000L
+        val originUrl = server.url("/origin.mp4").toString()
+        val video = videoFor(
+            path = "/origin.mp4",
+            verifiedProbe = VerifiedProbeMetadata(
+                originUrl = originUrl,
+                resolvedUrl = server.url("/cdn/resolved.mp4").toString(),
+                totalBytes = 1_200_000L,
+                supportsRange = true,
+                contentType = "video/mp4",
+                verifiedAtNanos = verifiedAt,
+            ),
+        )
+
+        val state = newEngine(
+            availableBytesProvider = { 1024L },
+            nowNanos = { verifiedAt + TimeUnit.SECONDS.toNanos(5) },
+        ).downloadToGallery(video) {}
+
+        assertTrue("Expected low-storage failure, got $state", state is DownloadState.Failed)
+        assertEquals("Insufficient storage must reject before any network request", 0, server.requestCount)
+        assertTrue(galleryStore.entries.isEmpty())
     }
 
     private fun rangeDispatcher(payload: ByteArray, rangeCounter: AtomicInteger): Dispatcher =
