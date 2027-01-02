@@ -3,6 +3,7 @@ package com.videoextractor.app
 import com.videoextractor.app.core.MediaContent
 import com.videoextractor.app.core.MediaContent.MediaKind
 import com.videoextractor.app.core.PolicyRedirectInterceptor
+import com.videoextractor.app.download.MediaDownloader
 import com.videoextractor.app.engine.MediaVerifier
 import com.videoextractor.app.engine.SniffHelper
 import com.videoextractor.app.model.ExtractResult
@@ -196,5 +197,113 @@ class MediaVerificationTest {
         assertNull(SniffHelper.parseDouyinRouter(payload, short, short))
         assertNull(SniffHelper.parseDouyinRouter(payload, short, videoPage.replace("iesdouyin.com", "example.org")))
         assertNull(SniffHelper.parseDouyinRouter(payload, videoPage.replace("7716638520147823882", "7716638520147823883"), videoPage))
+    }
+
+    @Test fun verifyPopulatesVerifiedProbeMetadataAndFilesizeOn206AndRedirect() {
+        val originUrl = "https://origin.example.com/play?id=1"
+        val resolvedUrl = "https://cdn.example.com/signed/video.mp4?token=abc"
+        val totalBytes = 1_600_000L
+        val prefix = mp4 + ByteArray(MediaDownloader.MEDIA_PREFIX_BYTES - mp4.size)
+        val redirectClient = OkHttpClient.Builder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .addInterceptor(PolicyRedirectInterceptor())
+            .addInterceptor { chain ->
+                val req = chain.request()
+                if (req.url.toString() == originUrl) {
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", resolvedUrl)
+                        .body(ByteArray(0).toResponseBody("text/plain".toMediaType()))
+                        .build()
+                } else {
+                    assertEquals(resolvedUrl, req.url.toString())
+                    assertEquals("bytes=0-4095", req.header("Range"))
+                    Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(206)
+                        .message("Partial Content")
+                        .header("Content-Range", "bytes 0-4095/$totalBytes")
+                        .body(prefix.toResponseBody("video/mp4".toMediaType()))
+                        .build()
+                }
+            }
+            .build()
+
+        val input = ExtractedVideo("redirect-test", originUrl, "https://example.com/post/1", "test", "test")
+        val verified = MediaVerifier.verify(
+            result = ExtractResult.Success(input),
+            client = redirectClient,
+            nowNanos = { 42_000L },
+        ) as ExtractResult.Success
+
+        assertEquals(totalBytes, verified.video.filesizeBytes)
+        val meta = requireNotNull(verified.video.verifiedProbe)
+        assertEquals(originUrl, meta.originUrl)
+        assertEquals(resolvedUrl, meta.resolvedUrl)
+        assertEquals(totalBytes, meta.totalBytes)
+        assertTrue(meta.supportsRange)
+        assertTrue(meta.contentType.orEmpty().startsWith("video/mp4"))
+        assertEquals(42_000L, meta.verifiedAtNanos)
+
+        // Small exact 206 response (total < MEDIA_PREFIX_BYTES) also sets supportsRange = true
+        val small = MediaVerifier.verify(
+            result = ExtractResult.Success(video()),
+            client = client(206, mp4, "bytes 0-23/24"),
+            nowNanos = { 99_000L },
+        ) as ExtractResult.Success
+        val smallMeta = requireNotNull(small.video.verifiedProbe)
+        assertEquals(24L, small.video.filesizeBytes)
+        assertEquals(24L, smallMeta.totalBytes)
+        assertTrue(smallMeta.supportsRange)
+        assertEquals(99_000L, smallMeta.verifiedAtNanos)
+    }
+
+    @Test fun verifyMarksSupportsRangeFalseOn200AndInvalidOrOversized206Ranges() {
+        val ok200Client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder()
+                .request(chain.request())
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Length", mp4.size.toString())
+                .body(mp4.toResponseBody("video/mp4".toMediaType()))
+                .build()
+        }.build()
+
+        val ok200 = MediaVerifier.verify(
+            result = ExtractResult.Success(video()),
+            client = ok200Client,
+            nowNanos = { 123_000L },
+        ) as ExtractResult.Success
+        val meta200 = requireNotNull(ok200.video.verifiedProbe)
+        assertFalse(meta200.supportsRange)
+        assertEquals(mp4.size.toLong(), meta200.totalBytes)
+        assertEquals(mp4.size.toLong(), ok200.video.filesizeBytes)
+        assertEquals(123_000L, meta200.verifiedAtNanos)
+
+        // 206 with non-exact end bound (bytes 0-23/1600000 instead of bytes 0-4095/1600000)
+        val shortEnd = MediaVerifier.verify(
+            result = ExtractResult.Success(video()),
+            client = client(206, mp4, "bytes 0-23/1600000"),
+        ) as ExtractResult.Success
+        val shortEndMeta = requireNotNull(shortEnd.video.verifiedProbe)
+        assertFalse(shortEndMeta.supportsRange)
+        assertEquals(-1L, shortEndMeta.totalBytes)
+        assertNull(shortEnd.video.filesizeBytes)
+
+        // 206 with total > MAX_DOWNLOAD_BYTES
+        val oversized = MediaVerifier.verify(
+            result = ExtractResult.Success(video()),
+            client = client(206, mp4, "bytes 0-4095/${MediaDownloader.MAX_DOWNLOAD_BYTES + 1L}"),
+        ) as ExtractResult.Success
+        val oversizedMeta = requireNotNull(oversized.video.verifiedProbe)
+        assertFalse(oversizedMeta.supportsRange)
+        assertEquals(-1L, oversizedMeta.totalBytes)
+        assertNull(oversized.video.filesizeBytes)
     }
 }

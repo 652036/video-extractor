@@ -5,14 +5,20 @@ import com.videoextractor.app.core.HttpClients
 import com.videoextractor.app.core.MediaContent
 import com.videoextractor.app.core.MediaContent.MediaKind
 import com.videoextractor.app.core.UrlUtils
+import com.videoextractor.app.download.MediaDownloader
 import com.videoextractor.app.model.ExtractResult
+import com.videoextractor.app.model.VerifiedProbeMetadata
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
 
 /** Bounded GET checks also cover servers which reject HEAD or label an HTML error as video/mp4. */
 object MediaVerifier {
-    fun verify(result: ExtractResult, client: OkHttpClient = HttpClients.default): ExtractResult {
+    fun verify(
+        result: ExtractResult,
+        client: OkHttpClient = HttpClients.default,
+        nowNanos: () -> Long = System::nanoTime,
+    ): ExtractResult {
         val checked = ExtractionUrlPolicy.enforce(result)
         if (checked !is ExtractResult.Success) return checked
         val original = checked.video
@@ -41,7 +47,7 @@ object MediaVerifier {
         video.headers.filterKeys { !it.equals("Cookie", ignoreCase = true) }.forEach { (key, value) -> request.header(key, value) }
         HttpClients.webViewCookiesFor(video.directUrl)?.let { request.header("Cookie", it) }
         if (request.build().header("User-Agent") == null) request.header("User-Agent", HttpClients.MOBILE_UA)
-        request.header("Range", "bytes=0-4095").header("Accept-Encoding", "identity")
+        request.header("Range", "bytes=0-${MediaDownloader.MEDIA_PREFIX_BYTES - 1}").header("Accept-Encoding", "identity")
         return try {
             probeClient.newCall(request.build()).execute().use { response ->
                 if (response.code !in setOf(200, 206)) {
@@ -51,13 +57,49 @@ object MediaVerifier {
                     return failure("视频服务器返回了错误的分段范围，未确认媒体内容")
                 }
                 val source = response.body?.source() ?: return failure("视频服务器返回空内容")
-                source.request(4096)
-                val prefix = source.readByteArray(minOf(4096L, source.buffer.size))
-                when (MediaContent.classify(prefix, response.header("Content-Type"))) {
-                    MediaKind.MP4 -> checked.copy(video = video.copy(ext = if (video.ext in setOf("mp4", "mov", "m4v")) video.ext else "mp4"))
-                    MediaKind.WEBM -> checked.copy(video = video.copy(ext = "webm"))
-                    MediaKind.FLV -> checked.copy(video = video.copy(ext = "flv"))
-                    MediaKind.OGG -> checked.copy(video = video.copy(ext = "ogg"))
+                source.request(MediaDownloader.MEDIA_PREFIX_BYTES.toLong())
+                val prefix = source.readByteArray(minOf(MediaDownloader.MEDIA_PREFIX_BYTES.toLong(), source.buffer.size))
+                val contentType = response.header("Content-Type") ?: response.body?.contentType()?.toString()
+                val kind = MediaContent.classify(prefix, contentType)
+                val (totalBytes, supportsRange) = when (response.code) {
+                    206 -> {
+                        val range = MediaDownloader.parseContentRange(response.header("Content-Range"))
+                            ?.takeIf {
+                                it.first == 0L &&
+                                    it.second == minOf(MediaDownloader.MEDIA_PREFIX_BYTES - 1L, it.third - 1L)
+                            }
+                        if (range != null) range.third to true else -1L to false
+                    }
+                    else -> {
+                        val length = response.header("Content-Length")
+                            ?.toLongOrNull()
+                            ?.takeIf { it in 1L..MediaDownloader.MAX_DOWNLOAD_BYTES }
+                            ?: -1L
+                        length to false
+                    }
+                }
+                fun verifiedSingleFile(resolvedExt: String): ExtractResult.Success {
+                    val metadata = VerifiedProbeMetadata(
+                        originUrl = video.directUrl,
+                        resolvedUrl = response.request.url.toString(),
+                        totalBytes = totalBytes,
+                        supportsRange = supportsRange,
+                        contentType = contentType,
+                        verifiedAtNanos = nowNanos(),
+                    )
+                    return checked.copy(
+                        video = video.copy(
+                            ext = resolvedExt,
+                            filesizeBytes = totalBytes.takeIf { it > 0L } ?: video.filesizeBytes,
+                            verifiedProbe = metadata,
+                        )
+                    )
+                }
+                when (kind) {
+                    MediaKind.MP4 -> verifiedSingleFile(if (video.ext in setOf("mp4", "mov", "m4v")) video.ext else "mp4")
+                    MediaKind.WEBM -> verifiedSingleFile("webm")
+                    MediaKind.FLV -> verifiedSingleFile("flv")
+                    MediaKind.OGG -> verifiedSingleFile("ogg")
                     MediaKind.HLS -> {
                         if (reddit && MediaContent.isHlsMediaPlaylist(prefix)) {
                             failure("Reddit 单轨 HLS 子列表不包含完整音视频轨道，请重新捕获主播放列表")

@@ -19,6 +19,7 @@ import com.videoextractor.app.core.MediaContent
 import com.videoextractor.app.core.UrlUtils
 import com.videoextractor.app.model.DownloadState
 import com.videoextractor.app.model.ExtractedVideo
+import com.videoextractor.app.model.VerifiedProbeMetadata
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.DisposableHandle
@@ -91,6 +92,7 @@ internal class MediaDownloaderEngine(
     internal val tempDirProvider: () -> File,
     internal val galleryStore: GalleryStore,
     internal val retryDelayMs: (Int) -> Long = { attempt -> 300L * attempt },
+    internal val nowNanos: () -> Long = System::nanoTime,
 ) {
     suspend fun downloadToGallery(
         video: ExtractedVideo,
@@ -111,6 +113,7 @@ object MediaDownloader {
     internal const val MEDIA_PREFIX_BYTES = 4096
     // Keep aligned with the product limit used by app/config.py and app/download.py.
     internal const val MAX_DOWNLOAD_BYTES = 800L * 1024L * 1024L
+    internal const val VERIFIED_PROBE_MAX_AGE_NANOS = 60L * 1_000_000_000L
     private const val CACHE_RESERVE_BYTES = 10L * 1024L * 1024L
     internal const val TMP_PREFIX = "ve_dl_"
     private const val TMP_SUFFIX = ".tmp"
@@ -124,6 +127,7 @@ object MediaDownloader {
 
     private class HttpStatusException(val code: Int, message: String) : IOException(message)
     private class InvalidMediaException(message: String) : IOException(message)
+    private class RangeMismatchException(message: String) : IOException(message)
 
     data class ProbeInfo(
         val resolvedUrl: String,
@@ -372,6 +376,32 @@ object MediaDownloader {
         return low.startsWith("text/") || low.startsWith("application/json") || low.startsWith("application/xml")
     }
 
+    internal fun isValidSingleFileContentType(ct: String?): Boolean {
+        val mime = ct?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+        if (mime.isEmpty() || isBadMediaContentType(mime)) return false
+        if (mime.contains("html") || mime.contains("json") || mime.contains("xml") ||
+            mime.contains("mpegurl") || mime.startsWith("audio/")
+        ) {
+            return false
+        }
+        return mime.startsWith("video/") ||
+            mime == "application/octet-stream" ||
+            mime == "binary/octet-stream" ||
+            mime == "application/mp4" ||
+            mime == "application/ogg"
+    }
+
+    private fun freshVerifiedProbe(video: ExtractedVideo, nowNanos: Long): VerifiedProbeMetadata? {
+        val meta = video.verifiedProbe ?: return null
+        if (meta.originUrl != video.directUrl || meta.resolvedUrl.isBlank()) return null
+        val ageNanos = nowNanos - meta.verifiedAtNanos
+        if (ageNanos < 0L || ageNanos >= VERIFIED_PROBE_MAX_AGE_NANOS) return null
+        if (!meta.supportsRange) return null
+        if (meta.totalBytes !in MIN_PARALLEL_BYTES..MAX_DOWNLOAD_BYTES) return null
+        if (!isValidSingleFileContentType(meta.contentType)) return null
+        return meta
+    }
+
     internal fun baseRequestBuilder(url: String, headers: Map<String, String>, cookieHeader: String?): Request.Builder {
         val builder = Request.Builder().url(url)
         var hasUa = false
@@ -605,12 +635,71 @@ object MediaDownloader {
             "mov" -> "video/quicktime"
             else -> "video/mp4"
         }
-        val originCookie = engine.cookieProvider(video.directUrl)
-
-        onProgress(DownloadState.Downloading(-1f, 0L, -1L, 0L, 1, "正在连接并探测多线程加速…"))
-
-        // Resolve local storage before acquiring a live response.
         val cacheDir = engine.tempDirProvider()
+        val verifiedProbe = freshVerifiedProbe(video, engine.nowNanos())
+
+        onProgress(DownloadState.Downloading(-1f, 0L, verifiedProbe?.totalBytes ?: -1L, 0L, 1, "正在连接并探测多线程加速…"))
+
+        if (verifiedProbe != null) {
+            coroutineContext.ensureActive()
+            val availCache = engine.availableBytesProvider(cacheDir)
+            if (!hasStorageCapacity(
+                    availableBytes = availCache,
+                    totalBytes = verifiedProbe.totalBytes,
+                    copies = 1,
+                    reserveBytes = CACHE_RESERVE_BYTES,
+                )
+            ) {
+                return@withContext DownloadState.Failed("设备可用存储空间不足，无法保存该视频")
+            }
+
+            val effectiveUrl = verifiedProbe.resolvedUrl
+            // CookieManager re-evaluates domain, path and Secure attributes for this exact URL.
+            val effectiveCookies = engine.cookieProvider(effectiveUrl)
+            val threads = chooseThreadCount(verifiedProbe.totalBytes)
+
+            if (threads > 1) {
+                when (
+                    val outcome = attemptParallelDownload(
+                        engine = engine,
+                        video = video,
+                        effectiveUrl = effectiveUrl,
+                        effectiveCookies = effectiveCookies,
+                        totalBytes = verifiedProbe.totalBytes,
+                        threads = threads,
+                        displayName = displayName,
+                        mimeType = mimeType,
+                        usedVerifiedProbe = true,
+                        onProgress = onProgress,
+                        publishIfAllowed = publishIfAllowed,
+                    )
+                ) {
+                    is ParallelAttemptOutcome.Finished -> return@withContext outcome.state
+                    ParallelAttemptOutcome.RetryWithLiveProbe -> {
+                        // Cached redirect or range metadata failed (403/410/416/range mismatch);
+                        // fall through cleanly to a live probe against video.directUrl.
+                    }
+                    is ParallelAttemptOutcome.FallbackSingleStream -> {
+                        return@withContext downloadSingleStreamWithTarget(
+                            targetUrl = if (outcome.resetToOriginUrl) video.directUrl else effectiveUrl,
+                            headers = video.headers,
+                            cookieHeader = if (outcome.resetToOriginUrl) engine.cookieProvider(video.directUrl) else effectiveCookies,
+                            displayName = displayName,
+                            expectedTotalBytes = verifiedProbe.totalBytes,
+                            client = engine.singleStreamClient,
+                            openOutput = { engine.galleryStore.open(displayName, mimeType) },
+                            validateIsoBmff = engine.galleryStore::validateIsoBmff,
+                            markComplete = { engine.galleryStore.markComplete(it, mimeType) },
+                            onProgress = onProgress,
+                            publishIfAllowed = publishIfAllowed,
+                            retryDelayMs = engine.retryDelayMs,
+                        )
+                    }
+                }
+            }
+        }
+
+        val originCookie = engine.cookieProvider(video.directUrl)
         val probeResult = probe(engine.singleStreamClient, video, originCookie)
         val probeInfo = probeResult.info
         val availCache: Long
@@ -686,92 +775,27 @@ object MediaDownloader {
         var fallbackCookies = effectiveCookies
 
         if (threads > 1 && probeInfo.totalBytes >= MIN_PARALLEL_BYTES) {
-            val target = try {
-                engine.galleryStore.openRandomAccess(displayName, mimeType)
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-                null
-            }
-            if (target != null) {
-                var completed = false
-                try {
-                    val result = downloadParallelToTarget(
-                        client = engine.httpClient,
-                        retryDelayMs = engine.retryDelayMs,
-                        targetUrl = effectiveUrl,
-                        headers = video.headers,
-                        cookieHeader = effectiveCookies,
-                        totalBytes = probeInfo.totalBytes,
-                        threads = threads,
-                        target = target,
-                        onProgress = onProgress,
-                    )
-                    coroutineContext.ensureActive()
-                    onProgress(
-                        DownloadState.Downloading(
-                            progress = 1f,
-                            bytesRead = probeInfo.totalBytes,
-                            totalBytes = probeInfo.totalBytes,
-                            speedBytesPerSec = 0L,
-                            threads = threads,
-                            stage = "正在校验视频文件…",
-                        )
-                    )
-                    val mediaKind = MediaContent.classify(result.prefix, result.contentType)
-                    if (!MediaContent.isSingleFile(mediaKind)) {
-                        return@withContext DownloadState.Failed(INVALID_MEDIA_PREFIX_MSG)
-                    }
-                    if (mediaKind == MediaContent.MediaKind.MP4) {
-                        val validation = engine.galleryStore.validateIsoBmff(target, probeInfo.totalBytes)
-                        if (validation is IsoBmffValidator.ValidationResult.Invalid) {
-                            return@withContext DownloadState.Failed("视频文件结构不完整或已截断，已自动清理残余文件，请重试")
-                        }
-                    }
-                    val publishContext = coroutineContext
-                    publishContext.ensureActive()
-                    val published = try {
-                        publishIfAllowed {
-                            publishContext.ensureActive()
-                            engine.galleryStore.markComplete(target, mimeType)
-                        }
-                    } catch (ce: CancellationException) {
-                        throw ce
-                    } catch (e: Exception) {
-                        coroutineContext.ensureActive()
-                        return@withContext DownloadState.Failed("写入相册失败：${e.message ?: "未知错误"}")
-                    }
-                    if (!published) {
-                        throw CancellationException("Download generation superseded before publish")
-                    }
-                    completed = true
-                    return@withContext DownloadState.Saved(displayName = displayName, uriString = target.uriString)
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (e: InvalidMediaException) {
-                    return@withContext DownloadState.Failed(e.message ?: "下载内容不是有效视频")
-                } catch (e: HttpStatusException) {
-                    coroutineContext.ensureActive()
-                    if (e.code == 403 || e.code == 410) {
-                        // Signed 302 CDN URL may have expired; fall back to original URL.
+            when (
+                val outcome = attemptParallelDownload(
+                    engine = engine,
+                    video = video,
+                    effectiveUrl = effectiveUrl,
+                    effectiveCookies = effectiveCookies,
+                    totalBytes = probeInfo.totalBytes,
+                    threads = threads,
+                    displayName = displayName,
+                    mimeType = mimeType,
+                    usedVerifiedProbe = false,
+                    onProgress = onProgress,
+                    publishIfAllowed = publishIfAllowed,
+                )
+            ) {
+                is ParallelAttemptOutcome.Finished -> return@withContext outcome.state
+                ParallelAttemptOutcome.RetryWithLiveProbe -> Unit
+                is ParallelAttemptOutcome.FallbackSingleStream -> {
+                    if (outcome.resetToOriginUrl) {
                         fallbackUrl = video.directUrl
                         fallbackCookies = originCookie
-                    }
-                } catch (e: IOException) {
-                    coroutineContext.ensureActive()
-                    val msg = e.message.orEmpty()
-                    if (msg.contains("ENOSPC", true) || msg.contains("No space", true)) {
-                        return@withContext DownloadState.Failed("设备存储空间不足")
-                    }
-                    // Otherwise fall back to single-stream download
-                } catch (_: Exception) {
-                    coroutineContext.ensureActive()
-                } finally {
-                    if (!completed) {
-                        withContext(NonCancellable + Dispatchers.IO) {
-                            runCatching { target.close() }
-                            runCatching { target.cleanup() }
-                        }
                     }
                 }
             }
@@ -791,6 +815,126 @@ object MediaDownloader {
             publishIfAllowed = publishIfAllowed,
             retryDelayMs = engine.retryDelayMs,
         )
+    }
+
+    private sealed interface ParallelAttemptOutcome {
+        data class Finished(val state: DownloadState) : ParallelAttemptOutcome
+        data object RetryWithLiveProbe : ParallelAttemptOutcome
+        data class FallbackSingleStream(val resetToOriginUrl: Boolean = false) : ParallelAttemptOutcome
+    }
+
+    private suspend fun attemptParallelDownload(
+        engine: MediaDownloaderEngine,
+        video: ExtractedVideo,
+        effectiveUrl: String,
+        effectiveCookies: String?,
+        totalBytes: Long,
+        threads: Int,
+        displayName: String,
+        mimeType: String,
+        usedVerifiedProbe: Boolean,
+        onProgress: (DownloadState.Downloading) -> Unit,
+        publishIfAllowed: (() -> Unit) -> Boolean,
+    ): ParallelAttemptOutcome {
+        val target = try {
+            engine.galleryStore.openRandomAccess(displayName, mimeType)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            null
+        } ?: return ParallelAttemptOutcome.FallbackSingleStream()
+
+        var completed = false
+        try {
+            val result = downloadParallelToTarget(
+                client = engine.httpClient,
+                retryDelayMs = engine.retryDelayMs,
+                targetUrl = effectiveUrl,
+                headers = video.headers,
+                cookieHeader = effectiveCookies,
+                totalBytes = totalBytes,
+                threads = threads,
+                target = target,
+                onProgress = onProgress,
+            )
+            coroutineContext.ensureActive()
+            onProgress(
+                DownloadState.Downloading(
+                    progress = 1f,
+                    bytesRead = totalBytes,
+                    totalBytes = totalBytes,
+                    speedBytesPerSec = 0L,
+                    threads = threads,
+                    stage = "正在校验视频文件…",
+                )
+            )
+            val mediaKind = MediaContent.classify(result.prefix, result.contentType)
+            if (!MediaContent.isSingleFile(mediaKind)) {
+                return ParallelAttemptOutcome.Finished(DownloadState.Failed(INVALID_MEDIA_PREFIX_MSG))
+            }
+            if (mediaKind == MediaContent.MediaKind.MP4) {
+                val validation = engine.galleryStore.validateIsoBmff(target, totalBytes)
+                if (validation is IsoBmffValidator.ValidationResult.Invalid) {
+                    return ParallelAttemptOutcome.Finished(
+                        DownloadState.Failed("视频文件结构不完整或已截断，已自动清理残余文件，请重试")
+                    )
+                }
+            }
+            val publishContext = coroutineContext
+            publishContext.ensureActive()
+            val published = try {
+                publishIfAllowed {
+                    publishContext.ensureActive()
+                    engine.galleryStore.markComplete(target, mimeType)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                coroutineContext.ensureActive()
+                return ParallelAttemptOutcome.Finished(DownloadState.Failed("写入相册失败：${e.message ?: "未知错误"}"))
+            }
+            if (!published) {
+                throw CancellationException("Download generation superseded before publish")
+            }
+            completed = true
+            return ParallelAttemptOutcome.Finished(
+                DownloadState.Saved(displayName = displayName, uriString = target.uriString)
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: InvalidMediaException) {
+            return ParallelAttemptOutcome.Finished(DownloadState.Failed(e.message ?: "下载内容不是有效视频"))
+        } catch (e: RangeMismatchException) {
+            coroutineContext.ensureActive()
+            return if (usedVerifiedProbe) {
+                ParallelAttemptOutcome.RetryWithLiveProbe
+            } else {
+                ParallelAttemptOutcome.FallbackSingleStream()
+            }
+        } catch (e: HttpStatusException) {
+            coroutineContext.ensureActive()
+            if (usedVerifiedProbe && (e.code == 403 || e.code == 410 || e.code == 416)) {
+                return ParallelAttemptOutcome.RetryWithLiveProbe
+            }
+            return ParallelAttemptOutcome.FallbackSingleStream(resetToOriginUrl = e.code == 403 || e.code == 410)
+        } catch (e: IOException) {
+            coroutineContext.ensureActive()
+            val msg = e.message.orEmpty()
+            if (msg.contains("ENOSPC", true) || msg.contains("No space", true)) {
+                return ParallelAttemptOutcome.Finished(DownloadState.Failed("设备存储空间不足"))
+            }
+            return ParallelAttemptOutcome.FallbackSingleStream()
+        } catch (_: Exception) {
+            coroutineContext.ensureActive()
+            return ParallelAttemptOutcome.FallbackSingleStream()
+        } finally {
+            if (!completed) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { target.close() }
+                    runCatching { target.cleanup() }
+                }
+            }
+        }
     }
 
     private class ParallelDownloadResult(
@@ -849,7 +993,7 @@ object MediaDownloader {
                                             throw HttpStatusException(resp.code, "HTTP ${resp.code} on range $offset-$end")
                                         }
                                         if (!contentRangeMatches(resp.header("Content-Range"), offset, end, totalBytes)) {
-                                            throw IOException("Range mismatch: expected bytes $offset-$end/$totalBytes")
+                                            throw RangeMismatchException("Range mismatch: expected bytes $offset-$end/$totalBytes")
                                         }
                                         val body = resp.body ?: throw IOException("Empty chunk body")
                                         val contentType = resp.header("Content-Type")
@@ -923,6 +1067,8 @@ object MediaDownloader {
                                 } catch (ce: CancellationException) {
                                     throw ce
                                 } catch (e: InvalidMediaException) {
+                                    throw e
+                                } catch (e: RangeMismatchException) {
                                     throw e
                                 } catch (e: HttpStatusException) {
                                     if (e.code in NON_RETRYABLE_HTTP) throw e
