@@ -6,6 +6,7 @@ import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 
 /**
  * Facebook public video / Reel extractor.
@@ -23,22 +24,37 @@ object FacebookExtractor {
 
     fun parseHtml(html: String, pageUrl: String): ExtractResult? {
         val videoId = UrlUtils.facebookVideoIdOf(pageUrl) ?: return null
-        if (TargetItemSelector.hasLoginWall(html)) {
-            return ExtractResult.NeedsAuth(
+        when (TargetItemSelector.pageStatus(html)) {
+            PageStatus.LOGIN_WALL -> return ExtractResult.NeedsAuth(
                 platform = "Facebook", pageUrl = pageUrl,
                 message = "Facebook 返回登录页面，可在内置浏览器中登录后重试",
             )
+            PageStatus.UNAVAILABLE -> return null
+            PageStatus.OK -> Unit
         }
-        if (TargetItemSelector.hasUnavailablePage(html)) return null
         val metadataId = OG_URL_RE.find(html)?.groupValues?.getOrNull(1)?.let(UrlUtils::facebookVideoIdOf)
         if (metadataId != null && metadataId != videoId) return null
-        val roots = TargetItemSelector.scriptObjects(html)
-        val matching = roots.firstNotNullOfOrNull { TargetItemSelector.find(it, videoId, ID_FIELDS) }
-        val explicit = roots.flatMap { root ->
-            listOfNotNull(root.optJSONObject("video"), root.optJSONObject("data")?.optJSONObject("video"))
-        }.filter { node ->
-            MEDIA_FIELDS.any(node::has) && TargetItemSelector.matchesOrMissing(node, videoId, ID_FIELDS)
-        }.singleOrNull()
+        var matching: JSONObject? = null
+        var explicit: JSONObject? = null
+        var explicitCount = 0
+        for (root in TargetItemSelector.scriptObjectsSequence(html)) {
+            matching = TargetItemSelector.find(root, videoId, ID_FIELDS)
+            if (matching != null) break
+            if (explicitCount <= 1) {
+                for (candidate in arrayOf(
+                    root.optJSONObject("video"),
+                    root.optJSONObject("data")?.optJSONObject("video"),
+                )) {
+                    if (candidate != null &&
+                        MEDIA_FIELDS.any(candidate::has) &&
+                        TargetItemSelector.matchesOrMissing(candidate, videoId, ID_FIELDS)
+                    ) {
+                        explicitCount++
+                        explicit = if (explicitCount == 1) candidate else null
+                    }
+                }
+            }
+        }
         val media = matching ?: explicit
         val rawDirect = media?.let { TargetItemSelector.mediaUrl(it, MEDIA_FIELDS, videoId, ID_FIELDS) }
             ?: if (metadataId == videoId) OG_VIDEO_RE.find(html)?.groupValues?.getOrNull(1) else null

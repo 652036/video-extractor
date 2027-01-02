@@ -30,7 +30,7 @@ internal object XWebCapture {
     }
 
     fun parseHtml(html: String, targetUrl: String): ExtractResult.Success? =
-        TargetItemSelector.scriptObjects(html.take(1_000_000)).firstNotNullOfOrNull { parseTree(it, targetUrl) }
+        TargetItemSelector.scriptObjectsSequence(html.take(1_000_000)).firstNotNullOfOrNull { parseTree(it, targetUrl) }
 
     private fun parseTree(root: JSONObject, targetUrl: String): ExtractResult.Success? {
         val id = UrlUtils.tweetIdOf(targetUrl) ?: return null

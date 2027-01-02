@@ -3,15 +3,20 @@ package com.videoextractor.app
 import android.webkit.JavascriptInterface
 import com.videoextractor.app.engine.DouyinExtractor
 import com.videoextractor.app.engine.FacebookExtractor
+import com.videoextractor.app.engine.ImageExtractor
 import com.videoextractor.app.engine.InstagramExtractor
 import com.videoextractor.app.engine.KuaishouExtractor
+import com.videoextractor.app.engine.PageStatus
 import com.videoextractor.app.engine.SniffHelper
+import com.videoextractor.app.engine.TargetItemSelector
 import com.videoextractor.app.engine.TikTokExtractor
 import com.videoextractor.app.engine.WebViewSniffer
 import com.videoextractor.app.engine.XTwitterExtractor
+import com.videoextractor.app.engine.XWebCapture
 import com.videoextractor.app.engine.XianyuExtractor
 import com.videoextractor.app.engine.XiaohongshuExtractor
 import com.videoextractor.app.model.ExtractResult
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -321,5 +326,120 @@ class TargetIdentityTest {
             JSONObject.quote("""[{"type":"video","value":"$rightUrl"},{"type":"bad","value":"x"}]"""),
         )
         assertEquals(listOf("video" to rightUrl), drained)
+    }
+
+    @Test
+    fun pageStatusPrefersLoginWallOverUnavailableAndMatchesLegacyHelpers() {
+        val okHtml = "<html><title>Public Clip</title><body><h1>Hello</h1></body></html>"
+        assertEquals(PageStatus.OK, TargetItemSelector.pageStatus(okHtml))
+        assertFalse(TargetItemSelector.hasLoginWall(okHtml))
+        assertFalse(TargetItemSelector.hasUnavailablePage(okHtml))
+
+        val unavailableHtml = "<html><title>404 Not Found</title><body><h2>Sorry, this page isn't available.</h2></body></html>"
+        assertEquals(PageStatus.UNAVAILABLE, TargetItemSelector.pageStatus(unavailableHtml))
+        assertFalse(TargetItemSelector.hasLoginWall(unavailableHtml))
+        assertTrue(TargetItemSelector.hasUnavailablePage(unavailableHtml))
+
+        val bothHeadingAndJson = """
+            <html><title>Log in | Example</title>
+            <script>{"status_code":404,"error_type":"content_unavailable"}</script></html>
+        """.trimIndent()
+        assertEquals(PageStatus.LOGIN_WALL, TargetItemSelector.pageStatus(bothHeadingAndJson))
+        assertTrue(TargetItemSelector.hasLoginWall(bothHeadingAndJson))
+        assertTrue(TargetItemSelector.hasUnavailablePage(bothHeadingAndJson))
+
+        val bothFormAnd404Heading = """
+            <html><title>404 Not Found</title>
+            <form action="/accounts/login/"></form>
+            <meta property="og:image" content="https://cdn.example.com/cover.jpg"></html>
+        """.trimIndent()
+        assertEquals(PageStatus.LOGIN_WALL, TargetItemSelector.pageStatus(bothFormAnd404Heading))
+        assertTrue(InstagramExtractor.parseHtml(bothFormAnd404Heading, "https://www.instagram.com/reel/TargetCode123/") is ExtractResult.NeedsAuth)
+        assertTrue(FacebookExtractor.parseHtml(bothFormAnd404Heading, "https://www.facebook.com/reel/111111111/") is ExtractResult.NeedsAuth)
+        assertTrue(ImageExtractor.candidates(bothFormAnd404Heading, "https://example.org/post/1".toHttpUrl()).isEmpty())
+    }
+
+    @Test
+    fun scriptObjectsSequenceShortCircuitsBeforeParsingTrailingScripts() {
+        val deepPoison = "{\"a\":".repeat(20_000) + "1" + "}".repeat(20_000)
+        val html = """
+            <script>window.__DATA__ = {"first":true};</script>
+            <script>$deepPoison</script>
+        """.trimIndent()
+
+        val first = TargetItemSelector.scriptObjectsSequence(html).first()
+        assertTrue(first.optBoolean("first"))
+
+        val igHtml = """
+            <script>{"shortcode":"TargetCode123","video_url":"$rightUrl"}</script>
+            <script>$deepPoison</script>
+        """.trimIndent()
+        assertEquals(rightUrl, direct(InstagramExtractor.parseHtml(igHtml, "https://www.instagram.com/reel/TargetCode123/")))
+
+        val fbHtml = """
+            <script>{"id":"111111111","browser_native_hd_url":"$rightUrl"}</script>
+            <script>$deepPoison</script>
+        """.trimIndent()
+        assertEquals(rightUrl, direct(FacebookExtractor.parseHtml(fbHtml, "https://www.facebook.com/reel/111111111/")))
+
+        val tweetUrl = "https://x.com/example/status/$requested"
+        val tweetJson = """{"data":{"threaded_conversation_with_injections_v2":{"instructions":[{"entries":[{"content":{"itemContent":{"tweet_results":{"result":{
+            "__typename":"Tweet","rest_id":"$requested","legacy":{
+                "id_str":"$requested","full_text":"lazy tweet","extended_entities":{"media":[{
+                    "type":"video","video_info":{"variants":[{"content_type":"video/mp4","bitrate":200,"url":"https://video.twimg.com/ext_tw_video/100/pu/vid/a.mp4"}]}
+                }]}
+            }
+        }}}}}]}]}}}"""
+        val xHtml = """
+            <script type="application/json">$tweetJson</script>
+            <script>$deepPoison</script>
+        """.trimIndent()
+        assertEquals(
+            "https://video.twimg.com/ext_tw_video/100/pu/vid/a.mp4",
+            XWebCapture.parseHtml(xHtml, tweetUrl)?.video?.directUrl,
+        )
+    }
+
+    @Test
+    fun explicitFallbackRequiresSingleCandidateUnlessExactMatchExists() {
+        val igPage = "https://www.instagram.com/reel/TargetCode123/"
+        val fbPage = "https://www.facebook.com/reel/111111111/"
+
+        // Single explicit candidate without ID succeeds.
+        val igSingle = """<script>{"data":{"xdt_shortcode_media":{"video_url":"$rightUrl"}}}</script>"""
+        assertEquals(rightUrl, direct(InstagramExtractor.parseHtml(igSingle, igPage)))
+        val fbSingle = """<script>{"video":{"browser_native_hd_url":"$rightUrl"}}</script>"""
+        assertEquals(rightUrl, direct(FacebookExtractor.parseHtml(fbSingle, fbPage)))
+
+        // Two explicit candidates in the same script -> null (preserves singleOrNull).
+        val igTwoSameScript = """
+            <script>{"graphql":{"shortcode_media":{"video_url":"$wrongUrl"}},"data":{"xdt_shortcode_media":{"video_url":"$rightUrl"}}}</script>
+        """.trimIndent()
+        assertNull(InstagramExtractor.parseHtml(igTwoSameScript, igPage))
+
+        val fbTwoSameScript = """
+            <script>{"video":{"browser_native_hd_url":"$wrongUrl"},"data":{"video":{"browser_native_hd_url":"$rightUrl"}}}</script>
+        """.trimIndent()
+        assertNull(FacebookExtractor.parseHtml(fbTwoSameScript, fbPage))
+
+        // Two explicit candidates across separate scripts -> null (preserves singleOrNull).
+        val igTwoScripts = """
+            <script>{"graphql":{"shortcode_media":{"video_url":"$wrongUrl"}}}</script>
+            <script>{"data":{"xdt_shortcode_media":{"video_url":"$rightUrl"}}}</script>
+        """.trimIndent()
+        assertNull(InstagramExtractor.parseHtml(igTwoScripts, igPage))
+
+        val fbTwoScripts = """
+            <script>{"video":{"browser_native_hd_url":"$wrongUrl"}}</script>
+            <script>{"data":{"video":{"browser_native_hd_url":"$rightUrl"}}}</script>
+        """.trimIndent()
+        assertNull(FacebookExtractor.parseHtml(fbTwoScripts, fbPage))
+
+        // Exact matching object in a later script still wins even after multiple explicit candidates.
+        val igExactLater = igTwoScripts + """<script>{"shortcode":"TargetCode123","video_url":"$rightUrl"}</script>"""
+        assertEquals(rightUrl, direct(InstagramExtractor.parseHtml(igExactLater, igPage)))
+
+        val fbExactLater = fbTwoScripts + """<script>{"id":"111111111","browser_native_hd_url":"$rightUrl"}</script>"""
+        assertEquals(rightUrl, direct(FacebookExtractor.parseHtml(fbExactLater, fbPage)))
     }
 }

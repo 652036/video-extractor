@@ -6,6 +6,7 @@ import com.videoextractor.app.model.ExtractResult
 import com.videoextractor.app.model.ExtractedVideo
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 
 /**
  * Instagram public post / Reel extractor (embed captioned HTML + page HTML with local cookies).
@@ -22,23 +23,34 @@ object InstagramExtractor {
 
     fun parseHtml(html: String, pageUrl: String): ExtractResult? {
         val shortcode = UrlUtils.instagramShortcodeOf(pageUrl) ?: return null
-        if (TargetItemSelector.hasLoginWall(html)) {
-            return ExtractResult.NeedsAuth(
+        when (TargetItemSelector.pageStatus(html)) {
+            PageStatus.LOGIN_WALL -> return ExtractResult.NeedsAuth(
                 platform = "Instagram", pageUrl = pageUrl,
                 message = "Instagram 返回登录页面，可在内置浏览器中登录后重试",
             )
+            PageStatus.UNAVAILABLE -> return null
+            PageStatus.OK -> Unit
         }
-        if (TargetItemSelector.hasUnavailablePage(html)) return null
         val metadataCode = OG_URL_RE.find(html)?.groupValues?.getOrNull(1)?.let(UrlUtils::instagramShortcodeOf)
         if (metadataCode != null && metadataCode != shortcode) return null
-        val roots = TargetItemSelector.scriptObjects(html)
-        val matching = roots.firstNotNullOfOrNull { TargetItemSelector.find(it, shortcode, ID_FIELDS) }
-        val explicit = roots.flatMap { root ->
-            listOfNotNull(
-                root.optJSONObject("graphql")?.optJSONObject("shortcode_media"),
-                root.optJSONObject("data")?.optJSONObject("xdt_shortcode_media"),
-            )
-        }.filter { TargetItemSelector.matchesOrMissing(it, shortcode, ID_FIELDS) }.singleOrNull()
+        var matching: JSONObject? = null
+        var explicit: JSONObject? = null
+        var explicitCount = 0
+        for (root in TargetItemSelector.scriptObjectsSequence(html)) {
+            matching = TargetItemSelector.find(root, shortcode, ID_FIELDS)
+            if (matching != null) break
+            if (explicitCount <= 1) {
+                for (candidate in arrayOf(
+                    root.optJSONObject("graphql")?.optJSONObject("shortcode_media"),
+                    root.optJSONObject("data")?.optJSONObject("xdt_shortcode_media"),
+                )) {
+                    if (candidate != null && TargetItemSelector.matchesOrMissing(candidate, shortcode, ID_FIELDS)) {
+                        explicitCount++
+                        explicit = if (explicitCount == 1) candidate else null
+                    }
+                }
+            }
+        }
         val media = matching ?: explicit
         val rawDirect = media?.let { TargetItemSelector.mediaUrl(it, MEDIA_FIELDS, shortcode, ID_FIELDS) }
             ?: if (metadataCode == shortcode) OG_VIDEO_RE.find(html)?.groupValues?.getOrNull(1) else null
